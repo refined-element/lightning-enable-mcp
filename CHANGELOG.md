@@ -24,6 +24,11 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
   and MPP endpoints, including ones that also offer x402, behave exactly as before. Testnet,
   `mcp:1` bindings and the manual `pay_l402_challenge` tool are not supported for x402. Both
   ports run the spec's shared vectors (`shared/x402-exact-lnbtc-vectors.json`).
+  Also refused before paying: a binding that names `cookie` or a transport-managed header
+  (`connection`, `transfer-encoding`, ...), whose value on the paid retry the client cannot
+  guarantee, and a non-ASCII request URL (use the punycode host). Once the wallet reports a
+  payment, no outcome (hostile `PAYMENT-RESPONSE`, body-read failure, recorder failure) reads
+  as unpaid.
 
 ### Fixed
 

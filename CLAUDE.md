@@ -81,6 +81,16 @@ plus `specs/transports-v2/http.md`.
   payment hash before any `PAYMENT-SIGNATURE` is built (uppercase hex is normalized).
 - **Never pays twice:** one wallet call per fetch; a failed paid retry returns the settled amount
   and the `PAYMENT-SIGNATURE` value (`l402Token`) with `protocol: "x402"`.
+- **Once the wallet reports success, no path may read as unpaid.** Everything after the wallet
+  call runs inside a guard (`HandleX402ChallengeAsync` / `_fetch_x402`) that turns any exception
+  into the already-paid result; `ParsePaymentResponse` / `parse_payment_response` never throw;
+  the echoed requirement text is fixed before paying; a history-recorder failure never stops
+  delivery. A paid redirect says the credential is valid only for the original URL.
+- **Refused before paying:** bindings naming `cookie` or a transport-managed header
+  (`UnreproducibleBoundHeaders` / `UNREPRODUCIBLE_BOUND_HEADERS`; both clients keep cookie jars
+  for L402/MPP, so a 402 can set a cookie the retry then sends), and non-ASCII request URLs.
+  Caps in both ports: PAYMENT-REQUIRED 64 KiB, PAYMENT-RESPONSE 16 KiB, JSON depth 64.
+  `shared/x402-lnbtc-strictness-cases.json` pins the parity cases.
 - Key files: .NET `Services/X402/` (`X402Lnbtc`, `Bolt11Strict`, `X402Json`) +
   `L402HttpClient.HandleX402ChallengeAsync`; Python `x402_lnbtc.py` + `L402Client._fetch_x402`.
 - Shared fixtures in `shared/`: `x402-exact-lnbtc-vectors.json` (verbatim from x402 PR #3727,

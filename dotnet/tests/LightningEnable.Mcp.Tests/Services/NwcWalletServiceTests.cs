@@ -1548,9 +1548,14 @@ public class NwcWalletServiceTests
     /// in its INFO event but only answers <paramref name="answered"/>, with short receive windows
     /// and NWC_ENCRYPTION set to <paramref name="pinned"/> (null = auto).
     /// </summary>
+    private static Task WithFallbackWalletAsync(
+        string? infoTag, string[] answered, string? pinned,
+        Func<NwcWalletService, MockNwcRelay, Task> body) =>
+        WithFallbackWalletAsync(infoTag, answered, pinned, (svc, relay, _) => body(svc, relay));
+
     private static async Task WithFallbackWalletAsync(
         string? infoTag, string[] answered, string? pinned,
-        Func<NwcWalletService, MockNwcRelay, Task> body)
+        Func<NwcWalletService, MockNwcRelay, string, Task> body)
     {
         var (walletPriv, walletPub) = GenerateKeyPair();
         var walletPubHex = Convert.ToHexString(walletPub).ToLowerInvariant();
@@ -1573,7 +1578,7 @@ public class NwcWalletServiceTests
 
             using var http = new HttpClient();
             using var svc = new NwcWalletService(http, connStr);
-            await body(svc, relay);
+            await body(svc, relay, connStr);
         }
         finally
         {
@@ -1595,6 +1600,31 @@ public class NwcWalletServiceTests
             // Second call goes straight to the verified scheme: no new nip44 attempt.
             await svc.GetBalanceAsync();
             relay.Requests.Count(r => r.Scheme == "nip44_v2").Should().Be(1);
+        });
+    }
+
+    [Fact]
+    public async Task VerifiedScheme_IsSharedAcrossServiceInstances_ForTheSameConnection()
+    {
+        // The server resolves a NEW NwcWalletService for every tool call (transient typed
+        // HttpClient), so a scheme remembered only on the instance is forgotten between a
+        // get_balance and the pay_invoice that follows it.
+        await WithFallbackWalletAsync("nip04 nip44_v2", new[] { "nip04" }, pinned: null, async (svc, relay, connStr) =>
+        {
+            await svc.GetBalanceAsync();
+            svc.VerifiedEncryption.Should().Be("nip04");
+
+            using var http2 = new HttpClient();
+            using var second = new NwcWalletService(http2, connStr);
+            second.VerifiedEncryption.Should().Be("nip04");
+
+            var result = await second.PayInvoiceAsync("lnbc100n1p3xyztest");
+            result.Success.Should().BeTrue(result.ErrorMessage);
+
+            // One nip44 attempt in total (the first get_balance); no get_info negotiation at all.
+            relay.Requests.Count(r => r.Scheme == "nip44_v2").Should().Be(1);
+            relay.Requests.Should().NotContain(r => r.Method == "get_info");
+            relay.Requests.Count(r => r.Method == "pay_invoice").Should().Be(1);
         });
     }
 

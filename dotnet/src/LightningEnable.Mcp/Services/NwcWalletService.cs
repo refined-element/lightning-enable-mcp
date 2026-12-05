@@ -897,7 +897,10 @@ public class NwcWalletService : IWalletService, IDisposable
         var method = request["method"]?.GetValue<string>();
         if (method == "pay_invoice")
         {
-            if (_verifiedEncryption == null)
+            // Read the field ONCE into a local: a concurrent read-only call that finds the wallet
+            // silent clears it, and the payment must go out under a scheme this call saw verified.
+            var scheme = _verifiedEncryption;
+            if (scheme == null)
             {
                 var negotiation = await NegotiateEncryptionAsync(cancellationToken);
                 if (!negotiation.Success)
@@ -905,9 +908,17 @@ public class NwcWalletService : IWalletService, IDisposable
                     return NwcSendOutcome.Fail(negotiation.FailureKind!,
                         $"{negotiation.FailureDetail} No payment was sent.");
                 }
+
+                scheme = _verifiedEncryption;
+                if (scheme == null)
+                {
+                    // Verified a moment ago, cleared by a concurrent call that found the wallet
+                    // silent. Refuse instead of guessing a scheme for a payment.
+                    return NwcSendOutcome.Fail(FailKindNoResponse,
+                        "The wallet stopped answering while the payment was being prepared. No payment was sent.");
+                }
             }
 
-            var scheme = _verifiedEncryption!;
             var paid = await SendNwcRequestOnceAsync(request, scheme, RequestReceiveTimeout, cancellationToken, expectedPaymentHash);
             if (paid.FailureKind == FailKindNoResponse)
             {
@@ -1006,7 +1017,32 @@ public class NwcWalletService : IWalletService, IDisposable
     /// The scheme the wallet has answered at least once this session (auto mode). Null until a
     /// reply arrives; cleared when a previously-answering wallet goes silent.
     /// </summary>
-    private volatile string? _verifiedEncryption;
+    /// <remarks>
+    /// Stored per CONNECTION in a process-wide map, not on the instance: the server resolves a
+    /// new <see cref="NwcWalletService"/> for every tool call (transient typed HttpClient), so an
+    /// instance field would be forgotten between a <c>get_balance</c> and the <c>pay_invoice</c>
+    /// that follows it, and every call would pay the silent-probe wait again. The key is the
+    /// wallet pubkey, this client's pubkey and the relay list; it holds no secret.
+    /// </remarks>
+    private string? _verifiedEncryption
+    {
+        get => VerifiedEncryptionKey is { } key && VerifiedEncryptionByConnection.TryGetValue(key, out var scheme)
+            ? scheme
+            : null;
+        set
+        {
+            if (VerifiedEncryptionKey is not { } key) return;
+            if (value == null) VerifiedEncryptionByConnection.TryRemove(key, out _);
+            else VerifiedEncryptionByConnection[key] = value;
+        }
+    }
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> VerifiedEncryptionByConnection = new();
+
+    private string? VerifiedEncryptionKey =>
+        _config == null || _myPubkeyHex == null
+            ? null
+            : $"{_config.WalletPubkey}|{_myPubkeyHex}|{string.Join(",", _config.Relays)}";
 
     /// <summary>Receive window for a real request. Internal + mutable so tests stay fast.</summary>
     internal static TimeSpan RequestReceiveTimeout = TimeSpan.FromSeconds(30);

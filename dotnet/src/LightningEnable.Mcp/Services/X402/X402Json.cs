@@ -65,6 +65,14 @@ public static class X402Json
             case JsonValueKind.Array:
                 foreach (var item in element.EnumerateArray()) CheckDuplicates(item);
                 break;
+            case JsonValueKind.Number:
+                // e.g. 1e400 is valid JSON but no double: refused, as the Python port does
+                // (otherwise this port would echo it raw while the other could not).
+                var raw = element.GetRawText();
+                if (raw.IndexOfAny(new[] { '.', 'e', 'E' }) >= 0 &&
+                    !double.IsFinite(double.Parse(raw, NumberStyles.Float, CultureInfo.InvariantCulture)))
+                    throw new FormatException("A number is outside the IEEE-754 double range.");
+                break;
         }
     }
 

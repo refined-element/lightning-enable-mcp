@@ -593,6 +593,30 @@ public class X402LnbtcVectorTests
         Reason(() => X402Lnbtc.SelectOffer(aligned, ArticleA, Now)).Should().Be("invalid_payment_required");
     }
 
+    /// <summary>
+    /// shared/x402-lnbtc-echo-cases.json: PaymentPayload.accepted is the chosen element's ORIGINAL
+    /// text, byte for byte, in both ports; a number that overflows a double is refused before paying.
+    /// </summary>
+    [Fact]
+    public void Echo_SharedCases()
+    {
+        foreach (var testCase in LoadShared("x402-lnbtc-echo-cases.json")["cases"]!.AsArray())
+        {
+            var id = testCase!["id"]!.GetValue<string>();
+            var header = Convert.ToBase64String(Encoding.UTF8.GetBytes(testCase["payment_required_text"]!.GetValue<string>()));
+            var expect = testCase["expect"]!.GetValue<string>();
+            if (expect != "echo")
+            {
+                Reason(() => X402Lnbtc.SelectOffer(header, ArticleA, Now)).Should().Be(expect, id);
+                continue;
+            }
+            var offer = X402Lnbtc.SelectOffer(header, ArticleA, Now);
+            var sent = Encoding.UTF8.GetString(Convert.FromBase64String(X402Lnbtc.BuildPaymentSignature(offer, SpecPreimage)));
+            sent.Should().Be("{\"x402Version\":2,\"accepted\":" + testCase["expect_accepted_text"]!.GetValue<string>() +
+                             ",\"payload\":{\"preimage\":\"" + SpecPreimage + "\"}}", id);
+        }
+    }
+
     [Fact]
     public void Strictness_PaymentResponseNeverThrows()
     {

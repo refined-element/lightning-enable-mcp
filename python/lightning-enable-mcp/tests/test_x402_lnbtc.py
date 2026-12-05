@@ -508,5 +508,25 @@ class TestStrictnessParity:
         offer = _select(payment_required([req]))
         header = x.build_payment_signature(offer, SPEC_PREIMAGE)
         text = base64.b64decode(header).decode("utf-8")
-        assert r'"note":"\ud800"' in text
+        # The seller's own text (json.dumps with ", " / ": ") is echoed byte for byte.
+        assert r'"note": "\ud800"' in text
         assert json.loads(text)["accepted"]["extra"]["note"] == "\ud800"
+
+
+class TestEchoParity:
+    """shared/x402-lnbtc-echo-cases.json: PaymentPayload.accepted is the chosen element's
+    ORIGINAL text, byte for byte, in both ports; a number that overflows a double is refused
+    before paying."""
+
+    def test_shared_echo_cases(self):
+        for case in load_shared("x402-lnbtc-echo-cases.json")["cases"]:
+            header = base64.b64encode(case["payment_required_text"].encode("utf-8")).decode("ascii")
+            if case["expect"] != "echo":
+                assert _reason(lambda h=header: x.select_offer(h, ARTICLE_A, now=NOW)) == case["expect"], case["id"]
+                continue
+            offer = x.select_offer(header, ARTICLE_A, now=NOW)
+            sent = base64.b64decode(x.build_payment_signature(offer, SPEC_PREIMAGE)).decode("utf-8")
+            assert sent == (
+                '{"x402Version":2,"accepted":' + case["expect_accepted_text"]
+                + ',"payload":{"preimage":"' + SPEC_PREIMAGE + '"}}'
+            ), case["id"]

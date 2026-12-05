@@ -69,6 +69,8 @@ DEFAULT_CLOCK_SKEW_SECONDS = 60
 UNREPRODUCIBLE_BOUND_HEADERS = frozenset({
     "cookie", "connection", "keep-alive", "proxy-authorization", "proxy-connection",
     "te", "trailer", "transfer-encoding", "upgrade", "expect",
+    # Distributed-tracing headers some HTTP stacks add per request (the .NET handler does).
+    "traceparent", "tracestate", "baggage", "request-id",
 })
 DEFAULT_INVOICE_EXPIRY_SECONDS = 3600  # BOLT11 default when there is no x field
 
@@ -165,10 +167,18 @@ def parse_json_strict(text: str, max_depth: int = MAX_JSON_DEPTH) -> Any:
     def _reject_constant(name: str) -> Any:
         raise ValueError(f"non-standard JSON literal {name}")
 
+    def _finite_float(literal: str) -> float:
+        value = float(literal)
+        if math.isinf(value) or math.isnan(value):  # e.g. 1e400: valid JSON, not a double
+            raise ValueError("a number is outside the IEEE-754 double range")
+        return value
+
     if _exceeds_depth(text, max_depth):
         raise ValueError("JSON nesting is too deep")
     try:
-        return json.loads(text, object_pairs_hook=_no_duplicates, parse_constant=_reject_constant)
+        return json.loads(
+            text, object_pairs_hook=_no_duplicates, parse_constant=_reject_constant, parse_float=_finite_float
+        )
     except RecursionError as e:  # defence in depth; the depth pre-check should prevent it
         raise ValueError("JSON nesting is too deep") from e
 
@@ -679,11 +689,66 @@ def _b64decode_lenient_padding(value: str) -> bytes:
 def decode_payment_required(header_value: str) -> dict[str, Any]:
     """Decode the base64 JSON ``PAYMENT-REQUIRED`` header into the PaymentRequired object
     (structure checked; version checked)."""
+    return _decode_payment_required_text(header_value)[0]
+
+
+def _accepts_element_texts(text: str) -> list[str]:
+    """The ORIGINAL JSON text of each top-level ``accepts[]`` element, in order. A small scan
+    of the top-level object (strings and values are delimited by the stdlib decoder); the
+    caller has already parsed the same text strictly, so any surprise here is a ValueError."""
+    decoder = json.JSONDecoder()
+    n = len(text)
+
+    def skip(i: int) -> int:
+        while i < n and text[i] in " \t\n\r":
+            i += 1
+        return i
+
+    i = skip(0)
+    if i >= n or text[i] != "{":
+        raise ValueError("not an object")
+    i += 1
+    while True:
+        i = skip(i)
+        if i >= n or text[i] != '"':
+            raise ValueError("no accepts member")
+        key, i = json.decoder.scanstring(text, i + 1)
+        i = skip(i)
+        if i >= n or text[i] != ":":
+            raise ValueError("malformed member")
+        i = skip(i + 1)
+        if key == "accepts":
+            if i >= n or text[i] != "[":
+                raise ValueError("accepts is not an array")
+            i = skip(i + 1)
+            elements: list[str] = []
+            if i < n and text[i] == "]":
+                return elements
+            while True:
+                _, end = decoder.raw_decode(text, i)
+                elements.append(text[i:end])
+                i = skip(end)
+                if i < n and text[i] == ",":
+                    i = skip(i + 1)
+                    continue
+                if i < n and text[i] == "]":
+                    return elements
+                raise ValueError("malformed accepts array")
+        _, i = decoder.raw_decode(text, i)
+        i = skip(i)
+        if i < n and text[i] == ",":
+            i += 1
+            continue
+        raise ValueError("malformed object")
+
+
+def _decode_payment_required_text(header_value: str) -> tuple[dict[str, Any], str]:
     if not isinstance(header_value, str) or len(header_value) > MAX_PAYMENT_REQUIRED_LENGTH:
         raise _fail("invalid_payment_required", "the PAYMENT-REQUIRED header is missing or too large")
     try:
         raw = _b64decode_lenient_padding(header_value)
-        document = parse_json_strict(raw.decode("utf-8"))
+        text = raw.decode("utf-8")
+        document = parse_json_strict(text)
     except (ValueError, binascii.Error, UnicodeDecodeError) as e:
         raise _fail(
             "invalid_payment_required",
@@ -700,7 +765,7 @@ def decode_payment_required(header_value: str) -> dict[str, Any]:
     accepts = document.get("accepts")
     if not isinstance(accepts, list) or not accepts:
         raise _fail("invalid_payment_required", "the PAYMENT-REQUIRED header lists no payment options")
-    return document
+    return document, text
 
 
 @dataclass(frozen=True)
@@ -733,6 +798,7 @@ def _validate_requirement(
     request: HttpRequestForBinding,
     now: int,
     skew: int,
+    requirement_text: str | None = None,
 ) -> X402LnbtcOffer:
     if not isinstance(requirement, dict):
         raise _fail("invalid_payment_required", "a payment option is not a JSON object")
@@ -851,7 +917,11 @@ def _validate_requirement(
         payment_hash=decoded.payment_hash.hex(),
         pay_to=pay_to,
         request_hash=computed_hash,
-        requirement_json=json.dumps(requirement, separators=(",", ":"), ensure_ascii=True),
+        requirement_json=(
+            requirement_text
+            if requirement_text is not None
+            else json.dumps(requirement, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+        ),
     )
 
 
@@ -861,15 +931,18 @@ def select_offer_from_document(
     *,
     now: int,
     skew: int = DEFAULT_CLOCK_SKEW_SECONDS,
+    accepts_texts: list[str] | None = None,
 ) -> X402LnbtcOffer:
     """Pick the first Lightning (``lnbtc``) option that passes every pre-payment check.
     Non-Lightning options are ignored. When no Lightning option passes, the first
-    Lightning option's refusal is raised."""
+    Lightning option's refusal is raised. ``accepts_texts`` (the elements' original JSON
+    text, from ``select_offer``) is what PaymentPayload.accepted echoes, byte for byte."""
     resource = document.get("resource")
     resource_url = resource.get("url") if isinstance(resource, dict) else None
+    accepts = document.get("accepts", [])
     candidates = [
-        r
-        for r in document.get("accepts", [])
+        (r, accepts_texts[index] if accepts_texts is not None else None)
+        for index, r in enumerate(accepts)
         if isinstance(r, dict) and isinstance(r.get("network"), str) and r["network"].startswith(LNBTC_NAMESPACE)
     ]
     if not candidates:
@@ -878,9 +951,9 @@ def select_offer_from_document(
             "the x402 challenge offers no Lightning (lnbtc) payment option; this client pays only over Lightning",
         )
     first_error: X402LnbtcError | None = None
-    for candidate in candidates:
+    for candidate, candidate_text in candidates:
         try:
-            return _validate_requirement(candidate, resource_url, request, now, skew)
+            return _validate_requirement(candidate, resource_url, request, now, skew, candidate_text)
         except X402LnbtcError as e:
             if first_error is None:
                 first_error = e
@@ -896,7 +969,16 @@ def select_offer(
     skew: int = DEFAULT_CLOCK_SKEW_SECONDS,
 ) -> X402LnbtcOffer:
     """Decode a ``PAYMENT-REQUIRED`` header and return a fully validated Lightning offer."""
-    return select_offer_from_document(decode_payment_required(header_value), request, now=now, skew=skew)
+    document, text = _decode_payment_required_text(header_value)
+    try:
+        texts = _accepts_element_texts(text)
+        if len(texts) != len(document["accepts"]) or any(
+            parse_json_strict(t) != element for t, element in zip(texts, document["accepts"], strict=True)
+        ):
+            raise ValueError("accepts element text does not match the parsed element")
+    except (ValueError, RecursionError) as e:
+        raise _fail("invalid_payment_required", "the PAYMENT-REQUIRED accepts array could not be read") from e
+    return select_offer_from_document(document, request, now=now, skew=skew, accepts_texts=texts)
 
 
 # --------------------------------------------------------------------------------------
@@ -925,9 +1007,11 @@ def build_payment_signature(offer: X402LnbtcOffer, preimage_hex: str) -> str:
     """The ``PAYMENT-SIGNATURE`` header value: base64 of the PaymentPayload JSON, with the
     chosen requirement echoed unmodified as ``accepted`` (the text serialized at selection
     time). ``preimage_hex`` is already validated as 64 lowercase hex characters."""
-    accepted = offer.requirement_json or json.dumps(offer.requirement, separators=(",", ":"), ensure_ascii=True)
+    accepted = offer.requirement_json or json.dumps(
+        offer.requirement, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    )
     text = '{"x402Version":2,"accepted":' + accepted + ',"payload":{"preimage":"' + preimage_hex + '"}}'
-    return base64.b64encode(text.encode("ascii")).decode("ascii")
+    return base64.b64encode(text.encode("utf-8")).decode("ascii")
 
 
 def parse_payment_response(header_value: str | None) -> dict[str, Any] | None:

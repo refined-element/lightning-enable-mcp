@@ -170,6 +170,66 @@
         }
       ],
       "expect": "valid"
+    },
+    {
+      "id": "binds-baggage",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/extra/requestBindingParams",
+          "value": {
+            "headers": [
+              "baggage"
+            ]
+          }
+        }
+      ],
+      "expect": "invalid_exact_lnbtc_request_binding"
+    },
+    {
+      "id": "binds-request-id",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/extra/requestBindingParams",
+          "value": {
+            "headers": [
+              "request-id"
+            ]
+          }
+        }
+      ],
+      "expect": "invalid_exact_lnbtc_request_binding"
+    },
+    {
+      "id": "binds-traceparent",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/extra/requestBindingParams",
+          "value": {
+            "headers": [
+              "traceparent"
+            ]
+          }
+        }
+      ],
+      "expect": "invalid_exact_lnbtc_request_binding"
+    },
+    {
+      "id": "binds-tracestate",
+      "patch": [
+        {
+          "op": "replace",
+          "path": "/extra/requestBindingParams",
+          "value": {
+            "headers": [
+              "tracestate"
+            ]
+          }
+        }
+      ],
+      "expect": "invalid_exact_lnbtc_request_binding"
     }
   ]
 }

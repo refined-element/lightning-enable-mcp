@@ -97,6 +97,8 @@ public static class X402Lnbtc
     {
         "cookie", "connection", "keep-alive", "proxy-authorization", "proxy-connection",
         "te", "trailer", "transfer-encoding", "upgrade", "expect",
+        // Distributed-tracing headers the .NET handler adds per request (DiagnosticsHandler).
+        "traceparent", "tracestate", "baggage", "request-id",
     };
 
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);

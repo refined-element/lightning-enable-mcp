@@ -484,6 +484,8 @@ class TestStrictnessParity:
 
     def test_base64_with_embedded_whitespace_is_refused(self):
         header = b64_json(payment_required([requirement()]))
+        aligned = header[:40] + "    " + header[40:]  # length stays a multiple of 4
+        assert _reason(lambda: x.select_offer(aligned, ARTICLE_A, now=NOW)) == "invalid_payment_required"
         spaced = header[:40] + " " + header[40:80] + "\n" + header[80:]
         assert _reason(lambda: x.select_offer(spaced, ARTICLE_A, now=NOW)) == "invalid_payment_required"
 

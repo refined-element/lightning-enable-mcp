@@ -83,6 +83,24 @@ public static class X402Lnbtc
     public const long DefaultClockSkewSeconds = 60;
     private const string DomainPrefix = "x402:exact:lnbtc:bolt11:";
 
+    /// <summary>Caps shared with the Python port: header text length (JSON depth is 64 in both).</summary>
+    public const int MaxPaymentRequiredLength = 65536;
+    public const int MaxPaymentResponseLength = 16384;
+
+    /// <summary>
+    /// Bound headers refused BEFORE paying, because the client cannot guarantee the paid retry
+    /// carries the value it hashed: cookies (the handler keeps a cookie container for L402/MPP,
+    /// and a 402 may set a cookie that the retry then sends) and hop-by-hop / transport-managed
+    /// fields. Same list in the Python port.
+    /// </summary>
+    public static readonly IReadOnlySet<string> UnreproducibleBoundHeaders = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "cookie", "connection", "keep-alive", "proxy-authorization", "proxy-connection",
+        "te", "trailer", "transfer-encoding", "upgrade", "expect",
+    };
+
+    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
     /// <summary>
     /// Networks this client pays on, mapped to their BOLT11 currency prefix. Testnet is defined by
     /// the spec, but this server has no notion of a test network (the wallet decides), so a testnet
@@ -94,10 +112,10 @@ public static class X402Lnbtc
     };
 
     private static readonly long MaxMsat = 21_000_000L * 100_000_000L * 1000L;
-    private static readonly Regex TokenRegex = new(@"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$", RegexOptions.CultureInvariant);
-    private static readonly Regex LowerTokenRegex = new(@"^[!#$%&'*+\-.^_`|~0-9a-z]+$", RegexOptions.CultureInvariant);
-    private static readonly Regex Hex64Regex = new("^[0-9a-f]{64}$", RegexOptions.CultureInvariant);
-    private static readonly Regex AmountRegex = new("^[1-9][0-9]*$", RegexOptions.CultureInvariant);
+    private static readonly Regex TokenRegex = new(@"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+\z", RegexOptions.CultureInvariant);
+    private static readonly Regex LowerTokenRegex = new(@"^[!#$%&'*+\-.^_`|~0-9a-z]+\z", RegexOptions.CultureInvariant);
+    private static readonly Regex Hex64Regex = new(@"^[0-9a-f]{64}\z", RegexOptions.CultureInvariant);
+    private static readonly Regex AmountRegex = new(@"^[1-9][0-9]*\z", RegexOptions.CultureInvariant);
     private const string UnreservedSubDelims = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,;=";
     private static readonly string AbsentValueHash = Hex(SHA256.HashData(new byte[] { 0 }));
 
@@ -238,10 +256,12 @@ public static class X402Lnbtc
     /// <summary>Decodes the base64 JSON <c>PAYMENT-REQUIRED</c> header (structure and version checked).</summary>
     public static JsonDocument DecodePaymentRequired(string headerValue)
     {
+        if (headerValue is null || headerValue.Length > MaxPaymentRequiredLength)
+            throw Fail("invalid_payment_required", "the PAYMENT-REQUIRED header is missing or too large");
         JsonDocument document;
         try
         {
-            document = X402Json.ParseStrict(Encoding.UTF8.GetString(DecodeBase64(headerValue)));
+            document = X402Json.ParseStrict(StrictUtf8.GetString(DecodeBase64(headerValue)));
         }
         catch (Exception ex) when (ex is FormatException or DecoderFallbackException or ArgumentException)
         {
@@ -331,11 +351,11 @@ public static class X402Lnbtc
         if (StringProp(r, "asset") != AssetBtc)
             throw Fail("invalid_exact_lnbtc_asset", "asset must be 'BTC'");
         var amount = StringProp(r, "amount");
-        if (amount is null || !AmountRegex.IsMatch(amount) || amount.Length > 19 || long.Parse(amount, System.Globalization.CultureInfo.InvariantCulture) > MaxMsat)
+        if (amount is null || amount.Length > 19 || !AmountRegex.IsMatch(amount) || long.Parse(amount, System.Globalization.CultureInfo.InvariantCulture) > MaxMsat)
             throw Fail("invalid_exact_lnbtc_amount", "amount must be a positive integer number of millisatoshis as a decimal string");
         var amountMsat = long.Parse(amount, System.Globalization.CultureInfo.InvariantCulture);
         if (!r.TryGetProperty("maxTimeoutSeconds", out var maxTimeoutElement) || maxTimeoutElement.ValueKind != JsonValueKind.Number ||
-            !Regex.IsMatch(maxTimeoutElement.GetRawText(), "^[1-9][0-9]{0,17}$"))
+            !Regex.IsMatch(maxTimeoutElement.GetRawText(), @"^[1-9][0-9]{0,17}\z"))
             throw Fail("invalid_exact_lnbtc_max_timeout", "maxTimeoutSeconds must be a positive integer");
         var maxTimeout = long.Parse(maxTimeoutElement.GetRawText(), System.Globalization.CultureInfo.InvariantCulture);
         var payTo = StringProp(r, "payTo");
@@ -376,6 +396,11 @@ public static class X402Lnbtc
         var boundHeaders = headersElement.EnumerateArray()
             .Select(h => h.ValueKind == JsonValueKind.String ? h.GetString() : null).ToList();
         ValidateBoundHeaderNames(boundHeaders);
+        var unreproducible = boundHeaders.Where(h => UnreproducibleBoundHeaders.Contains(h!)).ToList();
+        if (unreproducible.Count > 0)
+            throw Fail("invalid_exact_lnbtc_request_binding",
+                $"the challenge binds the header(s) {string.Join(", ", unreproducible)}, whose value on the paid retry " +
+                "this client cannot guarantee (cookies can be set by the 402 itself; the others are managed by the HTTP stack)");
         var (computedHash, _) = ComputeHttpRequestHash(request, boundHeaders!);
         if (!string.Equals(resourceUrl, request.Url, StringComparison.Ordinal))
             throw Fail("invalid_exact_lnbtc_request_mismatch", "PaymentRequired.resource.url does not equal the URL of this request");
@@ -446,10 +471,10 @@ public static class X402Lnbtc
     /// </summary>
     public static X402SettlementResponse? ParsePaymentResponse(string? headerValue)
     {
-        if (string.IsNullOrWhiteSpace(headerValue)) return null;
+        if (string.IsNullOrWhiteSpace(headerValue) || headerValue.Length > MaxPaymentResponseLength) return null;
         try
         {
-            using var document = X402Json.ParseStrict(Encoding.UTF8.GetString(DecodeBase64(headerValue)));
+            using var document = X402Json.ParseStrict(StrictUtf8.GetString(DecodeBase64(headerValue)));
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object) return null;
             bool? success = root.TryGetProperty("success", out var s) && s.ValueKind is JsonValueKind.True or JsonValueKind.False
@@ -459,8 +484,10 @@ public static class X402Lnbtc
                 StringProp(root, "transaction"), StringProp(root, "network"), StringProp(root, "errorReason"),
                 StringProp(root, "errorMessage"), StringProp(root, "payer"), StringProp(root, "amount"));
         }
-        catch (Exception ex) when (ex is FormatException or DecoderFallbackException or ArgumentException)
+        catch (Exception)
         {
+            // Never throw: this runs after the payment settled (lone surrogates make
+            // JsonElement.GetString throw InvalidOperationException, for one).
             return null;
         }
     }
@@ -470,6 +497,10 @@ public static class X402Lnbtc
     private static byte[] DecodeBase64(string value)
     {
         var text = value.Trim();
+        // Convert.FromBase64String skips embedded whitespace; the Python port refuses it, so do we.
+        foreach (var c in text)
+            if (!(c is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= '0' and <= '9' or '+' or '/' or '='))
+                throw new FormatException("not base64");
         text += new string('=', (4 - text.Length % 4) % 4);
         return Convert.FromBase64String(text);
     }

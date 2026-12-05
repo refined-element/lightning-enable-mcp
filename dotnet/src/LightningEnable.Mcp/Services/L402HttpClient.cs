@@ -702,100 +702,139 @@ public class L402HttpClient : IL402HttpClient
             return L402FetchResult.Failed(url, $"Payment failed: {paymentResult.ErrorMessage}", 402);
         }
 
-        // Settled. The proof must be a preimage that opens THIS invoice; without one no payment
-        // payload is ever built (the money moved, so the spend is committed and reported).
-        string preimageHex;
-        try
-        {
-            if (!paymentResult.HasPreimage)
-                throw new X402LnbtcException("invalid_exact_lnbtc_payer_preimage_required", "the wallet did not return a usable preimage");
-            preimageHex = X402Lnbtc.VerifyPreimage(paymentResult.PreimageHex, offer.PaymentHash);
-        }
-        catch (X402LnbtcException ex)
-        {
-            _budgetService.CommitReservation(reservationId, amountSats);
-            var trackingInfo = !string.IsNullOrEmpty(paymentResult.TrackingId) ? $" (tracking ID: {paymentResult.TrackingId})" : "";
-            _historyService.RecordFailedPayment(url, method, amountSats,
-                $"Payment succeeded but the proof is unusable{trackingInfo} ({ex.Reason}). x402 requires a matching preimage.", offer.Invoice);
-            return L402FetchResult.Failed(url,
-                $"Payment succeeded{trackingInfo} ({amountSats} sats) but the wallet's proof is unusable ({ex.Reason}): {ex.Message}. " +
-                "No payment header was sent. Do NOT pay again; check the payment with your wallet provider.",
-                402, amountSats) with { Protocol = "x402", X402 = details };
-        }
-
-        // SINGLE SOURCE OF TRUTH, exactly as on the L402 path: commit + cooldown once, before the retry.
-        _budgetService.CommitReservation(reservationId, amountSats);
-        _budgetService.RecordPaymentTime();
-
-        var signature = X402Lnbtc.BuildPaymentSignature(offer, preimageHex);
+        // ONCE THE WALLET REPORTS SUCCESS, NO PATH MAY READ AS UNPAID. Everything below runs in
+        // this guard: any exception (hostile input, a recorder failure, a bug) becomes the
+        // paid-retry-failed result with the settled amount, the protocol and, once it exists,
+        // the credential; the spend is committed if it was not yet.
+        var committed = false;
+        string? signature = null;
         const string protocol = "x402";
-
-        // Replay the SAME request (method, URL, headers, body) plus the payment header.
-        using var retryRequest = CreateRequest(url, method, headers, body);
-        retryRequest.Headers.Remove(X402Lnbtc.PaymentSignatureHeader);
-        retryRequest.Headers.TryAddWithoutValidation(X402Lnbtc.PaymentSignatureHeader, signature);
-
-        HttpResponseMessage retryResponse;
         try
         {
-            retryResponse = await _httpClient.SendAsync(retryRequest, cancellationToken);
-        }
-        catch (Exception ex)
-        {
-            _historyService.RecordPayment(url: url, method: method, amountSats: amountSats, invoice: offer.Invoice,
-                preimageHex: preimageHex, l402Token: signature, statusCode: null);
-            return PaidRetryFailed(url, amountSats, signature, protocol,
-                DescribeRetryFailure(ex, cancellationToken) + "; retry the same request with the PAYMENT-SIGNATURE header set to the returned token",
-                statusCode: 0) with { X402 = details };
-        }
-
-        string? paymentResponseHeader = retryResponse.Headers.TryGetValues(X402Lnbtc.PaymentResponseHeader, out var responseValues)
-            ? responseValues.FirstOrDefault()
-            : null;
-        details = details with { PaymentResponse = X402Lnbtc.ParsePaymentResponse(paymentResponseHeader) };
-
-        _historyService.RecordPayment(url: url, method: method, amountSats: amountSats, invoice: offer.Invoice,
-            preimageHex: preimageHex, l402Token: signature, statusCode: (int)retryResponse.StatusCode);
-
-        if (RedirectResolver.TryResolve(retryResponse, url, out var retryRedirect))
-        {
-            return new L402FetchResult
+            // The proof must be a preimage that opens THIS invoice; without one no payment
+            // payload is ever built (the money moved, so the spend is committed and reported).
+            string preimageHex;
+            try
             {
-                Success = false,
-                Url = url,
-                StatusCode = (int)retryResponse.StatusCode,
-                RedirectLocation = retryRedirect,
-                PaidAmountSats = amountSats,
-                L402Token = signature,
-                Protocol = protocol,
-                X402 = details,
-                ErrorMessage =
-                    $"Payment succeeded ({amountSats} sats). The resource redirected to {retryRedirect}. " +
-                    "You have ALREADY PAID — do NOT pay again. Retry the redirect target with the returned token in the PAYMENT-SIGNATURE header."
-            };
-        }
+                if (!paymentResult.HasPreimage)
+                    throw new X402LnbtcException("invalid_exact_lnbtc_payer_preimage_required", "the wallet did not return a usable preimage");
+                preimageHex = X402Lnbtc.VerifyPreimage(paymentResult.PreimageHex, offer.PaymentHash);
+            }
+            catch (X402LnbtcException ex)
+            {
+                _budgetService.CommitReservation(reservationId, amountSats);
+                committed = true;
+                var trackingInfo = !string.IsNullOrEmpty(paymentResult.TrackingId) ? $" (tracking ID: {paymentResult.TrackingId})" : "";
+                TryRecordHistory(() => _historyService.RecordFailedPayment(url, method, amountSats,
+                    $"Payment succeeded but the proof is unusable{trackingInfo} ({ex.Reason}). x402 requires a matching preimage.", offer.Invoice));
+                return L402FetchResult.Failed(url,
+                    $"Payment succeeded{trackingInfo} ({amountSats} sats) but the wallet's proof is unusable ({ex.Reason}): {ex.Message}. " +
+                    "No payment header was sent. Do NOT pay again; check the payment with your wallet provider.",
+                    402, amountSats) with { Protocol = protocol, X402 = details };
+            }
 
-        string content;
-        try
-        {
-            content = await retryResponse.Content.ReadAsStringAsync(cancellationToken);
+            // SINGLE SOURCE OF TRUTH, exactly as on the L402 path: commit + cooldown once, before the retry.
+            _budgetService.CommitReservation(reservationId, amountSats);
+            committed = true;
+            signature = X402Lnbtc.BuildPaymentSignature(offer, preimageHex);
+            _budgetService.RecordPaymentTime();
+
+            // Replay the SAME request (method, URL, headers, body) plus the payment header.
+            using var retryRequest = CreateRequest(url, method, headers, body);
+            retryRequest.Headers.Remove(X402Lnbtc.PaymentSignatureHeader);
+            retryRequest.Headers.TryAddWithoutValidation(X402Lnbtc.PaymentSignatureHeader, signature);
+
+            HttpResponseMessage retryResponse;
+            try
+            {
+                retryResponse = await _httpClient.SendAsync(retryRequest, cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                var paid = signature;
+                TryRecordHistory(() => _historyService.RecordPayment(url: url, method: method, amountSats: amountSats, invoice: offer.Invoice,
+                    preimageHex: preimageHex, l402Token: paid, statusCode: null));
+                return PaidRetryFailed(url, amountSats, signature, protocol,
+                    DescribeRetryFailure(ex, cancellationToken) + "; retry the same request with the PAYMENT-SIGNATURE header set to the returned token",
+                    statusCode: 0) with { X402 = details };
+            }
+
+            // Recorded BEFORE the settlement header is looked at, so history never depends on it.
+            var sent = signature;
+            TryRecordHistory(() => _historyService.RecordPayment(url: url, method: method, amountSats: amountSats, invoice: offer.Invoice,
+                preimageHex: preimageHex, l402Token: sent, statusCode: (int)retryResponse.StatusCode));
+
+            string? paymentResponseHeader = retryResponse.Headers.TryGetValues(X402Lnbtc.PaymentResponseHeader, out var responseValues)
+                ? responseValues.FirstOrDefault()
+                : null;
+            details = details with { PaymentResponse = X402Lnbtc.ParsePaymentResponse(paymentResponseHeader) };
+
+            if (RedirectResolver.TryResolve(retryResponse, url, out var retryRedirect))
+            {
+                return new L402FetchResult
+                {
+                    Success = false,
+                    Url = url,
+                    StatusCode = (int)retryResponse.StatusCode,
+                    RedirectLocation = retryRedirect,
+                    PaidAmountSats = amountSats,
+                    L402Token = signature,
+                    Protocol = protocol,
+                    X402 = details,
+                    // Never point the credential at the redirect target: it is bound to the
+                    // original request.
+                    ErrorMessage =
+                        $"Payment succeeded ({amountSats} sats) but the resource redirected to {retryRedirect} after payment. " +
+                        "You have ALREADY PAID — do NOT pay again. The PAYMENT-SIGNATURE credential is valid only for the original URL, " +
+                        "not for the redirect target."
+                };
+            }
+
+            string content;
+            try
+            {
+                content = await retryResponse.Content.ReadAsStringAsync(cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                return PaidRetryFailed(url, amountSats, signature, protocol,
+                    DescribeRetryFailure(ex, cancellationToken), (int)retryResponse.StatusCode) with { X402 = details };
+            }
+            var contentType = retryResponse.Content.Headers.ContentType?.MediaType;
+
+            await RecordExchangeDigestAsync(preimageHex, method, url, body, retryResponse, cancellationToken);
+
+            if (retryResponse.IsSuccessStatusCode)
+            {
+                return L402FetchResult.Succeeded(url, content, (int)retryResponse.StatusCode, contentType, amountSats, signature, protocol) with { X402 = details };
+            }
+
+            return L402FetchResult.Failed(url, $"Request failed after payment: HTTP {(int)retryResponse.StatusCode}: {content}",
+                (int)retryResponse.StatusCode, amountSats, signature, protocol) with { X402 = details };
         }
         catch (Exception ex)
         {
+            if (!committed)
+            {
+                try { _budgetService.CommitReservation(reservationId, amountSats); }
+                catch (Exception commitEx) { Console.Error.WriteLine($"[Lightning Enable] Could not commit the x402 spend: {commitEx.GetType().Name}"); }
+            }
             return PaidRetryFailed(url, amountSats, signature, protocol,
-                DescribeRetryFailure(ex, cancellationToken), (int)retryResponse.StatusCode) with { X402 = details };
+                DescribeRetryFailure(ex, cancellationToken), statusCode: 0) with { X402 = details };
         }
-        var contentType = retryResponse.Content.Headers.ContentType?.MediaType;
+    }
 
-        await RecordExchangeDigestAsync(preimageHex, method, url, body, retryResponse, cancellationToken);
-
-        if (retryResponse.IsSuccessStatusCode)
+    /// <summary>A history-recorder failure is logged (type only) and never stops a paid request.</summary>
+    private static void TryRecordHistory(Action record)
+    {
+        try
         {
-            return L402FetchResult.Succeeded(url, content, (int)retryResponse.StatusCode, contentType, amountSats, signature, protocol) with { X402 = details };
+            record();
         }
-
-        return L402FetchResult.Failed(url, $"Request failed after payment: HTTP {(int)retryResponse.StatusCode}: {content}",
-            (int)retryResponse.StatusCode, amountSats, signature, protocol) with { X402 = details };
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[Lightning Enable] Could not record the x402 payment in session history: {ex.GetType().Name}");
+        }
     }
 
     /// <summary>
@@ -808,6 +847,13 @@ public class L402HttpClient : IL402HttpClient
     /// </summary>
     private HttpRequestForBinding BuildBindingRequest(string url, string method, string? headers, string? body)
     {
+        if (url.Any(c => c < 0x21 || c > 0x7e))
+        {
+            // Non-ASCII (IDN host or raw Unicode path): the two ports' HTTP stacks do not
+            // normalize these identically, so neither port binds them. Same refusal in Python.
+            throw new X402LnbtcException("invalid_exact_lnbtc_request_binding",
+                "the request URL must be ASCII (use the punycode host and percent-encoded path)");
+        }
         using var request = CreateRequest(url, method, headers, body);
         var uri = request.RequestUri!;
         if (!string.IsNullOrEmpty(uri.UserInfo) || !string.IsNullOrEmpty(uri.Fragment))

@@ -513,4 +513,99 @@ public class X402LnbtcVectorTests
         offer.AmountSats.Should().Be(fixture["expect"]!["amount_sats"]!.GetValue<long>());
         Reason(() => X402Lnbtc.SelectOffer(header, request, at + 3600)).Should().Be("invalid_exact_lnbtc_invoice_expired");
     }
+
+    // ----------------------------------------------------------------- strictness / parity
+    // Shared with the Python port (shared/x402-lnbtc-strictness-cases.json) plus generated
+    // cases. Nothing is paid in any of them; the ports must agree on every refusal.
+
+    [Fact]
+    public void Strictness_SharedCases()
+    {
+        // System.Text.Json cannot hold a lone surrogate in a JsonNode string, so the file's
+        // \ud800 escape travels through the patch as a placeholder and is restored as the same
+        // JSON escape in the header text the seller would send.
+        const string Placeholder = "__LONE_SURROGATE_D800__";
+        const string Escape = "\\ud800";
+        var raw = File.ReadAllText(FindShared("x402-lnbtc-strictness-cases.json")!).Replace(Escape, Placeholder);
+        foreach (var testCase in JsonNode.Parse(raw)!["cases"]!.AsArray())
+        {
+            var id = testCase!["id"]!.GetValue<string>();
+            var req = ApplyPatch(Requirement(), testCase["patch"]);
+            var headerJson = PaymentRequired(new[] { req }).ToJsonString().Replace(Placeholder, Escape);
+            var header = Convert.ToBase64String(Encoding.UTF8.GetBytes(headerJson));
+            string outcome;
+            try
+            {
+                X402Lnbtc.SelectOffer(header, ArticleA, Now);
+                outcome = "valid";
+            }
+            catch (X402LnbtcException ex)
+            {
+                outcome = ex.Reason;
+            }
+            outcome.Should().Be(testCase["expect"]!.GetValue<string>(), id);
+        }
+    }
+
+    [Fact]
+    public void Strictness_DeeplyNestedPaymentRequiredIsANormalRefusal()
+    {
+        var header = Convert.ToBase64String(Encoding.ASCII.GetBytes(new string('[', 5000) + new string(']', 5000)));
+        Reason(() => X402Lnbtc.SelectOffer(header, ArticleA, Now)).Should().Be("invalid_payment_required");
+    }
+
+    [Fact]
+    public void Strictness_NestingJustInsideTheCapIsParsed()
+    {
+        var doc = PaymentRequired(new[] { Requirement() });
+        doc["deep"] = JsonNode.Parse(new string('[', 60) + new string(']', 60));
+        Select(doc);
+    }
+
+    [Fact]
+    public void Strictness_OversizedPaymentRequiredIsRefused()
+    {
+        var doc = PaymentRequired(new[] { Requirement() });
+        doc["padding"] = new string('a', 70_000);
+        Reason(() => Select(doc)).Should().Be("invalid_payment_required");
+    }
+
+    [Fact]
+    public void Strictness_InvalidUtf8PaymentRequiredIsRefused()
+    {
+        var bytes = Encoding.ASCII.GetBytes("{\"x402Version\":2,\"accepts\":[1],\"r\":\"X\"}");
+        bytes[^3] = 0xff;
+        Reason(() => X402Lnbtc.SelectOffer(Convert.ToBase64String(bytes), ArticleA, Now)).Should().Be("invalid_payment_required");
+    }
+
+    [Fact]
+    public void Strictness_Base64WithEmbeddedWhitespaceIsRefused()
+    {
+        var header = B64Json(PaymentRequired(new[] { Requirement() }));
+        // Insert whitespace in multiples of 4 data chars so a whitespace-skipping decoder would
+        // otherwise accept it.
+        var spaced = header[..40] + " " + header[40..80] + "\n" + header[80..];
+        Reason(() => X402Lnbtc.SelectOffer(spaced, ArticleA, Now)).Should().Be("invalid_payment_required");
+        var tabbed = header[..40] + "\t" + header[40..];
+        Reason(() => X402Lnbtc.SelectOffer(tabbed, ArticleA, Now)).Should().Be("invalid_payment_required");
+        // Four spaces keep the length a multiple of 4: Convert.FromBase64String alone accepts this.
+        var aligned = header[..40] + "    " + header[40..];
+        Reason(() => X402Lnbtc.SelectOffer(aligned, ArticleA, Now)).Should().Be("invalid_payment_required");
+    }
+
+    [Fact]
+    public void Strictness_PaymentResponseNeverThrows()
+    {
+        var hostile = new[]
+        {
+            Convert.ToBase64String(Encoding.ASCII.GetBytes(new string('[', 5000))),
+            Convert.ToBase64String(Encoding.ASCII.GetBytes(new string('[', 5000) + new string(']', 5000))),
+            Convert.ToBase64String(Encoding.ASCII.GetBytes("{\"transaction\":\"" + new string('a', 1_000_000) + "\"}")),
+            Convert.ToBase64String(new byte[] { 0x7b, 0x22, 0x74, 0x22, 0x3a, 0x22, 0xff, 0xfe, 0x22, 0x7d }),
+            Convert.ToBase64String(Encoding.ASCII.GetBytes("{\"transaction\":\"\\ud800\"}")),
+            "!!!not base64!!!",
+        };
+        foreach (var value in hostile)
+            X402Lnbtc.ParsePaymentResponse(value); // must not throw
+    }
 }

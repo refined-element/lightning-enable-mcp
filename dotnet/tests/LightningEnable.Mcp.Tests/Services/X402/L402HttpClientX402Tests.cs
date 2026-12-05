@@ -71,7 +71,7 @@ public class L402HttpClientX402Tests
         Mock<IBudgetService> Budget, Mock<IPaymentHistoryService> History);
 
     private static Harness Build(MockSeller? seller = null, NwcPaymentResult? payResult = null, string provider = "NWC",
-        Mock<IBudgetService>? budget = null)
+        Mock<IBudgetService>? budget = null, IReceiptService? receipts = null, Mock<IPaymentHistoryService>? history = null)
     {
         seller ??= new MockSeller();
         var wallet = new Mock<IWalletService>();
@@ -85,9 +85,9 @@ public class L402HttpClientX402Tests
             budget.Setup(b => b.TryReserveAsync(It.IsAny<long>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync((long amt, CancellationToken _) => SpendReservationResult.Reserved("res", amt));
         }
-        var history = new Mock<IPaymentHistoryService>();
+        history ??= new Mock<IPaymentHistoryService>();
         var client = new L402HttpClient(new HttpClient(seller), wallet.Object, budget.Object, history.Object,
-            receiptService: null, timeProvider: new FixedTime(Now));
+            receiptService: receipts, timeProvider: new FixedTime(Now));
         return new Harness(client, seller, wallet, budget, history);
     }
 
@@ -441,5 +441,191 @@ public class L402HttpClientX402Tests
         var output = JsonNode.Parse(await AccessL402ResourceTool.AccessL402Resource(ArticleAUrl, maxSats: 100, l402Client: h.Client))!.AsObject();
         output.Select(kv => kv.Key).Should().Equal("success", "url", "statusCode", "contentType", "content", "receipt_written", "payment", "paymentReceipt");
         output["payment"]!.AsObject().Select(kv => kv.Key).Should().Equal("paid", "amountSats", "amountUsd", "l402Token", "protocol");
+    }
+
+    // ---------------------------------------------------- once paid, never reads as unpaid
+    public static IEnumerable<object[]> HostilePaymentResponses()
+    {
+        var values = new Dictionary<string, string>
+        {
+            ["deeply-nested"] = Convert.ToBase64String(Encoding.ASCII.GetBytes(new string('[', 5000))),
+            ["huge"] = Convert.ToBase64String(Encoding.ASCII.GetBytes("{\"transaction\":\"" + new string('a', 1_000_000) + "\"}")),
+            ["non-utf8"] = Convert.ToBase64String(new byte[] { 0x7b, 0x22, 0x74, 0x22, 0x3a, 0x22, 0xff, 0xfe, 0x22, 0x7d }),
+            ["lone-surrogate"] = Convert.ToBase64String(Encoding.ASCII.GetBytes("{\"transaction\":\"\\ud800\"}")),
+            ["malformed"] = "!!!not base64!!!",
+        };
+        foreach (var status in new[] { 200, 500 })
+            foreach (var (name, value) in values)
+                yield return new object[] { name, value, status };
+    }
+
+    [Theory]
+    [MemberData(nameof(HostilePaymentResponses))]
+    public async Task HostilePaymentResponseNeverReadsAsUnpaid(string name, string headerValue, int status)
+    {
+        var h = Build(new MockSeller
+        {
+            Paid = () =>
+            {
+                var r = new HttpResponseMessage((HttpStatusCode)status) { Content = new StringContent("{}") };
+                r.Headers.TryAddWithoutValidation("PAYMENT-RESPONSE", headerValue);
+                return r;
+            }
+        });
+
+        var result = await h.Client.FetchWithL402Async(ArticleAUrl, maxSats: 100);
+
+        result.Success.Should().Be(status == 200, name);
+        result.PaidAmountSats.Should().Be(25, name);
+        result.L402Token.Should().NotBeNullOrEmpty(name);
+        result.Protocol.Should().Be("x402", name);
+        h.Wallet.Verify(w => w.PayInvoiceAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
+        h.Budget.Verify(b => b.CommitReservation("res", 25), Times.Once);
+        h.History.Verify(x => x.RecordPayment(It.IsAny<string>(), It.IsAny<string>(), 25, It.IsAny<string?>(),
+            It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<int?>(), It.IsAny<PaymentStatus>(), It.IsAny<string?>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task LoneSurrogateInRequirementIsPaidAndEchoed()
+    {
+        var header = B64Json(PaymentRequired(new[] { Requirement() }));
+        var text = Encoding.UTF8.GetString(Convert.FromBase64String(header))
+            .Replace("\"paymentFlow\":\"upfront\"", "\"paymentFlow\":\"upfront\",\"note\":\"\\ud800\"");
+        var seller = new MockSeller();
+        seller.Override = req => req.Headers.Contains("PAYMENT-SIGNATURE") ? null : Challenge(text);
+        var h = Build(seller);
+
+        var result = await h.Client.FetchWithL402Async(ArticleAUrl, maxSats: 100);
+
+        result.Success.Should().BeTrue(result.ErrorMessage);
+        Encoding.UTF8.GetString(Convert.FromBase64String(result.L402Token!)).Should().Contain("\"note\":\"\\ud800\"");
+    }
+
+    private static HttpResponseMessage Challenge(string paymentRequiredJson)
+    {
+        var r = new HttpResponseMessage(HttpStatusCode.PaymentRequired) { Content = new StringContent("{}") };
+        r.Headers.TryAddWithoutValidation("PAYMENT-REQUIRED", Convert.ToBase64String(Encoding.UTF8.GetBytes(paymentRequiredJson)));
+        return r;
+    }
+
+    [Fact]
+    public async Task HistoryRecorderFailureDoesNotStopDelivery()
+    {
+        var history = new Mock<IPaymentHistoryService>();
+        history.Setup(x => x.RecordPayment(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<string?>(),
+            It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<int?>(), It.IsAny<PaymentStatus>(), It.IsAny<string?>()))
+            .Throws(new IOException("disk full"));
+        var h = Build(history: history);
+
+        var result = await h.Client.FetchWithL402Async(ArticleAUrl, maxSats: 100);
+
+        result.Success.Should().BeTrue(result.ErrorMessage);
+        result.PaidAmountSats.Should().Be(25);
+        h.Seller.Requests.Should().HaveCount(2);
+        h.Wallet.Verify(w => w.PayInvoiceAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task ReceiptRecorderFailureDoesNotStopDelivery()
+    {
+        var receipts = new Mock<IReceiptService>();
+        receipts.Setup(r => r.LogExchangeDigest(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+            It.IsAny<byte[]?>(), It.IsAny<byte[]?>(), It.IsAny<byte[]?>())).Throws(new IOException("locked"));
+        var h = Build(receipts: receipts.Object);
+
+        var result = await h.Client.FetchWithL402Async(ArticleAUrl, maxSats: 100);
+
+        result.Success.Should().BeTrue(result.ErrorMessage);
+        result.PaidAmountSats.Should().Be(25);
+    }
+
+    [Fact]
+    public async Task UnexpectedExceptionAfterPaymentReadsAsPaid()
+    {
+        var budget = new Mock<IBudgetService>();
+        budget.Setup(b => b.TryReserveAsync(It.IsAny<long>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((long amt, CancellationToken _) => SpendReservationResult.Reserved("res", amt));
+        budget.Setup(b => b.RecordPaymentTime()).Throws(new InvalidOperationException("unexpected bug"));
+        var h = Build(budget: budget);
+
+        var result = await h.Client.FetchWithL402Async(ArticleAUrl, maxSats: 100);
+
+        result.Success.Should().BeFalse();
+        result.PaidAmountSats.Should().Be(25);
+        result.Protocol.Should().Be("x402");
+        result.ErrorMessage.Should().Contain("Do NOT pay again");
+        h.Budget.Verify(b => b.CommitReservation("res", 25), Times.Once);
+        h.Wallet.Verify(w => w.PayInvoiceAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    private sealed class ThrowingContent : HttpContent
+    {
+        protected override Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context) =>
+            throw new IOException("connection reset mid-body");
+        protected override bool TryComputeLength(out long length) { length = 0; return false; }
+    }
+
+    [Fact]
+    public async Task BodyReadFailureAfterPaymentReadsAsPaid()
+    {
+        var h = Build(new MockSeller { Paid = () => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ThrowingContent() } });
+        var result = await h.Client.FetchWithL402Async(ArticleAUrl, maxSats: 100);
+        result.Success.Should().BeFalse();
+        result.PaidAmountSats.Should().Be(25);
+        result.L402Token.Should().NotBeNullOrEmpty();
+        result.ErrorMessage.Should().Contain("Do NOT pay again");
+        h.Wallet.Verify(w => w.PayInvoiceAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task PaidRedirectDoesNotSendCredentialToTarget()
+    {
+        var h = Build(new MockSeller
+        {
+            Paid = () =>
+            {
+                var r = new HttpResponseMessage(HttpStatusCode.Found);
+                r.Headers.Location = new Uri("https://other.example.com/x");
+                return r;
+            }
+        });
+        var output = JsonNode.Parse(await AccessL402ResourceTool.AccessL402Resource(ArticleAUrl, maxSats: 100, l402Client: h.Client))!;
+        var error = output["error"]!.GetValue<string>();
+        error.Should().Contain("valid only for the original URL");
+        error.Should().NotContain("Retry the redirect target");
+        output["payment"]!["paid"]!.GetValue<bool>().Should().BeTrue();
+    }
+
+    // -------------------------------------------------------------- cookies / IDN
+    [Fact]
+    public async Task CookieBindingIsRefusedBeforePayingEvenWhenSellerSetsOne()
+    {
+        var (digest, _) = X402Lnbtc.ComputeHttpRequestHash(new HttpRequestForBinding("GET", ArticleAUrl), new[] { "cookie" });
+        var req = Requirement(EncodeInvoice(new InvoiceSpec { DescriptionHash = Convert.FromHexString(digest) }));
+        req["extra"]!["requestBindingParams"] = new JsonObject { ["headers"] = new JsonArray("cookie") };
+        req["extra"]!["requestHash"] = digest;
+        var seller = new MockSeller { Document = PaymentRequired(new[] { req }) };
+        seller.Override = r =>
+        {
+            if (r.Headers.Contains("PAYMENT-SIGNATURE")) return null;
+            var c = Challenge(PaymentRequired(new[] { req }).ToJsonString());
+            c.Headers.TryAddWithoutValidation("Set-Cookie", "session=abc");
+            return c;
+        };
+        var h = Build(seller);
+
+        var result = await h.Client.FetchWithL402Async(ArticleAUrl, maxSats: 100);
+
+        result.ErrorMessage.Should().Contain("cookie").And.Contain("Nothing was paid");
+        h.Wallet.Verify(w => w.PayInvoiceAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task NonAsciiUrlIsRefusedBeforePaying()
+    {
+        var h = Build(new MockSeller { Document = PaymentRequired(new[] { Requirement() }, url: "https://xn--bcher-kva.example/a") });
+        var result = await h.Client.FetchWithL402Async("https://bücher.example/a", maxSats: 100);
+        result.ErrorMessage.Should().Contain("invalid_exact_lnbtc_request_binding").And.Contain("Nothing was paid");
+        h.Wallet.Verify(w => w.PayInvoiceAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 }

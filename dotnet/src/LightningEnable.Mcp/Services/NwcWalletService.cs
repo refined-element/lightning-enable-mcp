@@ -864,14 +864,171 @@ public class NwcWalletService : IWalletService, IDisposable
         }
     }
 
+    /// <summary>
+    /// Sends a NIP-47 request, choosing the outbound encryption scheme so that a wallet which
+    /// advertises one scheme but only answers the other still works without operator action.
+    ///
+    /// <list type="bullet">
+    /// <item>Pinned scheme (<c>NWC_ENCRYPTION=nip04|nip44_v2</c>): one attempt, exactly as pinned.</item>
+    /// <item>Auto (default), read-only methods: try the verified scheme (or the INFO-event pick),
+    /// and on <c>no_response</c> retry once with the other scheme. The first scheme the wallet
+    /// answers is remembered for the rest of the session.</item>
+    /// <item>Auto, <c>pay_invoice</c>: never sent under two schemes (a slow wallet could settle
+    /// both). If no scheme is verified yet, a read-only <c>get_info</c> negotiation runs first;
+    /// the payment is then sent once, under the verified scheme only.</item>
+    /// </list>
+    ///
+    /// When the wallet answers neither scheme the failure says so plainly: that rules out an
+    /// encryption mismatch and points at the wallet or the connection itself.
+    /// </summary>
     private async Task<NwcSendOutcome> SendNwcRequestAsync(JsonObject request, CancellationToken cancellationToken, byte[]? expectedPaymentHash = null)
+    {
+        if (_config == null || _privateKey == null || _publicKey == null || _myPubkeyHex == null)
+            return NwcSendOutcome.Fail(FailKindUnknown, "NWC connection string not configured");
+
+        if (_config.Encryption != NwcEncryption.Auto)
+        {
+            var pinned = await SendNwcRequestOnceAsync(request, _config.Encryption, RequestReceiveTimeout, cancellationToken, expectedPaymentHash);
+            return pinned.FailureKind == FailKindNoResponse
+                ? NwcSendOutcome.Fail(FailKindNoResponse, PinnedSchemeSilentMessage(_config.Encryption))
+                : pinned;
+        }
+
+        var method = request["method"]?.GetValue<string>();
+        if (method == "pay_invoice")
+        {
+            if (_verifiedEncryption == null)
+            {
+                var negotiation = await NegotiateEncryptionAsync(cancellationToken);
+                if (!negotiation.Success)
+                {
+                    return NwcSendOutcome.Fail(negotiation.FailureKind!,
+                        $"{negotiation.FailureDetail} No payment was sent.");
+                }
+            }
+
+            var scheme = _verifiedEncryption!;
+            var paid = await SendNwcRequestOnceAsync(request, scheme, RequestReceiveTimeout, cancellationToken, expectedPaymentHash);
+            if (paid.FailureKind == FailKindNoResponse)
+            {
+                // The wallet answered this scheme earlier but not now. Do NOT retry the payment
+                // under the other scheme (it may still settle). Forget the verified scheme so the
+                // next call re-negotiates with a read-only request.
+                _verifiedEncryption = null;
+                return NwcSendOutcome.Fail(FailKindNoResponse,
+                    $"Wallet did not answer the payment within {RequestReceiveTimeout.TotalSeconds:0}s using {scheme}, " +
+                    "a scheme it answered earlier this session, so this is not an encryption mismatch. " +
+                    "The payment may still settle: check the wallet's history before paying again.");
+            }
+            return paid;
+        }
+
+        return await SendWithEncryptionFallbackAsync(request, RequestReceiveTimeout, cancellationToken);
+    }
+
+    /// <summary>
+    /// Establishes which scheme the wallet answers with a read-only <c>get_info</c> request
+    /// (any reply, even a NIP-47 error such as RESTRICTED, proves the wallet decrypted it).
+    /// On success <see cref="_verifiedEncryption"/> is set.
+    /// </summary>
+    internal Task<NwcSendOutcome> NegotiateEncryptionAsync(CancellationToken cancellationToken)
+    {
+        var probe = new JsonObject { ["method"] = "get_info", ["params"] = new JsonObject() };
+        return SendWithEncryptionFallbackAsync(probe, ProbeReceiveTimeout, cancellationToken);
+    }
+
+    /// <summary>
+    /// Read-only send with scheme fallback: verified scheme (else the INFO-event pick) first,
+    /// then the other scheme once if the wallet stays silent. Must only be used for requests
+    /// that are safe to send twice.
+    /// </summary>
+    private async Task<NwcSendOutcome> SendWithEncryptionFallbackAsync(
+        JsonObject request, TimeSpan receiveTimeout, CancellationToken cancellationToken)
+    {
+        string primary;
+        if (_verifiedEncryption != null)
+        {
+            primary = _verifiedEncryption;
+        }
+        else
+        {
+            try
+            {
+                primary = await ResolveAutoEncryptionAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return NwcSendOutcome.Fail(FailKindCancelled, "Cancelled while resolving wallet's NIP-47 capabilities");
+            }
+        }
+
+        var first = await SendNwcRequestOnceAsync(request, primary, receiveTimeout, cancellationToken);
+        if (first.Success)
+        {
+            _verifiedEncryption = primary;
+            return first;
+        }
+        if (first.FailureKind != FailKindNoResponse)
+            return first;
+
+        var alternate = OtherScheme(primary);
+        Console.Error.WriteLine($"[NWC] No reply using {primary}; retrying once with {alternate}");
+        var second = await SendNwcRequestOnceAsync(request, alternate, receiveTimeout, cancellationToken);
+        if (second.Success)
+        {
+            Console.Error.WriteLine($"[NWC] Wallet answered {alternate}; using it for the rest of this session");
+            _verifiedEncryption = alternate;
+            return second;
+        }
+        if (second.FailureKind != FailKindNoResponse)
+            return second;
+
+        _verifiedEncryption = null;
+        return NwcSendOutcome.Fail(FailKindNoResponse, BothSchemesSilentMessage(receiveTimeout));
+    }
+
+    internal static string OtherScheme(string scheme) =>
+        scheme == NwcEncryption.Nip44V2 ? NwcEncryption.Nip04 : NwcEncryption.Nip44V2;
+
+    internal static string BothSchemesSilentMessage(TimeSpan perAttempt) =>
+        $"Wallet did not answer with either encryption scheme ({NwcEncryption.Nip44V2} and {NwcEncryption.Nip04}, " +
+        $"{perAttempt.TotalSeconds:0}s each), so this is not an encryption mismatch. The relay accepted the request, " +
+        "but the wallet service is offline or this NWC connection was revoked or deleted in the wallet app. " +
+        "Check the connection still exists in the wallet's Nostr Wallet Connect settings, or create a new one " +
+        "and pass it to setup_wallet. Leave NWC_ENCRYPTION unset.";
+
+    internal static string PinnedSchemeSilentMessage(string pinned) =>
+        $"Wallet did not respond within {RequestReceiveTimeout.TotalSeconds:0}s using {pinned} encryption, " +
+        $"which is pinned by NWC_ENCRYPTION. Unset NWC_ENCRYPTION so the server tries both schemes and keeps " +
+        "the one the wallet answers.";
+
+    /// <summary>
+    /// The scheme the wallet has answered at least once this session (auto mode). Null until a
+    /// reply arrives; cleared when a previously-answering wallet goes silent.
+    /// </summary>
+    private volatile string? _verifiedEncryption;
+
+    /// <summary>Receive window for a real request. Internal + mutable so tests stay fast.</summary>
+    internal static TimeSpan RequestReceiveTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Receive window for each scheme during read-only negotiation. Shorter than a real
+    /// request: a live wallet answers get_info in a few seconds.
+    /// </summary>
+    internal static TimeSpan ProbeReceiveTimeout = TimeSpan.FromSeconds(15);
+
+    internal string? VerifiedEncryption => _verifiedEncryption;
+
+    private async Task<NwcSendOutcome> SendNwcRequestOnceAsync(
+        JsonObject request, string effectiveEncryption, TimeSpan receiveTimeout,
+        CancellationToken cancellationToken, byte[]? expectedPaymentHash = null)
     {
         if (_config == null || _privateKey == null || _publicKey == null || _myPubkeyHex == null)
             return NwcSendOutcome.Fail(FailKindUnknown, "NWC connection string not configured");
 
         // Extract the method from the request so we can filter responses by result_type
         var expectedResultType = request["method"]?.GetValue<string>();
-        Console.Error.WriteLine($"[NWC] Sending request, method: {expectedResultType}, encryption: {_config.Encryption}");
+        Console.Error.WriteLine($"[NWC] Sending request, method: {expectedResultType}, encryption: {effectiveEncryption}");
 
         // Connect first, failing over across ALL advertised relays; report a specific failure
         // kind only if every relay's WS handshake fails. Separating connect from send/receive lets
@@ -907,36 +1064,8 @@ public class NwcWalletService : IWalletService, IDisposable
                 $"WebSocket connection failed for all NWC relays [{string.Join(", ", _config.Relays)}]: {ex.Message}");
         }
 
-        // Resolve the effective encryption scheme up front so both the send path and
-        // the no-response error path can reference it (the latter quotes it back to
-        // the user with a swap hint). When config is "auto" (the default) we fetch
-        // the wallet's NIP-47 INFO event once and cache the choice. Explicit
-        // "nip04"/"nip44_v2" skip the fetch entirely.
-        string effectiveEncryption;
-        try
-        {
-            effectiveEncryption = _config.Encryption == NwcEncryption.Auto
-                ? await ResolveAutoEncryptionAsync(cancellationToken).ConfigureAwait(false)
-                : _config.Encryption;
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            // Dispose the connected socket before this early return — it sits before the big
-            // send/receive try/finally, so the final finally won't run for this path.
-            ws.Dispose();
-            return NwcSendOutcome.Fail(FailKindCancelled, "Cancelled while resolving wallet's NIP-47 capabilities");
-        }
-        catch
-        {
-            // Finding 2: ResolveAutoEncryptionAsync is DESIGNED to swallow all non-cancellation
-            // faults and fall back to NIP-04, but defence-in-depth — any unexpected throw here
-            // (e.g. an ObjectDisposedException from a dispose race) would otherwise escape BEFORE
-            // the send/receive try/finally and leak the connected socket. Dispose it, then let the
-            // exception propagate to PayInvoiceAsync's generic handler.
-            ws.Dispose();
-            throw;
-        }
-
+        // The scheme is chosen by the caller (SendNwcRequestAsync), so there is nothing between
+        // connect and the send/receive try/finally that could leak the socket.
         try
         {
             var createdAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -1007,7 +1136,7 @@ public class NwcWalletService : IWalletService, IDisposable
             var buffer = new byte[8192];
             var responseBuilder = new StringBuilder();
 
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            using var timeout = new CancellationTokenSource(receiveTimeout);
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
 
             while (ws.State == WebSocketState.Open)
@@ -1140,16 +1269,10 @@ public class NwcWalletService : IWalletService, IDisposable
             }
 
             Console.Error.WriteLine("[NWC] Loop ended without response");
-            // Connect succeeded but the wallet never sent a matching reply within 30s.
-            // Most common cause is encryption mismatch — Primal/CoinOS silently drop
-            // events tagged "encryption=nip44_v2"; Alby Hub silently drops NIP-04.
-            // We quote effectiveEncryption (the actually-used scheme, post-auto-resolve)
-            // so the hint points at the *real* mismatch direction.
-            var altScheme = effectiveEncryption == NwcEncryption.Nip44V2 ? NwcEncryption.Nip04 : NwcEncryption.Nip44V2;
+            // Connect succeeded but the wallet never sent a matching reply. The caller decides
+            // what that means (retry under the other scheme, or report both silent).
             return NwcSendOutcome.Fail(FailKindNoResponse,
-                $"Wallet did not respond within 30s using {effectiveEncryption} encryption. " +
-                $"Most common cause: encryption mismatch — try setting NWC_ENCRYPTION={altScheme} " +
-                $"if your wallet (e.g. Alby Hub for nip44_v2; Primal/CoinOS for nip04) requires the other scheme.");
+                $"Wallet did not respond within {receiveTimeout.TotalSeconds:0}s using {effectiveEncryption} encryption.");
         }
         catch (OperationCanceledException)
         {
@@ -1166,12 +1289,9 @@ public class NwcWalletService : IWalletService, IDisposable
                     $"Operation cancelled by caller after sending request (encryption={effectiveEncryption}).");
             }
 
-            Console.Error.WriteLine("[NWC] 30s receive-loop timeout — no matching response from wallet");
-            var altScheme = effectiveEncryption == NwcEncryption.Nip44V2 ? NwcEncryption.Nip04 : NwcEncryption.Nip44V2;
+            Console.Error.WriteLine($"[NWC] {receiveTimeout.TotalSeconds:0}s receive-loop timeout — no matching response from wallet");
             return NwcSendOutcome.Fail(FailKindNoResponse,
-                $"Wallet did not respond within 30s using {effectiveEncryption} encryption. " +
-                $"Most common cause: encryption mismatch — try setting NWC_ENCRYPTION={altScheme} " +
-                $"if your wallet (e.g. Alby Hub for nip44_v2; Primal/CoinOS for nip04) requires the other scheme.");
+                $"Wallet did not respond within {receiveTimeout.TotalSeconds:0}s using {effectiveEncryption} encryption.");
         }
         catch (Exception ex)
         {

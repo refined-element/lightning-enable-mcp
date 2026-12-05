@@ -51,6 +51,16 @@ internal sealed class MockNwcRelay : IAsyncDisposable
     /// </summary>
     public string? InfoEncryptionTag { get; set; }
 
+    /// <summary>
+    /// Schemes this mock wallet actually answers ("nip04", "nip44_v2"). A request under any other
+    /// scheme is acknowledged by the relay (OK) but never answered, which is how real wallets
+    /// behave on an encryption mismatch. Empty = a silent wallet (offline or revoked connection).
+    /// </summary>
+    public HashSet<string> AnsweredSchemes { get; } = new() { "nip04", "nip44_v2" };
+
+    /// <summary>Every decrypted request the mock received, as (method, scheme), answered or not.</summary>
+    public System.Collections.Concurrent.ConcurrentQueue<(string Method, string Scheme)> Requests { get; } = new();
+
     public MockNwcRelay(ECPrivKey walletPriv, string walletPubkeyHex, string preimageHex)
     {
         _walletPriv = walletPriv;
@@ -171,12 +181,13 @@ internal sealed class MockNwcRelay : IAsyncDisposable
                     // Decrypt the request to confirm it's a real pay_invoice (NIP-04 has "?iv=";
                     // NIP-44 v2 is a single base64 blob — auto-detected by DecryptContent).
                     var isNip44Request = !encryptedReq.Contains("?iv=");
+                    var scheme = isNip44Request ? "nip44_v2" : "nip04";
+                    string? method;
                     try
                     {
                         var decryptedReq = NwcWalletService.DecryptContent(encryptedReq, clientPubBytes, _walletPriv);
                         using var reqDoc = JsonDocument.Parse(decryptedReq);
-                        var method = reqDoc.RootElement.GetProperty("method").GetString();
-                        if (method != "pay_invoice") continue;
+                        method = reqDoc.RootElement.GetProperty("method").GetString();
                     }
                     catch
                     {
@@ -184,12 +195,22 @@ internal sealed class MockNwcRelay : IAsyncDisposable
                         continue;
                     }
 
-                    // Reply as a signed kind-23195 event carrying the preimage. NwcWalletService
-                    // filters replies by result_type == "pay_invoice", so the envelope must match.
+                    Requests.Enqueue((method ?? "", scheme));
+                    if (!AnsweredSchemes.Contains(scheme)) continue; // silent, like a mismatched wallet
+
+                    // Reply as a signed kind-23195 event. NwcWalletService filters replies by
+                    // result_type == the request method, so the envelope must match.
+                    JsonObject resultBody = method switch
+                    {
+                        "pay_invoice" => new JsonObject { ["preimage"] = _preimageHex },
+                        "get_balance" => new JsonObject { ["balance"] = 21_000_000 },
+                        "get_info" => new JsonObject { ["alias"] = "mock", ["methods"] = new JsonArray { "pay_invoice", "get_balance", "get_info" } },
+                        _ => new JsonObject()
+                    };
                     var responsePayload = new JsonObject
                     {
-                        ["result_type"] = "pay_invoice",
-                        ["result"] = new JsonObject { ["preimage"] = _preimageHex }
+                        ["result_type"] = method,
+                        ["result"] = resultBody
                     }.ToJsonString();
 
                     // Reply using the same scheme the client used, so a NIP-44 request gets a

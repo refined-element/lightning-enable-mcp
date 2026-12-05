@@ -116,6 +116,42 @@ NWC_FAIL_CANCELLED = "cancelled"
 NWC_FAIL_PROTOCOL = "protocol_error"
 NWC_FAIL_UNKNOWN = "unknown"
 
+# Receive windows (seconds). A real request waits REQUEST; each scheme tried during the
+# read-only get_info negotiation waits PROBE (a live wallet answers in a few seconds).
+# Module-level so tests can shorten them. Mirror of the .NET RequestReceiveTimeout /
+# ProbeReceiveTimeout.
+NWC_REQUEST_RECEIVE_TIMEOUT_SECONDS = 60.0
+NWC_PROBE_RECEIVE_TIMEOUT_SECONDS = 15.0
+
+
+class _NWCNoResponse(NWCError):
+    """The relay took the request but the wallet sent no reply in time (internal)."""
+
+
+def _other_scheme(scheme: str) -> str:
+    return NWC_ENCRYPTION_NIP04 if scheme == NWC_ENCRYPTION_NIP44_V2 else NWC_ENCRYPTION_NIP44_V2
+
+
+def _both_schemes_silent_message(per_attempt: float) -> str:
+    return (
+        f"NWC request failed ({NWC_FAIL_NO_RESPONSE}): wallet did not answer with either "
+        f"encryption scheme ({NWC_ENCRYPTION_NIP44_V2} and {NWC_ENCRYPTION_NIP04}, "
+        f"{per_attempt:.0f}s each), so this is not an encryption mismatch. The relay accepted "
+        "the request, but the wallet service is offline or this NWC connection was revoked or "
+        "deleted in the wallet app. Check the connection still exists in the wallet's Nostr "
+        "Wallet Connect settings, or create a new one and pass it to setup_wallet. Leave "
+        "NWC_ENCRYPTION unset."
+    )
+
+
+def _pinned_scheme_silent_message(method: str, pinned: str) -> str:
+    return (
+        f"NWC request failed ({NWC_FAIL_NO_RESPONSE}): wallet did not respond to '{method}' "
+        f"within {NWC_REQUEST_RECEIVE_TIMEOUT_SECONDS:.0f}s using {pinned} encryption, which is "
+        "pinned by NWC_ENCRYPTION. Unset NWC_ENCRYPTION so the server tries both schemes and "
+        "keeps the one the wallet answers."
+    )
+
 
 @dataclass
 class NWCConfig:
@@ -565,6 +601,9 @@ class NWCWallet:
         # so we don't open N relay connections at startup.
         self._resolved_auto_encryption: str | None = None
         self._auto_resolve_lock = asyncio.Lock()
+        # The scheme the wallet has answered at least once this session (auto mode).
+        # None until a reply arrives; cleared when a previously-answering wallet goes silent.
+        self.verified_encryption: str | None = None
 
     async def connect(self) -> None:
         """Connect to the relay."""
@@ -837,26 +876,102 @@ class NWCWallet:
 
     async def _send_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         """
-        Send an NWC request and wait for response.
+        Send an NWC request and wait for the response, choosing the outbound encryption so a
+        wallet that advertises one scheme but only answers the other still works.
 
-        Args:
-            method: NIP-47 method name
-            params: Request parameters
+        - Pinned scheme (``NWC_ENCRYPTION=nip04|nip44_v2``): one attempt, as pinned.
+        - Auto (default), read-only methods: try the verified scheme (else the INFO-event
+          pick), and on no response retry once with the other scheme. The scheme the wallet
+          answers is remembered for the session.
+        - Auto, ``pay_invoice``: never sent under two schemes (a slow wallet could settle
+          both). If no scheme is verified yet, a read-only ``get_info`` negotiation runs
+          first; the payment is then sent once, under the verified scheme.
 
-        Returns:
-            Response dict
+        Mirror of the .NET ``SendNwcRequestAsync``.
+        """
+        if self.config.encryption != NWC_ENCRYPTION_AUTO:
+            pinned = self.config.encryption
+            try:
+                return await self._send_once(
+                    method, params, pinned, NWC_REQUEST_RECEIVE_TIMEOUT_SECONDS
+                )
+            except _NWCNoResponse:
+                raise NWCError(_pinned_scheme_silent_message(method, pinned)) from None
+
+        if method == "pay_invoice":
+            if self.verified_encryption is None:
+                try:
+                    await self.negotiate_encryption()
+                except NWCError as e:
+                    raise NWCError(f"{e} No payment was sent.") from None
+            scheme = self.verified_encryption
+            assert scheme is not None
+            try:
+                return await self._send_once(
+                    method, params, scheme, NWC_REQUEST_RECEIVE_TIMEOUT_SECONDS
+                )
+            except _NWCNoResponse:
+                # Answered earlier, silent now. Do NOT retry the payment under the other
+                # scheme (it may still settle); re-negotiate on the next call instead.
+                self.verified_encryption = None
+                raise NWCError(
+                    f"NWC request failed ({NWC_FAIL_NO_RESPONSE}): wallet did not answer the "
+                    f"payment within {NWC_REQUEST_RECEIVE_TIMEOUT_SECONDS:.0f}s using {scheme}, "
+                    "a scheme it answered earlier this session, so this is not an encryption "
+                    "mismatch. The payment may still settle: check the wallet's history before "
+                    "paying again."
+                ) from None
+
+        return await self._send_with_encryption_fallback(
+            method, params, NWC_REQUEST_RECEIVE_TIMEOUT_SECONDS
+        )
+
+    async def negotiate_encryption(self) -> dict[str, Any]:
+        """
+        Establish which scheme the wallet answers using a read-only ``get_info`` request.
+        Any reply, even a NIP-47 error such as RESTRICTED, proves the wallet decrypted it.
+        Sets ``verified_encryption`` on success.
+        """
+        return await self._send_with_encryption_fallback(
+            "get_info", {}, NWC_PROBE_RECEIVE_TIMEOUT_SECONDS
+        )
+
+    async def _send_with_encryption_fallback(
+        self, method: str, params: dict[str, Any], receive_timeout: float
+    ) -> dict[str, Any]:
+        """Read-only send: primary scheme, then the other once if the wallet stays silent."""
+        primary = self.verified_encryption or await self._resolve_auto_encryption()
+        try:
+            response = await self._send_once(method, params, primary, receive_timeout)
+            self.verified_encryption = primary
+            return response
+        except _NWCNoResponse:
+            pass
+
+        alternate = _other_scheme(primary)
+        logger.info("NWC: no reply using %s; retrying once with %s", primary, alternate)
+        try:
+            response = await self._send_once(method, params, alternate, receive_timeout)
+        except _NWCNoResponse:
+            self.verified_encryption = None
+            raise NWCError(_both_schemes_silent_message(receive_timeout)) from None
+        logger.info("NWC: wallet answered %s; using it for the rest of this session", alternate)
+        self.verified_encryption = alternate
+        return response
+
+    async def _send_once(
+        self,
+        method: str,
+        params: dict[str, Any],
+        effective_encryption: str,
+        receive_timeout: float,
+    ) -> dict[str, Any]:
+        """
+        One request under one scheme. Raises ``_NWCNoResponse`` when the wallet does not
+        reply within ``receive_timeout``; the caller decides what that means.
         """
         if not self._connected or not self._ws:
             await self.connect()
-
-        # Resolve outbound encryption. When config is "auto" (the default) we
-        # fetch the wallet's NIP-47 INFO event once and cache the choice.
-        # Explicit "nip04"/"nip44_v2" skip the fetch entirely. Inbound
-        # auto-detects so this only affects outbound.
-        if self.config.encryption == NWC_ENCRYPTION_AUTO:
-            effective_encryption = await self._resolve_auto_encryption()
-        else:
-            effective_encryption = self.config.encryption
 
         request = {"method": method, "params": params}
         if effective_encryption == NWC_ENCRYPTION_NIP44_V2:
@@ -909,27 +1024,13 @@ class NWCWallet:
 
         # Wait for response with timeout
         try:
-            response = await asyncio.wait_for(future, timeout=60.0)
+            response = await asyncio.wait_for(future, timeout=receive_timeout)
             return response
         except asyncio.TimeoutError:
-            # Improved error: tell the user the most common cause is an outbound
-            # encryption mismatch (Primal/CoinOS silently drop nip44_v2; Alby Hub
-            # silently drops nip04) and how to opt into the other scheme.
-            # We quote effective_encryption (the actually-used scheme, post-
-            # auto-resolve) so the hint points at the *real* mismatch direction.
-            alt_scheme = (
-                NWC_ENCRYPTION_NIP04
-                if effective_encryption == NWC_ENCRYPTION_NIP44_V2
-                else NWC_ENCRYPTION_NIP44_V2
-            )
-            raise NWCError(
-                f"NWC request failed ({NWC_FAIL_NO_RESPONSE}): wallet did not respond "
-                f"to '{method}' within 60s using {effective_encryption} encryption. "
-                f"Most common cause: encryption mismatch — try setting "
-                f"NWC_ENCRYPTION={alt_scheme} if your wallet "
-                f"(e.g. Alby Hub for nip44_v2; Primal/CoinOS for nip04) requires "
-                f"the other scheme."
-            )
+            raise _NWCNoResponse(
+                f"NWC request failed ({NWC_FAIL_NO_RESPONSE}): wallet did not respond to "
+                f"'{method}' within {receive_timeout:.0f}s using {effective_encryption} encryption."
+            ) from None
         finally:
             del self._pending_requests[event["id"]]
             # Unsubscribe

@@ -225,13 +225,17 @@ async def access_l402_resource(
             "l402", context=_redact_url_for_display(url), policy=payment_policy
         )
         with receipt_scope:
-            response_text, amount_paid, payment_receipt = await l402_client.fetch(
+            fetched = await l402_client.fetch(
                 url=url,
                 method=method,
                 headers=headers,
                 body=body,
                 max_sats=max_sats,
             )
+        response_text, amount_paid, payment_receipt = fetched
+        # Set only when the payment went over x402 (PAYMENT-REQUIRED); L402/MPP results are
+        # plain tuples, so their output below is unchanged.
+        x402_details = getattr(fetched, "x402", None)
 
         # PASSIVE: the client (l402_client.fetch) already recorded the spend + payment
         # history + cooldown EXACTLY ONCE. The tool must NOT record any of that again — it
@@ -266,6 +270,14 @@ async def access_l402_resource(
         # Draft-00 Payment-Receipt from the server, when present (payment hash only —
         # never the preimage). None for legacy/L402 endpoints.
         result["paymentReceipt"] = payment_receipt
+
+        if x402_details is not None:
+            # x402 over Lightning: which protocol paid, plus the seller's settlement
+            # response (PAYMENT-RESPONSE; its transaction is the payment hash).
+            result["protocol"] = "x402"
+            result["scheme"] = x402_details.get("scheme")
+            result["network"] = x402_details.get("network")
+            result["paymentResponse"] = x402_details.get("paymentResponse")
 
         if session_info:
             result["session"] = session_info
@@ -315,7 +327,26 @@ async def access_l402_resource(
                 "amountSats": amount_paid,
                 "l402Token": l402_token,
             }
-            if isinstance(e, L402RedirectError):
+            x402_details = getattr(e, "x402", None) if getattr(e, "protocol", None) == "x402" else None
+            if x402_details is not None:
+                # x402: the token is the PAYMENT-SIGNATURE header value, not an
+                # Authorization credential — say exactly how to reuse it.
+                error_result["payment"].update({
+                    "protocol": "x402",
+                    "scheme": x402_details.get("scheme"),
+                    "network": x402_details.get("network"),
+                    "paymentHeader": x402_details.get("paymentHeader"),
+                })
+                if x402_details.get("paymentResponse") is not None:
+                    error_result["paymentResponse"] = x402_details["paymentResponse"]
+                retry_target = e.location if isinstance(e, L402RedirectError) else "the endpoint"
+                error_result["message"] = (
+                    f"Payment succeeded ({amount_paid} sats) over x402, but the paid request did not "
+                    f"complete. You have ALREADY PAID — do NOT pay again. Retry {retry_target} with the "
+                    "same method, headers and body, adding the header PAYMENT-SIGNATURE set to the "
+                    "l402Token value above."
+                )
+            elif isinstance(e, L402RedirectError):
                 error_result["message"] = (
                     f"Payment succeeded ({amount_paid} sats). The resource redirected to {e.location}. "
                     "You have ALREADY PAID — do NOT pay again. Retry the redirect target with the l402Token above."

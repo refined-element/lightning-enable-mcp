@@ -5,6 +5,8 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-05
+
 ### Added
 
 - **x402 over Lightning in `access_l402_resource`, both ports.** A 402 that carries no usable

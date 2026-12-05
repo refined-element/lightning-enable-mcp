@@ -59,6 +59,34 @@ Payment tools MUST call `RequestConfirmationAsync` / `request_confirmation` rath
 minting a code themselves — that single entry point is what enforces the refuse path and the
 fail-closed cancel.
 
+## x402 over Lightning (buyer side)
+
+`access_l402_resource` (and every other caller of the shared paid-HTTP client) pays x402 v2
+`exact`/`lnbtc` challenges. Spec: x402-foundation/x402 `specs/schemes/exact/scheme_exact_lnbtc.md`
+plus `specs/transports-v2/http.md`.
+
+- **Selection order is load-bearing:** L402 > MPP (modern > legacy) > x402. x402 runs only when
+  `WWW-Authenticate` has no usable L402/MPP challenge AND the 402 carries `PAYMENT-REQUIRED`;
+  otherwise the pre-existing error/flow is unchanged byte for byte. Only mainnet
+  (`lnbtc:000000000019d6689c085ae165831e93`) and the `http:1` binding are paid; testnet and
+  `mcp:1` are refused, never treated as another profile.
+- **Every check runs before the wallet** (`X402Lnbtc.SelectOffer` / `x402_lnbtc.select_offer`):
+  the request hash is computed from the request exactly as sent (URL as sent, caller + default
+  headers, content headers, Host, body bytes) and must equal both `extra.requestHash` and the
+  invoice's signed description hash; signer must be `payTo`; msat amount, currency, expiry and
+  clock checks. Error reasons are the spec's stable strings.
+- **Money path is shared with L402:** same reservation, wallet seam (receipt + idempotency
+  decorators), cooldown, history and tool-level budget/confirmation. Budget amount = msat
+  rounded UP. OpenNode is refused before paying. The preimage must hash to the invoice's
+  payment hash before any `PAYMENT-SIGNATURE` is built (uppercase hex is normalized).
+- **Never pays twice:** one wallet call per fetch; a failed paid retry returns the settled amount
+  and the `PAYMENT-SIGNATURE` value (`l402Token`) with `protocol: "x402"`.
+- Key files: .NET `Services/X402/` (`X402Lnbtc`, `Bolt11Strict`, `X402Json`) +
+  `L402HttpClient.HandleX402ChallengeAsync`; Python `x402_lnbtc.py` + `L402Client._fetch_x402`.
+- Shared fixtures in `shared/`: `x402-exact-lnbtc-vectors.json` (verbatim from x402 PR #3727,
+  `fixture_version` 1 — refresh when the spec merges them), `x402-lnbtc-client-hostile-cases.json`,
+  `x402-bitrefill-challenge.json` (read-only live capture; nothing was paid).
+
 ## Bug Fix Workflow
 
 When a bug is reported, do NOT immediately start trying to fix it. Follow this process:

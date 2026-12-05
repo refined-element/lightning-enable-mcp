@@ -16,7 +16,7 @@ namespace LightningEnable.Mcp.Tools;
 public static class AccessL402ResourceTool
 {
     /// <summary>
-    /// Fetches a URL, automatically paying any L402 challenge.
+    /// Fetches a URL, automatically paying any L402, MPP or x402 (exact/lnbtc) challenge.
     /// </summary>
     /// <param name="url">The URL to fetch.</param>
     /// <param name="method">HTTP method: GET or HEAD only. Defaults to GET. Any other method is refused before any request or payment.</param>

@@ -23,7 +23,7 @@ Lightning Enable MCP provides tools for AI agents (like Claude) to:
 
 - **Pay Lightning invoices** — Send payments to any BOLT11 invoice
 - **Discover APIs** — Search the L402 API registry by keyword/category, or fetch a specific API's manifest
-- **Access L402-protected APIs** — Automatically handle L402 payment challenges
+- **Access L402-protected APIs** — Automatically handle L402, MPP, and x402 (Lightning) payment challenges
 - **Control spending** — Set per-request and session budgets
 - **Track payments** — View payment history and wallet balance
 - **Sell services (L402 Producer)** — Create L402 payment challenges and verify payments, enabling agents to be full commerce participants that both buy and sell
@@ -238,7 +238,11 @@ Pay a Lightning invoice directly and get the preimage as proof of payment.
 
 ### access_l402_resource
 
-Fetch a URL with automatic L402 payment handling. Requires a wallet that returns preimage (Strike, LND, CoinOS, CLINK, Alby Hub).
+Fetch a URL with automatic L402, MPP, and x402 (Lightning) payment handling. Requires a wallet that returns preimage (Strike, LND, CoinOS, CLINK, Alby Hub).
+
+**Supported 402 protocols.** The tool pays classic L402 (`WWW-Authenticate: L402`), MPP (`WWW-Authenticate: Payment`, legacy and draft-00), and x402 version 2 over Lightning (the [`exact` scheme on `lnbtc`](https://github.com/x402-foundation/x402/blob/main/specs/schemes/exact/scheme_exact_lnbtc.md), offered in a `PAYMENT-REQUIRED` header). x402 is used only when the 402 has no usable L402 or MPP challenge, so an endpoint that offers both is paid over L402 as before. Only Lightning mainnet (`lnbtc:000000000019d6689c085ae165831e93`) is paid; x402 options on other networks are ignored.
+
+Before an x402 invoice is paid, the server checks that it is signed by the seller's `payTo` key, that its amount equals the quoted `amount` (in millisatoshis, rounded up to whole sats for `maxSats` and the budget), that its expiry equals `maxTimeoutSeconds` and it has not expired, and that its description hash commits to this exact request (method, URL, body, and the headers the seller binds), computed locally. Any mismatch refuses the payment and names the reason. OpenNode cannot return a preimage, so x402 payments are refused before paying with it. After paying, the request is sent again with a `PAYMENT-SIGNATURE` header; the result adds `protocol: "x402"`, `scheme`, `network`, and the seller's `paymentResponse`. If the paid request fails, the result says the payment settled and returns the `PAYMENT-SIGNATURE` value as `l402Token`, so you can retry without paying again.
 
 | Name | Type | Required | Default | Description |
 |------|------|----------|---------|-------------|

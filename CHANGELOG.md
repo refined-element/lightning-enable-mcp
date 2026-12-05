@@ -5,6 +5,20 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
 
 ## [Unreleased]
 
+### Fixed
+
+- **NWC: automatic NIP-04 / NIP-44 v2 fallback, both ports.** With `NWC_ENCRYPTION` unset
+  (auto), a read-only request that gets no reply under the advertised scheme is retried once
+  under the other, and the scheme the wallet answers is kept for the session. This fixes
+  wallets whose INFO event advertises one scheme but answer only the other. `pay_invoice` is
+  never sent under two schemes: if no scheme is verified yet, a read-only `get_info` finds it
+  first, and the payment goes out once. If the wallet stops answering a scheme it answered
+  earlier, the payment is not retried, and the error says it may still settle.
+- **NWC: no-response errors say what they mean.** If neither scheme gets a reply, the error
+  says this is not an encryption mismatch and that the wallet is offline or the connection
+  was revoked. It no longer suggests changing `NWC_ENCRYPTION`. A pinned scheme that gets no
+  reply says to unset the pin.
+
 ## [2.4.0] - 2026-11-14
 
 ### Added

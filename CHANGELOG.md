@@ -5,8 +5,40 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
 
 ## [Unreleased]
 
+### Added
+
+- **x402 over Lightning in `access_l402_resource`, both ports.** A 402 that carries no usable
+  L402 or MPP challenge but offers x402 version 2 `exact` on `lnbtc` (mainnet) in a
+  `PAYMENT-REQUIRED` header is now paid in the same tool call. No new tool, no new argument.
+  Before paying, the client runs every check in the spec's Client Payment Construction section:
+  strict BOLT11 decode, invoice signed by `payTo` (the `n` field or key recovery), amount equal
+  to the quoted millisatoshis, currency prefix, expiry equal to `maxTimeoutSeconds`, creation
+  time and expiry against the clock (60-second skew), and the `http:1` request binding: the
+  invoice's description hash and `extra.requestHash` must both equal the SHA-256 of the RFC 8785
+  (JCS) binding object the client builds from the request it sends. The payment uses the same
+  budget, confirmation, reservation, receipt and history path as an L402 payment of the same
+  size, with the msat amount rounded up to whole sats; OpenNode is refused before paying. The
+  request is replayed with `PAYMENT-SIGNATURE`; the result adds `protocol: "x402"`, `scheme`,
+  `network` and the parsed `PAYMENT-RESPONSE`. A failed paid retry reports the settled payment
+  and returns the `PAYMENT-SIGNATURE` value so the agent can retry without paying again. L402
+  and MPP endpoints, including ones that also offer x402, behave exactly as before. Testnet,
+  `mcp:1` bindings and the manual `pay_l402_challenge` tool are not supported for x402. Both
+  ports run the spec's shared vectors (`shared/x402-exact-lnbtc-vectors.json`).
+  Also refused before paying: a binding that names `cookie` or a transport-managed header
+  (`connection`, `transfer-encoding`, ...), whose value on the paid retry the client cannot
+  guarantee (including tracing headers such as `traceparent`), and a non-ASCII request URL
+  (use the punycode host). `accepted` echoes the seller's original JSON text in both ports. Once
+  the wallet reports a
+  payment, no outcome (hostile `PAYMENT-RESPONSE`, body-read failure, recorder failure) reads
+  as unpaid.
+
 ### Fixed
 
+- **A paid result never becomes an error over display-only steps, both ports.** A BTC price
+  outage after payment no longer turns `access_l402_resource`, `pay_l402_challenge` or
+  `pay_invoice` into `success: false` (in .NET `pay_invoice` it also released the committed
+  reservation); the USD figure is omitted instead. Python likewise ignores a failure to read
+  session totals or write the success history entry after payment.
 - **NWC: automatic NIP-04 / NIP-44 v2 fallback, both ports.** With `NWC_ENCRYPTION` unset
   (auto), a read-only request that gets no reply under the advertised scheme is retried once
   under the other, and the scheme the wallet answers is kept for the session. This fixes

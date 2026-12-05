@@ -16,7 +16,7 @@ namespace LightningEnable.Mcp.Tools;
 public static class AccessL402ResourceTool
 {
     /// <summary>
-    /// Fetches a URL, automatically paying any L402 challenge.
+    /// Fetches a URL, automatically paying any L402, MPP or x402 (exact/lnbtc) challenge.
     /// </summary>
     /// <param name="url">The URL to fetch.</param>
     /// <param name="method">HTTP method: GET or HEAD only. Defaults to GET. Any other method is refused before any request or payment.</param>
@@ -270,6 +270,21 @@ public static class AccessL402ResourceTool
                     catch { /* USD conversion is best-effort */ }
                 }
 
+                if (result.X402 != null && result.PaidAmountSats > 0)
+                {
+                    return JsonSerializer.Serialize(new
+                    {
+                        success = false,
+                        url = result.Url,
+                        statusCode = result.StatusCode,
+                        error = result.ErrorMessage,
+                        redirect_location = result.RedirectLocation,
+                        receipt_written = (bool?)(receiptScope.ReceiptWritten ?? false),
+                        payment = X402Payment(result, redirectAmountUsd, note: null),
+                        paymentResponse = X402PaymentResponse(result.X402)
+                    });
+                }
+
                 return JsonSerializer.Serialize(new
                 {
                     success = false,
@@ -297,9 +312,25 @@ public static class AccessL402ResourceTool
                 {
                     // Budget recording and payment history are handled by L402HttpClient.FetchWithL402Async()
 
-                    var amountUsd = priceService != null
-                        ? await priceService.SatsToUsdAsync(result.PaidAmountSats, cancellationToken)
-                        : 0m;
+                    // Best-effort: a price outage must never turn this paid result into an error.
+                    var amountUsd = await PaidUsd.TryConvertAsync(priceService, result.PaidAmountSats, cancellationToken);
+
+                    if (result.X402 != null)
+                    {
+                        // x402 over Lightning: same shape plus which scheme/network paid and the
+                        // seller's settlement response. L402/MPP output below is unchanged.
+                        return JsonSerializer.Serialize(new
+                        {
+                            success = true,
+                            url = result.Url,
+                            statusCode = result.StatusCode,
+                            contentType = result.ContentType,
+                            content = result.Content,
+                            receipt_written = receiptScope.ReceiptWritten ?? false,
+                            payment = X402Payment(result, amountUsd, note: null),
+                            paymentResponse = X402PaymentResponse(result.X402)
+                        });
+                    }
 
                     return JsonSerializer.Serialize(new
                     {
@@ -313,7 +344,7 @@ public static class AccessL402ResourceTool
                         {
                             paid = true,
                             amountSats = result.PaidAmountSats,
-                            amountUsd = Math.Round(amountUsd, 2),
+                            amountUsd,
                             l402Token = result.L402Token,
                             protocol = result.Protocol ?? "L402"
                         },
@@ -355,6 +386,24 @@ public static class AccessL402ResourceTool
                             amountUsd = Math.Round(await priceService.SatsToUsdAsync(result.PaidAmountSats, cancellationToken), 2);
                     }
                     catch { /* USD conversion is best-effort — never lose the token */ }
+
+                    if (result.X402 != null)
+                    {
+                        return JsonSerializer.Serialize(new
+                        {
+                            success = false,
+                            alreadyPaid = true,
+                            url = result.Url,
+                            statusCode = result.StatusCode,
+                            error = result.ErrorMessage,
+                            receipt_written = receiptScope.ReceiptWritten ?? false,
+                            payment = X402Payment(result, amountUsd,
+                                note: "Payment succeeded over x402 but the paid request did not complete. You have ALREADY " +
+                                      "PAID — do NOT pay again. Retry the same request (same method, URL, headers and body) " +
+                                      "adding the header PAYMENT-SIGNATURE set to the l402Token value above."),
+                            paymentResponse = X402PaymentResponse(result.X402)
+                        });
+                    }
 
                     return JsonSerializer.Serialize(new
                     {
@@ -419,6 +468,50 @@ public static class AccessL402ResourceTool
     /// in tool results — the caller already supplied it.
     /// </summary>
     internal static string RedactUrl(string url) => UrlRedaction.RedactUrl(url);
+
+    /// <summary>
+    /// The <c>payment</c> object for an x402 payment: the L402 fields (the credential in
+    /// <c>l402Token</c> is the base64 <c>PAYMENT-SIGNATURE</c> value) plus scheme, network and
+    /// the header the credential belongs in.
+    /// </summary>
+    private static object X402Payment(L402FetchResult result, decimal? amountUsd, string? note) => note == null
+        ? new
+        {
+            paid = true,
+            amountSats = result.PaidAmountSats,
+            amountUsd,
+            l402Token = result.L402Token,
+            protocol = result.Protocol ?? "x402",
+            scheme = result.X402!.Scheme,
+            network = result.X402.Network,
+            paymentHeader = result.X402.PaymentHeader
+        }
+        : new
+        {
+            paid = true,
+            amountSats = result.PaidAmountSats,
+            amountUsd,
+            l402Token = result.L402Token,
+            protocol = result.Protocol ?? "x402",
+            scheme = result.X402!.Scheme,
+            network = result.X402.Network,
+            paymentHeader = result.X402.PaymentHeader,
+            note
+        };
+
+    /// <summary>The seller's parsed PAYMENT-RESPONSE (payment hash, never a preimage), or null.</summary>
+    private static object? X402PaymentResponse(X402PaymentDetails details) => details.PaymentResponse == null
+        ? null
+        : new
+        {
+            success = details.PaymentResponse.Success,
+            transaction = details.PaymentResponse.Transaction,
+            network = details.PaymentResponse.Network,
+            errorReason = details.PaymentResponse.ErrorReason,
+            errorMessage = details.PaymentResponse.ErrorMessage,
+            payer = details.PaymentResponse.Payer,
+            amount = details.PaymentResponse.Amount
+        };
 
     /// <summary>
     /// Validates URL to prevent SSRF attacks.

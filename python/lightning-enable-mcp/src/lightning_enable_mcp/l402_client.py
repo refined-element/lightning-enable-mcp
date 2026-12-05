@@ -10,6 +10,8 @@ import hashlib
 import json
 import logging
 import re
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
@@ -17,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 from bolt11 import decode as decode_bolt11
 
+from . import x402_lnbtc
 from ._redirect import resolve_redirect_location
 from ._url_redact import redact_url_for_display
 from ._version import USER_AGENT_PYTHON
@@ -66,6 +69,10 @@ class L402RedirectError(L402Error):
         # redirect. Defaulted so callers can read them unconditionally.
         self.amount_paid: int | None = None
         self.l402_token: str | None = None
+        # Set by the x402 path only ("x402" + scheme/network/settlement details), so the
+        # tool can tell the agent which header to retry with. None for L402/MPP.
+        self.protocol: str | None = None
+        self.x402: dict | None = None
         if location:
             super().__init__(
                 f"Resource redirected to {location}. Call this tool again with that URL."
@@ -406,6 +413,35 @@ def _parse_modern_mpp_challenge(
     )
 
 
+class FetchResult(tuple):
+    """``(text, amount_paid_sats, payment_receipt)`` — still unpacks as the 3-tuple every
+    caller destructures — plus the protocol details of an x402 payment.
+
+    ``protocol`` is ``"x402"`` and ``x402`` holds ``scheme``, ``network``, ``paymentHeader``
+    and the parsed ``paymentResponse`` (SettlementResponse) when the payment went over
+    x402; both are None for L402/MPP, whose results stay plain tuples.
+    """
+
+    protocol: str | None = None
+    x402: dict | None = None
+
+    def __new__(cls, text: str, amount_paid: int | None, payment_receipt: dict | None,
+                *, protocol: str | None = None, x402: dict | None = None) -> "FetchResult":
+        instance = super().__new__(cls, (text, amount_paid, payment_receipt))
+        instance.protocol = protocol
+        instance.x402 = x402
+        return instance
+
+
+def _x402_refusal(error: x402_lnbtc.X402LnbtcError) -> L402Error:
+    """A pre-payment x402 refusal as the client's L402Error, naming the spec reason."""
+    refusal = L402Error(
+        f"x402 payment refused ({error.reason}): {error.message}. Nothing was paid."
+    )
+    refusal.reason = error.reason  # type: ignore[attr-defined]
+    return refusal
+
+
 # Generic paid HTTP is read-only: these are the only methods a caller-chosen URL may be
 # fetched (and paid for) with. See L402MethodNotAllowedError for the rationale.
 GENERIC_PAID_HTTP_METHODS: frozenset[str] = frozenset({"GET", "HEAD"})
@@ -450,6 +486,8 @@ class L402Client:
         budget_service: "BudgetService | None" = None,
         payment_history_service: "PaymentHistoryService | None" = None,
         receipt_service: "ReceiptService | None" = None,
+        *,
+        clock: "Callable[[], float] | None" = None,
     ) -> None:
         """
         Initialize L402 client.
@@ -464,8 +502,11 @@ class L402Client:
             receipt_service: ReceiptService — after a paid retry returns, the client appends
                 the request/response SHA-256 of the exchange (hashes only, never bodies) so a
                 later attestation can reference them. Optional.
+            clock: Unix-seconds clock for the x402 invoice expiry/creation checks. Defaults
+                to ``time.time``; tests pin it.
         """
         self.wallet = wallet
+        self._clock = clock or time.time
         self._budget_service = budget_service
         self._payment_history_service = payment_history_service
         self._receipt_service = receipt_service
@@ -806,11 +847,29 @@ class L402Client:
             # Use get_list to properly handle multiple WWW-Authenticate headers
             # (httpx may comma-join them into a single string otherwise)
             www_auth_values = response.headers.get_list("WWW-Authenticate")
+            # x402 (PAYMENT-REQUIRED) is the THIRD option: chosen only when the 402 carries
+            # no usable L402/MPP challenge, so an endpoint that speaks L402 or MPP is paid
+            # exactly as before even when it also advertises x402.
+            # First field line only (httpx's .get would comma-join repeated lines into
+            # invalid base64); parity with the .NET port.
+            x402_values = response.headers.get_list(x402_lnbtc.PAYMENT_REQUIRED_HEADER)
+            x402_header = x402_values[0] if x402_values else None
             if not www_auth_values:
+                if x402_header is not None:
+                    return await self._fetch_x402(
+                        x402_header, response, url, method, headers, content, max_sats
+                    )
                 raise L402Error("402 response without WWW-Authenticate header")
 
             # Parse each header value separately, preferring L402 over MPP
-            challenge = self._select_best_challenge(www_auth_values)
+            try:
+                challenge = self._select_best_challenge(www_auth_values)
+            except L402Error:
+                if x402_header is None:
+                    raise
+                return await self._fetch_x402(
+                    x402_header, response, url, method, headers, content, max_sats
+                )
 
             # Modern draft-00 sanity check: an expired challenge must never be paid.
             if isinstance(challenge, MppChallenge) and challenge.is_modern and challenge.is_expired():
@@ -958,6 +1017,221 @@ class L402Client:
             raise L402Error(f"Request failed: {response.status_code} {response.text[:200]}")
 
         return response.text, None, None
+
+    def _wallet_cannot_return_preimage(self) -> bool:
+        """True when the configured wallet is known never to return a payment preimage
+        (OpenNode). x402 ``exact``/``lnbtc`` forbids choosing the scheme with such a wallet,
+        so the payment is refused BEFORE any money moves."""
+        from .opennode_wallet import OpenNodeWallet
+        from .receipt_service import unwrap_wallet
+
+        return isinstance(unwrap_wallet(self.wallet), OpenNodeWallet)
+
+    def _x402_binding_request(
+        self, response: Any, url: str, method: str, headers: dict[str, str], content: bytes | None
+    ) -> "x402_lnbtc.HttpRequestForBinding":
+        """The request that drew the 402, exactly as httpx sent it (method, URL, every header
+        line including client defaults, body bytes) — the request the retry replays."""
+        if any(ord(c) > 0x7E or ord(c) < 0x21 for c in url):
+            # Non-ASCII (IDN host or raw Unicode path): the two ports' HTTP stacks do not
+            # normalize these identically, so neither port binds them. Same refusal in .NET.
+            raise x402_lnbtc.X402LnbtcError(
+                "invalid_exact_lnbtc_request_binding",
+                "the request URL must be ASCII (use the punycode host and percent-encoded path)",
+            )
+        try:
+            sent = response.request
+        except RuntimeError:  # a hand-built Response with no request attached
+            sent = self._http_client.build_request(method=method, url=url, headers=headers, content=content)
+        return x402_lnbtc.HttpRequestForBinding(
+            method=sent.method,
+            url=str(sent.url),
+            body=content or b"",
+            header_lines=[(k.decode("latin-1"), v.decode("latin-1")) for k, v in sent.headers.raw],
+        )
+
+    @staticmethod
+    def _x402_paid_error(message: str, amount_sats: int, token: str | None, details: dict) -> L402Error:
+        err = L402Error(message)
+        err.amount_paid = amount_sats  # type: ignore[attr-defined]
+        err.l402_token = token  # type: ignore[attr-defined]
+        err.protocol = "x402"  # type: ignore[attr-defined]
+        err.x402 = details  # type: ignore[attr-defined]
+        return err
+
+    async def _fetch_x402(
+        self,
+        header_value: str,
+        response: Any,
+        url: str,
+        method: str,
+        headers: dict[str, str],
+        content: bytes | None,
+        max_sats: int,
+    ) -> FetchResult:
+        """Pay an x402 ``exact``/``lnbtc`` challenge and replay the request with
+        ``PAYMENT-SIGNATURE``. Same budget, reservation, cooldown, history and receipt path
+        as an L402 payment of the same size; every spec check runs before the wallet."""
+        try:
+            request = self._x402_binding_request(response, url, method, headers, content)
+            offer = x402_lnbtc.select_offer(header_value, request, now=int(self._clock()))
+            # Build the credential's exact shape BEFORE paying, so nothing about the seller's
+            # requirement can make it fail after the wallet has paid.
+            x402_lnbtc.build_payment_signature(offer, "00" * 32)
+        except x402_lnbtc.X402LnbtcError as e:
+            raise _x402_refusal(e) from None
+
+        if self._wallet_cannot_return_preimage():
+            raise L402Error(
+                "x402 payment refused (invalid_exact_lnbtc_payer_preimage_required): the configured "
+                "wallet (OpenNode) does not return a payment preimage, which an x402 Lightning payment "
+                "needs as its proof. Nothing was paid. Use an NWC, LND or Strike wallet."
+            )
+
+        amount_sats = offer.amount_sats  # msat rounded UP
+        if amount_sats > max_sats:
+            raise L402BudgetExceededError(
+                f"Invoice amount {amount_sats} sats exceeds maximum {max_sats} sats"
+            )
+
+        details: dict[str, Any] = {
+            "scheme": offer.scheme,
+            "network": offer.network,
+            "paymentHeader": x402_lnbtc.PAYMENT_SIGNATURE_HEADER,
+        }
+
+        # Same primitives as the L402 path: reserve BEFORE paying, release on a proven
+        # failure, commit + cooldown once money has moved.
+        reservation_id = await self._reserve(amount_sats)
+        logger.info(f"Paying x402 invoice for {amount_sats} sats")
+        try:
+            preimage = await self.wallet.pay_invoice(offer.invoice)
+        except PaymentProofUnavailableError as e:
+            e.amount_paid = amount_sats
+            self._commit_spend_and_arm_cooldown(reservation_id, amount_sats)
+            raise
+        except asyncio.CancelledError:
+            self._release_reservation(reservation_id)
+            raise
+        except Exception:
+            self._release_reservation(reservation_id)
+            raise
+
+        if not preimage:
+            # The wallet contract: a falsy return is a failed payment (no receipt is written
+            # for it either), so nothing is committed.
+            self._release_reservation(reservation_id)
+            raise L402PaymentError("Payment failed: the wallet returned no result")
+
+        # ONCE THE WALLET REPORTS SUCCESS, NO PATH MAY READ AS UNPAID. Everything below runs
+        # inside this guard: any exception (hostile input, a recorder failure, a bug) becomes
+        # the already-paid error with the settled amount and, when it exists, the credential.
+        state: dict[str, Any] = {"committed": False, "signature": None}
+        try:
+            return await self._x402_after_payment(
+                offer, preimage, reservation_id, amount_sats, details, state,
+                url, method, headers, content,
+            )
+        except Exception as e:
+            if getattr(e, "amount_paid", None) and getattr(e, "protocol", None) == "x402":
+                raise  # already the paid error (or paid redirect) built below
+            if not state["committed"]:
+                try:
+                    self._commit_spend_and_arm_cooldown(reservation_id, amount_sats)
+                except Exception:  # pragma: no cover - the ledger itself failing
+                    logger.warning("Could not commit the x402 spend after an error")
+            raise self._x402_paid_error(
+                f"Payment succeeded ({amount_sats} sats) but the paid request did not complete "
+                f"({type(e).__name__}). Do NOT pay again: retry the same request with the "
+                "PAYMENT-SIGNATURE header set to the returned token.",
+                amount_sats, state["signature"], details,
+            ) from None
+
+    async def _x402_after_payment(
+        self,
+        offer: "x402_lnbtc.X402LnbtcOffer",
+        preimage: str,
+        reservation_id: "str | None",
+        amount_sats: int,
+        details: dict[str, Any],
+        state: dict[str, Any],
+        url: str,
+        method: str,
+        headers: dict[str, str],
+        content: bytes | None,
+    ) -> FetchResult:
+        """Everything after the wallet reported success (see the guard in _fetch_x402)."""
+        try:
+            preimage_hex = x402_lnbtc.verify_preimage(preimage, offer.payment_hash)
+        except x402_lnbtc.X402LnbtcError as e:
+            # The wallet says it paid, but its proof does not open this invoice. The money
+            # moved, so the spend is committed; no payment payload is ever built from it.
+            self._commit_spend_and_arm_cooldown(reservation_id, amount_sats)
+            state["committed"] = True
+            raise self._x402_paid_error(
+                f"Payment succeeded ({amount_sats} sats) but the wallet's proof is unusable "
+                f"({e.reason}): {e.message}. No payment header was sent. Do NOT pay again; check "
+                "the payment with your wallet provider.",
+                amount_sats, None, details,
+            ) from None
+
+        # Spend + cooldown exactly once, as on the L402 path; then the credential, then the
+        # history entry. A history failure is logged, never allowed to stop delivery.
+        self._commit_spend_and_arm_cooldown(reservation_id, amount_sats)
+        state["committed"] = True
+        signature = x402_lnbtc.build_payment_signature(offer, preimage_hex)
+        state["signature"] = signature
+        if self._payment_history_service is not None:
+            try:
+                self._payment_history_service.record_payment(
+                    url=redact_url_for_display(url), amount_sats=amount_sats, status="success",
+                )
+            except Exception as e:
+                logger.warning("Could not record the x402 payment in session history: %s", type(e).__name__)
+
+        # Replay the SAME request (method, URL, headers, body) plus the payment header.
+        retry_headers = {k: v for k, v in headers.items() if k.lower() != "payment-signature"}
+        retry_headers[x402_lnbtc.PAYMENT_SIGNATURE_HEADER] = signature
+        try:
+            response = await self._http_client.request(
+                method=method, url=url, headers=retry_headers, content=content
+            )
+        except Exception as e:
+            raise self._x402_paid_error(
+                f"Payment succeeded ({amount_sats} sats) but the request failed after payment "
+                f"({type(e).__name__}). Do NOT pay again: retry the same request with the "
+                "PAYMENT-SIGNATURE header set to the returned token.",
+                amount_sats, signature, details,
+            ) from None
+
+        details["paymentResponse"] = x402_lnbtc.parse_payment_response(
+            response.headers.get(x402_lnbtc.PAYMENT_RESPONSE_HEADER)
+        )
+
+        retry_redirect = resolve_redirect_location(url, response)
+        if retry_redirect is not None:
+            err = L402RedirectError(retry_redirect, response.status_code)
+            # Not "call the tool with that URL": the credential is bound to the ORIGINAL request.
+            err.args = (
+                f"Payment succeeded ({amount_sats} sats) but the resource redirected to {retry_redirect} "
+                "after payment. You have ALREADY PAID — do NOT pay again. The PAYMENT-SIGNATURE "
+                "credential is valid only for the original URL, not for the redirect target.",
+            )
+            err.amount_paid = amount_sats
+            err.l402_token = signature
+            err.protocol = "x402"
+            err.x402 = details
+            raise err
+
+        self._record_exchange_digest(preimage_hex, method, url, content, response)
+
+        if response.status_code >= 400:
+            raise self._x402_paid_error(
+                f"Request failed after payment: {response.status_code} {response.text[:200]}",
+                amount_sats, signature, details,
+            )
+
+        return FetchResult(response.text, amount_sats, None, protocol="x402", x402=details)
 
     async def pay_challenge(
         self,

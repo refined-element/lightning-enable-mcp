@@ -344,23 +344,32 @@ async def pay_invoice(
             budget_service.commit_reservation(reservation_id, amount_sats)
             budget_service.record_payment_time()
 
-            # Get updated session info
-            status = budget_service.get_status()
-            session_info = {
-                "spentSats": status["session"]["spentSats"],
-                "spentUsd": status["session"]["spentUsd"],
-                "remainingUsd": status["session"]["remainingUsd"],
-                "requestCount": status["session"]["requestCount"],
-            }
+            # Get updated session info. Decoration only: the invoice is paid, so a failure
+            # here drops the session block, never the paid result.
+            try:
+                status = budget_service.get_status()
+                session_info = {
+                    "spentSats": status["session"]["spentSats"],
+                    "spentUsd": status["session"]["spentUsd"],
+                    "remainingUsd": status["session"]["remainingUsd"],
+                    "requestCount": status["session"]["requestCount"],
+                }
+            except Exception as e:
+                logger.warning("Session totals omitted from a paid result: %s", type(e).__name__)
 
-        # Audit trail (separate from limits). Preimage is NEVER stored.
+        # Audit trail (separate from limits). Preimage is NEVER stored. A recorder failure
+        # must not turn the paid result into an error (the outer handler would release the
+        # committed reservation and report the payment as failed).
         if payment_history_service:
-            payment_history_service.record_payment(
-                url="direct-invoice",
-                amount_sats=amount_sats,
-                status="success",
-                invoice=normalized_invoice,
-            )
+            try:
+                payment_history_service.record_payment(
+                    url="direct-invoice",
+                    amount_sats=amount_sats,
+                    status="success",
+                    invoice=normalized_invoice,
+                )
+            except Exception as e:
+                logger.warning("Could not record a paid invoice in session history: %s", type(e).__name__)
 
         # Return success with preimage
         response = {

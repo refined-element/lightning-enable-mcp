@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using LightningEnable.Mcp.Services.X402;
 
 namespace LightningEnable.Mcp.Models;
 
@@ -577,6 +578,13 @@ public record L402FetchResult
     public string? RedirectLocation { get; init; }
 
     /// <summary>
+    /// Set only when the payment went over x402 (<c>Protocol == "x402"</c>): the scheme and
+    /// network that were paid, the header the credential in <see cref="L402Token"/> belongs in,
+    /// and the seller's parsed <c>PAYMENT-RESPONSE</c>. Null for L402/MPP.
+    /// </summary>
+    public X402PaymentDetails? X402 { get; init; }
+
+    /// <summary>
     /// Creates a successful result.
     /// </summary>
     public static L402FetchResult Succeeded(string url, string content, int statusCode, string? contentType = null, long paidAmountSats = 0, string? l402Token = null, string? protocol = null, MppPaymentReceipt? paymentReceipt = null) =>
@@ -626,3 +634,14 @@ public record L402FetchResult
                 : $"Resource returned an HTTP {statusCode} redirect with no Location header."
         };
 }
+
+/// <summary>
+/// Protocol details of a payment made over x402 <c>exact</c>/<c>lnbtc</c>: the scheme and network
+/// paid, the request header the credential goes in (<c>PAYMENT-SIGNATURE</c>), and the seller's
+/// parsed <c>PAYMENT-RESPONSE</c> (carries the payment hash, never a preimage).
+/// </summary>
+public sealed record X402PaymentDetails(
+    string Scheme,
+    string Network,
+    string PaymentHeader,
+    X402SettlementResponse? PaymentResponse);

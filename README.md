@@ -28,7 +28,7 @@ Available in **.NET** and **Python**.
 Give your AI agent a Lightning wallet and it can:
 
 - **Pay invoices** — Send Bitcoin via Lightning to any BOLT11 invoice
-- **Access L402 APIs** — Automatically pay L402 challenges for seamless API access
+- **Access paid APIs** — Automatically pay L402, MPP, and x402 (Lightning) challenges for seamless API access. See [Paying x402 endpoints](#paying-x402-endpoints)
 - **Discover APIs** — Search the L402 API registry to find paid APIs by keyword or category, or fetch a specific API's manifest for full endpoint details and pricing
 - **Track spending** — Budget limits, a durable receipt log, and balance checks
 - **Create invoices** — Generate invoices to receive payments
@@ -269,6 +269,14 @@ were approved for.
 | **NWC (Alby Hub)** | Connection string | Yes |
 | **OpenNode** | API key | No (no preimage) |
 
+## Paying x402 endpoints
+
+**Supported 402 protocols.** `access_l402_resource` pays classic L402 (`WWW-Authenticate: L402`), MPP (`WWW-Authenticate: Payment`, legacy and draft-00), and x402 version 2 over Lightning (the [`exact` scheme on `lnbtc`](https://github.com/x402-foundation/x402/blob/main/specs/schemes/exact/scheme_exact_lnbtc.md), offered in a `PAYMENT-REQUIRED` header). x402 is used only when the 402 has no usable L402 or MPP challenge, so an endpoint that offers both is paid over L402 as before. Only Lightning mainnet (`lnbtc:000000000019d6689c085ae165831e93`) is paid; x402 options on other networks are ignored.
+
+Before an x402 invoice is paid, the server checks that it is signed by the seller's `payTo` key, that its amount equals the quoted `amount` (in millisatoshis, rounded up to whole sats for `maxSats` and the budget), that its expiry equals `maxTimeoutSeconds` and it has not expired, and that its description hash commits to this exact request (method, URL, body, and the headers the seller binds), computed locally. Any mismatch refuses the payment and names the reason. OpenNode cannot return a preimage, so x402 payments are refused before paying with it. After paying, the request is sent again with a `PAYMENT-SIGNATURE` header; the result adds `protocol: "x402"`, `scheme`, `network`, and the seller's `paymentResponse`. If the paid request fails, the result says the payment settled and returns the `PAYMENT-SIGNATURE` value as `l402Token`, so you can retry without paying again.
+
+The manual `pay_l402_challenge` tool does not pay x402 challenges: the request binding can only be checked by the client that sends the request.
+
 ## Spending limits
 
 Limits live in `~/.lightning-enable/config.json` and are read-only at runtime — an agent can tighten its own caps but never raise them. You can set them in **USD**, in **satoshis**, or both.
@@ -331,7 +339,7 @@ Some of these are *action* tools: pass `action` (or `source` for `receipts`) to 
 | `setup_wallet` | Free | Report the configured wallet, or connect one by pasting an NWC connection string |
 | `pay_invoice` | Free | Pay a BOLT11 Lightning invoice directly, get the preimage |
 | `pay_l402_challenge` | Free | Pay an L402 challenge (invoice + macaroon), get the token |
-| `access_l402_resource` | Free | Fetch a URL, auto-paying any L402 challenge |
+| `access_l402_resource` | Free | Fetch a URL, auto-paying any L402, MPP, or x402 (Lightning) challenge |
 | `test_l402_payment` | Free | Self-test the wallet against a public 1-sat L402 endpoint |
 | `discover_api` | Free | Search the L402 API registry / fetch an API manifest |
 | `docs` | Free | `action`: `search` (ranked sections for a query) or `read` (a page or one section by `path`). Reads the Lightning Enable docs without web access; no wallet or API key |

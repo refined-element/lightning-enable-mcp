@@ -337,14 +337,19 @@ async def pay_l402_challenge(
             budget_service.commit_reservation(reservation_id, amount_sats)
             budget_service.record_payment_time()
 
-        # Audit trail (separate from limits). Preimage is NEVER stored.
+        # Audit trail (separate from limits). Preimage is NEVER stored. A recorder failure
+        # must not turn the paid result into an error (the outer handler would release the
+        # committed reservation and hide the token).
         if payment_history_service and amount_sats:
-            payment_history_service.record_payment(
-                url=f"manual_{protocol.lower()}_payment",
-                amount_sats=amount_sats,
-                status="success",
-                invoice=invoice,
-            )
+            try:
+                payment_history_service.record_payment(
+                    url=f"manual_{protocol.lower()}_payment",
+                    amount_sats=amount_sats,
+                    status="success",
+                    invoice=invoice,
+                )
+            except Exception as e:
+                logger.warning("Could not record a paid challenge in session history: %s", type(e).__name__)
 
         # Construct authorization header based on protocol
         modern = payment_challenge is not None and payment_challenge.is_modern

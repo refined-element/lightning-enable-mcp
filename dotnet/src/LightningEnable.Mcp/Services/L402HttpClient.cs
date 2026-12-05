@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using LightningEnable.Mcp.Models;
+using LightningEnable.Mcp.Services.X402;
 
 namespace LightningEnable.Mcp.Services;
 
@@ -17,20 +18,26 @@ public class L402HttpClient : IL402HttpClient
     private readonly IBudgetService _budgetService;
     private readonly IPaymentHistoryService _historyService;
     private readonly IReceiptService? _receiptService;
+    private readonly TimeProvider _timeProvider;
 
     /// <param name="receiptService">
     /// Optional. After a paid retry returns a body, the client appends the exchange's
     /// request/response SHA-256 (hashes only, never bodies) so a later attestation can
     /// reference them.
     /// </param>
+    /// <param name="timeProvider">
+    /// Optional clock for the x402 invoice expiry/creation checks. Defaults to the system clock.
+    /// </param>
     public L402HttpClient(
         HttpClient httpClient,
         IWalletService walletService,
         IBudgetService budgetService,
         IPaymentHistoryService historyService,
-        IReceiptService? receiptService = null)
+        IReceiptService? receiptService = null,
+        TimeProvider? timeProvider = null)
     {
         _receiptService = receiptService;
+        _timeProvider = timeProvider ?? TimeProvider.System;
         _httpClient = httpClient;
         // Prevent servers from sending compressed responses that may not decompress correctly
         // across all environments (Docker, bridge CLI, etc.)
@@ -314,6 +321,15 @@ public class L402HttpClient : IL402HttpClient
 
         if (!parsed.HasChallenge)
         {
+            // x402 (PAYMENT-REQUIRED) is the THIRD option: chosen only when the 402 carries no
+            // usable L402/MPP challenge, so an endpoint that speaks L402 or MPP is paid exactly
+            // as before even when it also advertises x402.
+            if (initialResponse.Headers.TryGetValues(X402Lnbtc.PaymentRequiredHeader, out var x402Values))
+            {
+                return await HandleX402ChallengeAsync(url, method, headers, body, maxSats,
+                    x402Values.First(), cancellationToken);
+            }
+
             return L402FetchResult.Failed(url, "Invalid payment challenge: Could not parse WWW-Authenticate header (expected L402 or Payment scheme)", 402);
         }
 
@@ -589,6 +605,252 @@ public class L402HttpClient : IL402HttpClient
         }
 
         return L402FetchResult.Failed(url, $"Request failed after payment: HTTP {(int)retryResponse.StatusCode}: {content}", (int)retryResponse.StatusCode, amountSats.Value, authToken, protocol);
+    }
+
+    /// <summary>
+    /// Pays an x402 <c>exact</c>/<c>lnbtc</c> challenge and replays the request with
+    /// <c>PAYMENT-SIGNATURE</c>. Every spec check runs before the wallet is touched
+    /// (<see cref="X402Lnbtc.SelectOffer"/>), and the payment goes through the same reservation,
+    /// wallet seam (receipt + idempotency decorators), cooldown and history as an L402 payment
+    /// of the same size. Mirror of the Python port's <c>L402Client._fetch_x402</c>.
+    /// </summary>
+    private async Task<L402FetchResult> HandleX402ChallengeAsync(
+        string url,
+        string method,
+        string? headers,
+        string? body,
+        long maxSats,
+        string paymentRequired,
+        CancellationToken cancellationToken)
+    {
+        X402LnbtcOffer offer;
+        try
+        {
+            var bindingRequest = BuildBindingRequest(url, method, headers, body);
+            offer = X402Lnbtc.SelectOffer(paymentRequired, bindingRequest, _timeProvider.GetUtcNow().ToUnixTimeSeconds());
+        }
+        catch (X402LnbtcException ex)
+        {
+            return L402FetchResult.Failed(url, $"x402 payment refused ({ex.Reason}): {ex.Message}. Nothing was paid.", 402);
+        }
+
+        if (!_walletService.IsConfigured)
+        {
+            return L402FetchResult.Failed(url, "402 Payment Required but NWC wallet not configured. Set NWC_CONNECTION_STRING environment variable.", 402);
+        }
+
+        // The spec forbids choosing this scheme with a wallet that cannot return the preimage.
+        // OpenNode never returns one, so refuse BEFORE any money moves.
+        if (string.Equals(_walletService.ProviderName, "OpenNode", StringComparison.OrdinalIgnoreCase))
+        {
+            return L402FetchResult.Failed(url,
+                "x402 payment refused (invalid_exact_lnbtc_payer_preimage_required): the configured wallet (OpenNode) " +
+                "does not return a payment preimage, which an x402 Lightning payment needs as its proof. Nothing was paid. " +
+                "Use an NWC, LND or Strike wallet.", 402);
+        }
+
+        // Budget amount: msat rounded UP. Cross-checked against the shared decoder every other
+        // money guard (receipts, idempotency ledger) uses, so they can never disagree.
+        var amountSats = offer.AmountSats;
+        if (Bolt11Parser.ExtractAmountSats(offer.Invoice) != amountSats)
+        {
+            return L402FetchResult.Failed(url,
+                "x402 payment refused (invalid_exact_lnbtc_invoice_decode_failed): the invoice amount could not be decoded consistently. Nothing was paid.", 402);
+        }
+        if (amountSats > maxSats)
+        {
+            return L402FetchResult.Failed(url, $"Invoice amount {amountSats} sats exceeds maximum {maxSats} sats", 402);
+        }
+
+        var details = new X402PaymentDetails(offer.Scheme, offer.Network, X402Lnbtc.PaymentSignatureHeader, null);
+
+        // Same reservation discipline as the L402 path: reserve BEFORE paying, release on a
+        // proven failure, commit once money has moved.
+        var reservation = await _budgetService.TryReserveAsync(amountSats, cancellationToken);
+        if (!reservation.Success)
+        {
+            return L402FetchResult.Failed(url, $"Budget check failed: {reservation.DenialReason}", 402);
+        }
+        var reservationId = reservation.ReservationId!;
+
+        NwcPaymentResult paymentResult;
+        try
+        {
+            paymentResult = await _walletService.PayInvoiceAsync(offer.Invoice, cancellationToken);
+        }
+        catch
+        {
+            _budgetService.ReleaseReservation(reservationId);
+            throw;
+        }
+
+        if (paymentResult.IsPending)
+        {
+            _budgetService.CommitReservation(reservationId, amountSats);
+            var pendingTracking = !string.IsNullOrEmpty(paymentResult.TrackingId) ? $" (tracking ID: {paymentResult.TrackingId})" : "";
+            _historyService.RecordPayment(url, method, amountSats, offer.Invoice, null, null, null,
+                PaymentStatus.Pending, $"Payment has not settled yet{pendingTracking} — it may still succeed or fail.");
+            return L402FetchResult.Failed(url,
+                $"Payment has not settled yet{pendingTracking} — it may still succeed or fail. " +
+                "Do not retry it; check its status with the provider.", 402, amountSats) with { Protocol = "x402", X402 = details };
+        }
+
+        if (!paymentResult.Success)
+        {
+            _budgetService.ReleaseReservation(reservationId);
+            _historyService.RecordFailedPayment(url, method, amountSats, paymentResult.ErrorMessage ?? "Unknown error", offer.Invoice);
+            return L402FetchResult.Failed(url, $"Payment failed: {paymentResult.ErrorMessage}", 402);
+        }
+
+        // Settled. The proof must be a preimage that opens THIS invoice; without one no payment
+        // payload is ever built (the money moved, so the spend is committed and reported).
+        string preimageHex;
+        try
+        {
+            if (!paymentResult.HasPreimage)
+                throw new X402LnbtcException("invalid_exact_lnbtc_payer_preimage_required", "the wallet did not return a usable preimage");
+            preimageHex = X402Lnbtc.VerifyPreimage(paymentResult.PreimageHex, offer.PaymentHash);
+        }
+        catch (X402LnbtcException ex)
+        {
+            _budgetService.CommitReservation(reservationId, amountSats);
+            var trackingInfo = !string.IsNullOrEmpty(paymentResult.TrackingId) ? $" (tracking ID: {paymentResult.TrackingId})" : "";
+            _historyService.RecordFailedPayment(url, method, amountSats,
+                $"Payment succeeded but the proof is unusable{trackingInfo} ({ex.Reason}). x402 requires a matching preimage.", offer.Invoice);
+            return L402FetchResult.Failed(url,
+                $"Payment succeeded{trackingInfo} ({amountSats} sats) but the wallet's proof is unusable ({ex.Reason}): {ex.Message}. " +
+                "No payment header was sent. Do NOT pay again; check the payment with your wallet provider.",
+                402, amountSats) with { Protocol = "x402", X402 = details };
+        }
+
+        // SINGLE SOURCE OF TRUTH, exactly as on the L402 path: commit + cooldown once, before the retry.
+        _budgetService.CommitReservation(reservationId, amountSats);
+        _budgetService.RecordPaymentTime();
+
+        var signature = X402Lnbtc.BuildPaymentSignature(offer, preimageHex);
+        const string protocol = "x402";
+
+        // Replay the SAME request (method, URL, headers, body) plus the payment header.
+        using var retryRequest = CreateRequest(url, method, headers, body);
+        retryRequest.Headers.Remove(X402Lnbtc.PaymentSignatureHeader);
+        retryRequest.Headers.TryAddWithoutValidation(X402Lnbtc.PaymentSignatureHeader, signature);
+
+        HttpResponseMessage retryResponse;
+        try
+        {
+            retryResponse = await _httpClient.SendAsync(retryRequest, cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            _historyService.RecordPayment(url: url, method: method, amountSats: amountSats, invoice: offer.Invoice,
+                preimageHex: preimageHex, l402Token: signature, statusCode: null);
+            return PaidRetryFailed(url, amountSats, signature, protocol,
+                DescribeRetryFailure(ex, cancellationToken) + "; retry the same request with the PAYMENT-SIGNATURE header set to the returned token",
+                statusCode: 0) with { X402 = details };
+        }
+
+        string? paymentResponseHeader = retryResponse.Headers.TryGetValues(X402Lnbtc.PaymentResponseHeader, out var responseValues)
+            ? responseValues.FirstOrDefault()
+            : null;
+        details = details with { PaymentResponse = X402Lnbtc.ParsePaymentResponse(paymentResponseHeader) };
+
+        _historyService.RecordPayment(url: url, method: method, amountSats: amountSats, invoice: offer.Invoice,
+            preimageHex: preimageHex, l402Token: signature, statusCode: (int)retryResponse.StatusCode);
+
+        if (RedirectResolver.TryResolve(retryResponse, url, out var retryRedirect))
+        {
+            return new L402FetchResult
+            {
+                Success = false,
+                Url = url,
+                StatusCode = (int)retryResponse.StatusCode,
+                RedirectLocation = retryRedirect,
+                PaidAmountSats = amountSats,
+                L402Token = signature,
+                Protocol = protocol,
+                X402 = details,
+                ErrorMessage =
+                    $"Payment succeeded ({amountSats} sats). The resource redirected to {retryRedirect}. " +
+                    "You have ALREADY PAID — do NOT pay again. Retry the redirect target with the returned token in the PAYMENT-SIGNATURE header."
+            };
+        }
+
+        string content;
+        try
+        {
+            content = await retryResponse.Content.ReadAsStringAsync(cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            return PaidRetryFailed(url, amountSats, signature, protocol,
+                DescribeRetryFailure(ex, cancellationToken), (int)retryResponse.StatusCode) with { X402 = details };
+        }
+        var contentType = retryResponse.Content.Headers.ContentType?.MediaType;
+
+        await RecordExchangeDigestAsync(preimageHex, method, url, body, retryResponse, cancellationToken);
+
+        if (retryResponse.IsSuccessStatusCode)
+        {
+            return L402FetchResult.Succeeded(url, content, (int)retryResponse.StatusCode, contentType, amountSats, signature, protocol) with { X402 = details };
+        }
+
+        return L402FetchResult.Failed(url, $"Request failed after payment: HTTP {(int)retryResponse.StatusCode}: {content}",
+            (int)retryResponse.StatusCode, amountSats, signature, protocol) with { X402 = details };
+    }
+
+    /// <summary>
+    /// The request exactly as it goes on the wire, for the x402 <c>http:1</c> request binding:
+    /// the URL as sent (scheme, host, port, escaped path and query), the method, the body bytes,
+    /// and every header line — the caller's, this client's defaults (applied only when the
+    /// request has no header of that name, as <see cref="HttpClient"/> does), the content
+    /// headers, and the Host and Content-Length lines the handler writes. The retry is built by
+    /// the same <see cref="CreateRequest"/>, so it carries the same bound values.
+    /// </summary>
+    private HttpRequestForBinding BuildBindingRequest(string url, string method, string? headers, string? body)
+    {
+        using var request = CreateRequest(url, method, headers, body);
+        var uri = request.RequestUri!;
+        if (!string.IsNullOrEmpty(uri.UserInfo) || !string.IsNullOrEmpty(uri.Fragment))
+        {
+            throw new X402LnbtcException("invalid_exact_lnbtc_request_binding",
+                "the request URL must not carry user information or a fragment");
+        }
+
+        var lines = new List<KeyValuePair<string, string>>();
+        var host = uri.HostNameType == UriHostNameType.IPv6 ? uri.Host : uri.IdnHost;
+        lines.Add(new("Host", uri.IsDefaultPort ? host : $"{host}:{uri.Port}"));
+
+        void AddLines(string name, IEnumerable<string> values)
+        {
+            var list = values.ToList();
+            if (list.Count > 1 && (name.Equals("User-Agent", StringComparison.OrdinalIgnoreCase) ||
+                                   name.Equals("Server", StringComparison.OrdinalIgnoreCase)))
+            {
+                lines.Add(new(name, string.Join(' ', list))); // product tokens are space-separated
+                return;
+            }
+            foreach (var value in list) lines.Add(new(name, value));
+        }
+
+        foreach (var header in request.Headers.NonValidated) AddLines(header.Key, header.Value);
+        foreach (var header in _httpClient.DefaultRequestHeaders.NonValidated)
+        {
+            if (!request.Headers.NonValidated.Contains(header.Key)) AddLines(header.Key, header.Value);
+        }
+
+        byte[] bodyBytes = Array.Empty<byte>();
+        if (request.Content != null)
+        {
+            bodyBytes = Encoding.UTF8.GetBytes(body ?? "");
+            _ = request.Content.Headers.ContentLength; // materializes Content-Length
+            foreach (var header in request.Content.Headers.NonValidated) AddLines(header.Key, header.Value);
+        }
+
+        return new HttpRequestForBinding(
+            method,
+            uri.GetComponents(UriComponents.HttpRequestUrl, UriFormat.UriEscaped),
+            bodyBytes,
+            lines);
     }
 
     /// <summary>

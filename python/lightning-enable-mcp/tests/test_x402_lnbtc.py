@@ -82,7 +82,7 @@ class TestJcs:
         """JCS over the mcp:1 binding object (this client never pays mcp:1, but the MCP
         vectors are the spec's richest JCS coverage: numbers, Unicode, member order)."""
         for case in _vectors()["mcp_binding"]:
-            inp, expect = case["input"], case["expect"]
+            inp = case["input"]
             try:
                 params = x.parse_json_strict(inp["params_json"]) if "params_json" in inp else inp["params"]
                 digest, canonical = _mcp_hash(inp["server"], params, inp["bound_metadata"])
@@ -351,7 +351,7 @@ class TestHostileSeller:
                 del req["extra"]["paymentFlow"]
             else:
                 req["extra"]["paymentFlow"] = flow
-            assert _reason(lambda: _select(payment_required([req]))) == "invalid_exact_lnbtc_payment_flow"
+            assert _reason(lambda req=req: _select(payment_required([req]))) == "invalid_exact_lnbtc_payment_flow"
         req = requirement()
         req["extra"]["assetTransferMethod"] = "keysend"
         assert _reason(lambda: _select(payment_required([req]))) == "invalid_exact_lnbtc_asset_transfer_method"
@@ -366,7 +366,7 @@ class TestHostileSeller:
                 del req["extra"]["requestBindingProfile"]
             else:
                 req["extra"]["requestBindingProfile"] = profile
-            assert _reason(lambda: _select(payment_required([req]))) == "invalid_exact_lnbtc_request_binding"
+            assert _reason(lambda req=req: _select(payment_required([req]))) == "invalid_exact_lnbtc_request_binding"
         req = requirement()
         req["extra"]["requestBindingProfile"] = "mcp:1"
         req["extra"]["requestBindingParams"] = {"server": "https://api.example.com/mcp", "metadata": []}
@@ -378,7 +378,7 @@ class TestHostileSeller:
     def test_unknown_x402_version(self):
         for version in (1, 3, "2", 2.0):
             doc = payment_required([requirement()], version=version)
-            assert _reason(lambda: _select(doc)) == "unsupported_x402_version"
+            assert _reason(lambda doc=doc: _select(doc)) == "unsupported_x402_version"
 
     def test_non_lightning_only_challenge(self):
         evm = {"scheme": "exact", "network": "eip155:8453", "amount": "1000", "asset": "0xabc", "payTo": "0xdef", "maxTimeoutSeconds": 60}

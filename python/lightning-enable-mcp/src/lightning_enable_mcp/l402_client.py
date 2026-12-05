@@ -850,7 +850,10 @@ class L402Client:
             # x402 (PAYMENT-REQUIRED) is the THIRD option: chosen only when the 402 carries
             # no usable L402/MPP challenge, so an endpoint that speaks L402 or MPP is paid
             # exactly as before even when it also advertises x402.
-            x402_header = response.headers.get(x402_lnbtc.PAYMENT_REQUIRED_HEADER)
+            # First field line only (httpx's .get would comma-join repeated lines into
+            # invalid base64); parity with the .NET port.
+            x402_values = response.headers.get_list(x402_lnbtc.PAYMENT_REQUIRED_HEADER)
+            x402_header = x402_values[0] if x402_values else None
             if not www_auth_values:
                 if x402_header is not None:
                     return await self._fetch_x402(

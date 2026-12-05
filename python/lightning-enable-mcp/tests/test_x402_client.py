@@ -398,3 +398,21 @@ async def test_access_tool_paid_retry_failure_says_already_paid():
     assert out["payment"]["paymentHeader"] == "PAYMENT-SIGNATURE"
     assert out["payment"]["l402Token"]
     assert "PAYMENT-SIGNATURE" in out["message"]
+
+
+@pytest.mark.asyncio
+async def test_access_tool_l402_output_has_no_x402_fields():
+    from lightning_enable_mcp.tools.access_resource import access_l402_resource
+
+    l402 = f'L402 macaroon="YWJj", invoice="{encode_invoice()}"'
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("authorization", "").startswith("L402 "):
+            return httpx.Response(200, content=b"l402 ok")
+        return httpx.Response(402, headers=[("WWW-Authenticate", l402), ("PAYMENT-REQUIRED", b64_json(payment_required([requirement()])))])
+
+    client, _, _ = _client(MockSeller())
+    client._http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    out = json.loads(await access_l402_resource(url=ARTICLE_A_URL, max_sats=100, l402_client=client))
+
+    assert list(out) == ["success", "url", "method", "paid_sats", "response", "message", "receipt_written", "paymentReceipt"]

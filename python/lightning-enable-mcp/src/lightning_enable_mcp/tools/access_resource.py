@@ -245,14 +245,19 @@ async def access_l402_resource(
             if budget_service:
                 logger.info(f"Paid {amount_paid} sats for L402 access to {_redact_url_for_display(url)}")
 
-                # Read (do not write) the updated session info for display.
-                status = budget_service.get_status()
-                session_info = {
-                    "spentSats": status["session"]["spentSats"],
-                    "spentUsd": status["session"]["spentUsd"],
-                    "remainingUsd": status["session"]["remainingUsd"],
-                    "requestCount": status["session"]["requestCount"],
-                }
+                # Read (do not write) the updated session info for display. Decoration only:
+                # the payment already happened, so a failure here drops the session block,
+                # never the paid result.
+                try:
+                    status = budget_service.get_status()
+                    session_info = {
+                        "spentSats": status["session"]["spentSats"],
+                        "spentUsd": status["session"]["spentUsd"],
+                        "remainingUsd": status["session"]["remainingUsd"],
+                        "requestCount": status["session"]["requestCount"],
+                    }
+                except Exception as e:
+                    logger.warning("Session totals omitted from a paid result: %s", type(e).__name__)
 
         # Format response
         result = {

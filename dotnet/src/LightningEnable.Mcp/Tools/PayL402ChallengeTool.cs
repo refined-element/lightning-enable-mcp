@@ -280,9 +280,8 @@ public static class PayL402ChallengeTool
 
             // Budget recording and payment history are handled by L402HttpClient.PayChallengeAsync()
 
-            var amountUsd = priceService != null
-                ? await priceService.SatsToUsdAsync(budgetCheckAmount, cancellationToken)
-                : 0m;
+            // Best-effort: the challenge is paid; a price outage must not turn it into an error.
+            var amountUsd = await PaidUsd.TryConvertAsync(priceService, budgetCheckAmount, cancellationToken);
 
             if (paymentChallenge?.IsModern == true)
             {
@@ -300,7 +299,7 @@ public static class PayL402ChallengeTool
                     payment = new
                     {
                         amountSats = budgetCheckAmount,
-                        amountUsd = Math.Round(amountUsd, 2)
+                        amountUsd
                     },
                     usage = new
                     {
@@ -325,7 +324,7 @@ public static class PayL402ChallengeTool
                 payment = new
                 {
                     amountSats = budgetCheckAmount,
-                    amountUsd = Math.Round(amountUsd, 2)
+                    amountUsd
                 },
                 usage = new
                 {

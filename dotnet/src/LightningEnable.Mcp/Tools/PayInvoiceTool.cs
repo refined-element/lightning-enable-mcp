@@ -300,9 +300,8 @@ public static class PayInvoiceTool
                     "Payment has not settled yet — it may still succeed or fail." +
                     (string.IsNullOrEmpty(result.TrackingId) ? "" : $" Tracking ID: {result.TrackingId}"));
 
-                var pendingUsd = priceService != null
-                    ? await priceService.SatsToUsdAsync(amountSats.Value, cancellationToken)
-                    : 0m;
+                // Best-effort: funds are committed; a price outage must not hide that.
+                var pendingUsd = await PaidUsd.TryConvertAsync(priceService, amountSats.Value, cancellationToken);
 
                 return JsonSerializer.Serialize(new
                 {
@@ -319,7 +318,7 @@ public static class PayInvoiceTool
                     payment = new
                     {
                         amountSats = amountSats.Value,
-                        amountUsd = Math.Round(pendingUsd, 2),
+                        amountUsd = pendingUsd,
                         invoice = normalizedInvoice.Substring(0, Math.Min(30, normalizedInvoice.Length)) + "..."
                     }
                 });
@@ -358,9 +357,8 @@ public static class PayInvoiceTool
                 null,
                 200);
 
-            var amountUsd = priceService != null
-                ? await priceService.SatsToUsdAsync(amountSats.Value, cancellationToken)
-                : 0m;
+            // Best-effort: the invoice is paid; a price outage must not turn it into an error.
+            var amountUsd = await PaidUsd.TryConvertAsync(priceService, amountSats.Value, cancellationToken);
 
             // Check if preimage is available (some wallets like OpenNode don't return it)
             if (!result.HasPreimage)
@@ -376,7 +374,7 @@ public static class PayInvoiceTool
                     payment = new
                     {
                         amountSats = amountSats.Value,
-                        amountUsd = Math.Round(amountUsd, 2),
+                        amountUsd,
                         invoice = normalizedInvoice.Substring(0, Math.Min(30, normalizedInvoice.Length)) + "..."
                     }
                 });
@@ -391,7 +389,7 @@ public static class PayInvoiceTool
                 payment = new
                 {
                     amountSats = amountSats.Value,
-                    amountUsd = Math.Round(amountUsd, 2),
+                    amountUsd,
                     invoice = normalizedInvoice.Substring(0, Math.Min(30, normalizedInvoice.Length)) + "..."
                 }
             });

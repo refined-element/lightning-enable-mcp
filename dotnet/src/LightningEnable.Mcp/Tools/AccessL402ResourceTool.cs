@@ -312,9 +312,8 @@ public static class AccessL402ResourceTool
                 {
                     // Budget recording and payment history are handled by L402HttpClient.FetchWithL402Async()
 
-                    var amountUsd = priceService != null
-                        ? await priceService.SatsToUsdAsync(result.PaidAmountSats, cancellationToken)
-                        : 0m;
+                    // Best-effort: a price outage must never turn this paid result into an error.
+                    var amountUsd = await PaidUsd.TryConvertAsync(priceService, result.PaidAmountSats, cancellationToken);
 
                     if (result.X402 != null)
                     {
@@ -328,7 +327,7 @@ public static class AccessL402ResourceTool
                             contentType = result.ContentType,
                             content = result.Content,
                             receipt_written = receiptScope.ReceiptWritten ?? false,
-                            payment = X402Payment(result, Math.Round(amountUsd, 2), note: null),
+                            payment = X402Payment(result, amountUsd, note: null),
                             paymentResponse = X402PaymentResponse(result.X402)
                         });
                     }
@@ -345,7 +344,7 @@ public static class AccessL402ResourceTool
                         {
                             paid = true,
                             amountSats = result.PaidAmountSats,
-                            amountUsd = Math.Round(amountUsd, 2),
+                            amountUsd,
                             l402Token = result.L402Token,
                             protocol = result.Protocol ?? "L402"
                         },

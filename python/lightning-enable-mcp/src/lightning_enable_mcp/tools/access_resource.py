@@ -339,13 +339,22 @@ async def access_l402_resource(
                 })
                 if x402_details.get("paymentResponse") is not None:
                     error_result["paymentResponse"] = x402_details["paymentResponse"]
-                retry_target = e.location if isinstance(e, L402RedirectError) else "the endpoint"
-                error_result["message"] = (
-                    f"Payment succeeded ({amount_paid} sats) over x402, but the paid request did not "
-                    f"complete. You have ALREADY PAID — do NOT pay again. Retry {retry_target} with the "
-                    "same method, headers and body, adding the header PAYMENT-SIGNATURE set to the "
-                    "l402Token value above."
-                )
+                if isinstance(e, L402RedirectError):
+                    # The credential is bound to the original request: never point it at the
+                    # redirect target.
+                    error_result["message"] = (
+                        f"Payment succeeded ({amount_paid} sats) over x402, but the resource redirected "
+                        f"to {e.location} after payment. You have ALREADY PAID — do NOT pay again. The "
+                        "PAYMENT-SIGNATURE credential (l402Token above) is valid only for the original "
+                        "URL, not for the redirect target; contact the seller with it."
+                    )
+                else:
+                    error_result["message"] = (
+                        f"Payment succeeded ({amount_paid} sats) over x402, but the paid request did not "
+                        "complete. You have ALREADY PAID — do NOT pay again. Retry the endpoint with the "
+                        "same method, URL, headers and body, adding the header PAYMENT-SIGNATURE set to "
+                        "the l402Token value above."
+                    )
             elif isinstance(e, L402RedirectError):
                 error_result["message"] = (
                     f"Payment succeeded ({amount_paid} sats). The resource redirected to {e.location}. "

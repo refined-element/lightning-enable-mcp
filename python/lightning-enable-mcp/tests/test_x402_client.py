@@ -416,3 +416,183 @@ async def test_access_tool_l402_output_has_no_x402_fields():
     out = json.loads(await access_l402_resource(url=ARTICLE_A_URL, max_sats=100, l402_client=client))
 
     assert list(out) == ["success", "url", "method", "paid_sats", "response", "message", "receipt_written", "paymentReceipt"]
+
+
+# ------------------------------------------------- once paid, never reads as unpaid
+HOSTILE_PAYMENT_RESPONSES = {
+    "deeply-nested": base64.b64encode(("[" * 5000).encode()).decode(),
+    "huge": base64.b64encode(b'{"transaction":"' + b"a" * 1_000_000 + b'"}').decode(),
+    "non-utf8": base64.b64encode(b'{"transaction":"\xff\xfe"}').decode(),
+    "lone-surrogate": base64.b64encode(b'{"transaction":"\\ud800"}').decode(),
+    "malformed": "!!!not base64!!!",
+}
+
+
+@pytest.mark.parametrize("name", sorted(HOSTILE_PAYMENT_RESPONSES))
+@pytest.mark.parametrize("status", [200, 500])
+@pytest.mark.asyncio
+async def test_hostile_payment_response_never_reads_as_unpaid(name, status):
+    seller = MockSeller(paid_status=status, paid_headers={"PAYMENT-RESPONSE": HOSTILE_PAYMENT_RESPONSES[name]})
+    history = MagicMock()
+    client, wallet, budget = _client(seller, history=history)
+
+    if status == 200:
+        result = await client.fetch(ARTICLE_A_URL, max_sats=100)
+        assert result[1] == 25 and result.protocol == "x402"
+    else:
+        with pytest.raises(L402Error) as info:
+            await client.fetch(ARTICLE_A_URL, max_sats=100)
+        assert info.value.amount_paid == 25
+        assert info.value.l402_token
+        assert info.value.protocol == "x402"
+    wallet.pay_invoice.assert_awaited_once()
+    budget.commit_reservation.assert_called_once_with("resv-1", 25)
+    history.record_payment.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_lone_surrogate_in_requirement_is_paid_and_echoed():
+    req = requirement()
+    req["extra"]["note"] = "\ud800"
+    seller = MockSeller(payment_required([req]))
+    client, wallet, _ = _client(seller)
+
+    result = await client.fetch(ARTICLE_A_URL, max_sats=100)
+
+    assert result.protocol == "x402"
+    assert seller.decoded_signature["accepted"]["extra"]["note"] == "\ud800"
+    wallet.pay_invoice.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_history_recorder_failure_does_not_stop_delivery():
+    seller = MockSeller()
+    history = MagicMock()
+    history.record_payment.side_effect = RuntimeError("disk full")
+    client, wallet, budget = _client(seller, history=history)
+
+    result = await client.fetch(ARTICLE_A_URL, max_sats=100)
+
+    assert result[0] == '{"article":"A"}' and result[1] == 25
+    assert len(seller.requests) == 2
+    budget.commit_reservation.assert_called_once_with("resv-1", 25)
+    wallet.pay_invoice.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_receipt_recorder_failure_does_not_stop_delivery():
+    seller = MockSeller()
+    receipts = MagicMock()
+    receipts.log_exchange_digest.side_effect = RuntimeError("receipt log locked")
+    client, wallet, _ = _client(seller)
+    client._receipt_service = receipts
+
+    result = await client.fetch(ARTICLE_A_URL, max_sats=100)
+
+    assert result[1] == 25 and result.protocol == "x402"
+    wallet.pay_invoice.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_body_read_failure_after_payment_reads_as_paid():
+    class BrokenStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"art'
+            raise httpx.ReadError("connection reset mid-body")
+
+    seller = MockSeller()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if "payment-signature" in request.headers:
+            seller.requests.append(request)
+            return httpx.Response(200, stream=BrokenStream())
+        return seller(request)
+
+    client, wallet, _ = _client(seller)
+    client._http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+    with pytest.raises(L402Error) as info:
+        await client.fetch(ARTICLE_A_URL, max_sats=100)
+    assert info.value.amount_paid == 25
+    assert info.value.l402_token
+    assert "Do NOT pay again" in str(info.value)
+    wallet.pay_invoice.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_unexpected_exception_after_payment_reads_as_paid(monkeypatch):
+    from lightning_enable_mcp import x402_lnbtc
+
+    def boom(_value):
+        raise RuntimeError("unexpected bug")
+
+    monkeypatch.setattr(x402_lnbtc, "parse_payment_response", boom)
+    seller = MockSeller()
+    client, wallet, budget = _client(seller)
+
+    with pytest.raises(L402Error) as info:
+        await client.fetch(ARTICLE_A_URL, max_sats=100)
+    assert info.value.amount_paid == 25
+    assert info.value.l402_token
+    assert info.value.protocol == "x402"
+    budget.commit_reservation.assert_called_once_with("resv-1", 25)
+    wallet.pay_invoice.assert_awaited_once()
+
+    from lightning_enable_mcp.tools.access_resource import access_l402_resource
+
+    seller2 = MockSeller()
+    client2, _, _ = _client(seller2)
+    out = json.loads(await access_l402_resource(url=ARTICLE_A_URL, max_sats=100, l402_client=client2))
+    assert out["alreadyPaid"] is True and out["payment"]["amountSats"] == 25 and out["payment"]["l402Token"]
+
+
+# ---------------------------------------------------------------- redirect wording
+@pytest.mark.asyncio
+async def test_paid_redirect_does_not_send_credential_to_target():
+    from lightning_enable_mcp.tools.access_resource import access_l402_resource
+
+    seller = MockSeller(paid_status=302, paid_headers={"Location": "https://other.example.com/x"})
+    client, _, _ = _client(seller)
+    out = json.loads(await access_l402_resource(url=ARTICLE_A_URL, max_sats=100, l402_client=client))
+
+    assert out["alreadyPaid"] is True
+    assert "valid only for the original URL" in out["message"]
+    assert "Retry https://other.example.com/x" not in out["message"]
+    assert "Call this tool again with that URL" not in out["error"]
+
+
+# ----------------------------------------------------------- cookies / IDN / parity
+@pytest.mark.asyncio
+async def test_cookie_binding_is_refused_before_paying_even_when_seller_sets_one():
+    from lightning_enable_mcp import x402_lnbtc as x
+    from tests.x402_test_support import encode_invoice as enc
+
+    sent = x.HttpRequestForBinding(method="GET", url=ARTICLE_A_URL)
+    digest, _ = x.compute_http_request_hash(sent, ["cookie"])
+    req = requirement()
+    req["extra"]["requestBindingParams"] = {"headers": ["cookie"]}
+    req["extra"]["requestHash"] = digest
+    req["extra"]["invoice"] = enc(description_hash=bytes.fromhex(digest))
+    seller = MockSeller(payment_required([req]))
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        response = seller(request)
+        response.headers["Set-Cookie"] = "session=abc"
+        return response
+
+    client, wallet, _ = _client(seller)
+    client._http_client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    with pytest.raises(L402Error) as info:
+        await client.fetch(ARTICLE_A_URL, max_sats=100)
+    assert "cookie" in str(info.value)
+    wallet.pay_invoice.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_non_ascii_url_is_refused_before_paying():
+    seller = MockSeller(payment_required([requirement()], url="https://xn--bcher-kva.example/a"))
+    client, wallet, _ = _client(seller)
+    with pytest.raises(L402Error) as info:
+        await client.fetch("https://bücher.example/a", max_sats=100)
+    assert "invalid_exact_lnbtc_request_binding" in str(info.value)
+    wallet.pay_invoice.assert_not_awaited()

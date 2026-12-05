@@ -61,6 +61,15 @@ PROFILE_MCP = "mcp:1"
 DOMAIN_PREFIX = "x402:exact:lnbtc:bolt11:"
 
 DEFAULT_CLOCK_SKEW_SECONDS = 60
+
+# Bound headers this client refuses BEFORE paying, because it cannot guarantee the paid retry
+# carries the value it hashed: cookies (the client keeps a cookie jar for L402/MPP, and a 402
+# may set a cookie that the retry then sends) and hop-by-hop / transport-managed fields. Same
+# list in the .NET port.
+UNREPRODUCIBLE_BOUND_HEADERS = frozenset({
+    "cookie", "connection", "keep-alive", "proxy-authorization", "proxy-connection",
+    "te", "trailer", "transfer-encoding", "upgrade", "expect",
+})
 DEFAULT_INVOICE_EXPIRY_SECONDS = 3600  # BOLT11 default when there is no x field
 
 # 21M BTC in msat — anything above is not a real amount.
@@ -116,14 +125,52 @@ def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def parse_json_strict(text: str) -> Any:
+# Caps shared with the .NET port: header text length and JSON nesting depth.
+MAX_PAYMENT_REQUIRED_LENGTH = 65536
+MAX_PAYMENT_RESPONSE_LENGTH = 16384
+MAX_JSON_DEPTH = 64
+
+
+def _exceeds_depth(text: str, max_depth: int) -> bool:
+    """True when the JSON text nests arrays/objects deeper than ``max_depth`` (strings are
+    skipped). Checked BEFORE parsing so a hostile document cannot exhaust the recursion
+    limit of the stdlib parser."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "[{":
+            depth += 1
+            if depth > max_depth:
+                return True
+        elif ch in "]}":
+            depth -= 1
+    return False
+
+
+def parse_json_strict(text: str, max_depth: int = MAX_JSON_DEPTH) -> Any:
     """Parse JSON, refusing duplicate object members (outside the JCS data model, and a
-    classic parser-differential trick) and the non-standard NaN/Infinity literals."""
+    classic parser-differential trick), the non-standard NaN/Infinity literals, and nesting
+    deeper than ``max_depth``. Every failure is a ValueError."""
 
     def _reject_constant(name: str) -> Any:
         raise ValueError(f"non-standard JSON literal {name}")
 
-    return json.loads(text, object_pairs_hook=_no_duplicates, parse_constant=_reject_constant)
+    if _exceeds_depth(text, max_depth):
+        raise ValueError("JSON nesting is too deep")
+    try:
+        return json.loads(text, object_pairs_hook=_no_duplicates, parse_constant=_reject_constant)
+    except RecursionError as e:  # defence in depth; the depth pre-check should prevent it
+        raise ValueError("JSON nesting is too deep") from e
 
 
 _JCS_ESCAPES = {
@@ -309,7 +356,7 @@ def validate_bound_header_names(names: Any) -> list[str]:
         raise _fail("invalid_exact_lnbtc_request_binding", "requestBindingParams.headers must be an array")
     previous: str | None = None
     for name in names:
-        if not isinstance(name, str) or not _LOWER_TOKEN_RE.match(name):
+        if not isinstance(name, str) or not _LOWER_TOKEN_RE.fullmatch(name):
             raise _fail(
                 "invalid_exact_lnbtc_request_binding",
                 "bound header names must be lowercase HTTP field-name tokens",
@@ -358,7 +405,7 @@ class HttpRequestForBinding:
 
 def http_binding_object(request: HttpRequestForBinding, bound_headers: list[str]) -> dict[str, Any]:
     """The ``http:1`` binding object for ``request`` (validated)."""
-    if not isinstance(request.method, str) or not _TOKEN_RE.match(request.method):
+    if not isinstance(request.method, str) or not _TOKEN_RE.fullmatch(request.method):
         raise _fail("invalid_exact_lnbtc_request_binding", "the request method is not an HTTP token")
     validate_binding_url(request.url)
     names = validate_bound_header_names(bound_headers)
@@ -607,7 +654,7 @@ def _recover_signer(compact_sig: bytes, recovery_id: int, msg_hash: bytes) -> by
 
 
 def _is_valid_compressed_pubkey(hex_key: str) -> bool:
-    if not re.match(r"^0[23][0-9a-f]{64}$", hex_key):
+    if not re.fullmatch(r"0[23][0-9a-f]{64}", hex_key):
         return False
     try:
         from coincurve import PublicKey
@@ -632,6 +679,8 @@ def _b64decode_lenient_padding(value: str) -> bytes:
 def decode_payment_required(header_value: str) -> dict[str, Any]:
     """Decode the base64 JSON ``PAYMENT-REQUIRED`` header into the PaymentRequired object
     (structure checked; version checked)."""
+    if not isinstance(header_value, str) or len(header_value) > MAX_PAYMENT_REQUIRED_LENGTH:
+        raise _fail("invalid_payment_required", "the PAYMENT-REQUIRED header is missing or too large")
     try:
         raw = _b64decode_lenient_padding(header_value)
         document = parse_json_strict(raw.decode("utf-8"))
@@ -666,6 +715,10 @@ class X402LnbtcOffer:
     payment_hash: str  # lowercase hex
     pay_to: str
     request_hash: str
+    # The requirement serialized ONCE, before any payment, as the exact text echoed in
+    # PaymentPayload.accepted (ASCII-only JSON: a lone surrogate the seller sent is echoed as
+    # the same \uXXXX escape, so encoding can never fail after the wallet has paid).
+    requirement_json: str = ""
 
     @property
     def amount_sats(self) -> int:
@@ -695,7 +748,7 @@ def _validate_requirement(
     if r.get("asset") != ASSET_BTC:
         raise _fail("invalid_exact_lnbtc_asset", f"asset must be 'BTC', got {r.get('asset')!r}")
     amount = r.get("amount")
-    if not isinstance(amount, str) or not re.match(r"^[1-9][0-9]*$", amount) or int(amount) > MAX_MSAT:
+    if not isinstance(amount, str) or len(amount) > 19 or not re.fullmatch(r"[1-9][0-9]*", amount) or int(amount) > MAX_MSAT:
         raise _fail("invalid_exact_lnbtc_amount", "amount must be a positive integer number of millisatoshis as a decimal string")
     max_timeout = r.get("maxTimeoutSeconds")
     if type(max_timeout) is not int or max_timeout <= 0:
@@ -729,12 +782,20 @@ def _validate_requirement(
             f"missing or unsupported requestBindingProfile {profile!r}; only http:1 is supported for HTTP",
         )
     request_hash = extra.get("requestHash")
-    if not isinstance(request_hash, str) or not _HEX64_RE.match(request_hash):
+    if not isinstance(request_hash, str) or not _HEX64_RE.fullmatch(request_hash):
         raise _fail("invalid_exact_lnbtc_request_binding", "extra.requestHash must be 64 lowercase hex characters")
     params = extra.get("requestBindingParams")
     if not isinstance(params, dict) or set(params.keys()) != {"headers"}:
         raise _fail("invalid_exact_lnbtc_request_binding", "requestBindingParams must contain exactly 'headers'")
     bound_headers = validate_bound_header_names(params["headers"])
+    unreproducible = [h for h in bound_headers if h in UNREPRODUCIBLE_BOUND_HEADERS]
+    if unreproducible:
+        raise _fail(
+            "invalid_exact_lnbtc_request_binding",
+            f"the challenge binds the header(s) {', '.join(unreproducible)}, whose value on the paid "
+            "retry this client cannot guarantee (cookies can be set by the 402 itself; the others "
+            "are managed by the HTTP stack)",
+        )
     computed_hash, _ = compute_http_request_hash(request, bound_headers)
     if resource_url != request.url:
         raise _fail(
@@ -790,6 +851,7 @@ def _validate_requirement(
         payment_hash=decoded.payment_hash.hex(),
         pay_to=pay_to,
         request_hash=computed_hash,
+        requirement_json=json.dumps(requirement, separators=(",", ":"), ensure_ascii=True),
     )
 
 
@@ -849,7 +911,7 @@ def verify_preimage(preimage: Any, payment_hash_hex: str) -> str:
     if not isinstance(preimage, str) or not preimage.strip():
         raise _fail("invalid_exact_lnbtc_payer_preimage_required", "the wallet returned no preimage")
     normalized = preimage.strip().lower()
-    if not _HEX64_RE.match(normalized):
+    if not _HEX64_RE.fullmatch(normalized):
         raise _fail("invalid_exact_lnbtc_payer_preimage_malformed", "the wallet's preimage is not 32 bytes of hex")
     if hashlib.sha256(bytes.fromhex(normalized)).hexdigest() != payment_hash_hex:
         raise _fail(
@@ -861,33 +923,33 @@ def verify_preimage(preimage: Any, payment_hash_hex: str) -> str:
 
 def build_payment_signature(offer: X402LnbtcOffer, preimage_hex: str) -> str:
     """The ``PAYMENT-SIGNATURE`` header value: base64 of the PaymentPayload JSON, with the
-    chosen requirement echoed unmodified as ``accepted``."""
-    payload = {
-        "x402Version": X402_VERSION,
-        "accepted": offer.requirement,
-        "payload": {"preimage": preimage_hex},
-    }
-    text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
-    return base64.b64encode(text.encode("utf-8")).decode("ascii")
+    chosen requirement echoed unmodified as ``accepted`` (the text serialized at selection
+    time). ``preimage_hex`` is already validated as 64 lowercase hex characters."""
+    accepted = offer.requirement_json or json.dumps(offer.requirement, separators=(",", ":"), ensure_ascii=True)
+    text = '{"x402Version":2,"accepted":' + accepted + ',"payload":{"preimage":"' + preimage_hex + '"}}'
+    return base64.b64encode(text.encode("ascii")).decode("ascii")
 
 
 def parse_payment_response(header_value: str | None) -> dict[str, Any] | None:
     """Parse a ``PAYMENT-RESPONSE`` (SettlementResponse) header tolerantly: None when
     absent or malformed — a bad settlement header must never fail a paid request. Only the
     spec's fields are kept; the payment hash (``transaction``) is safe to surface."""
-    if header_value is None or not header_value.strip():
-        return None
     try:
+        if not isinstance(header_value, str) or not header_value.strip():
+            return None
+        if len(header_value) > MAX_PAYMENT_RESPONSE_LENGTH:
+            return None
         document = parse_json_strict(_b64decode_lenient_padding(header_value).decode("utf-8"))
-    except (ValueError, binascii.Error, UnicodeDecodeError):
+        if not isinstance(document, dict):
+            return None
+        result: dict[str, Any] = {}
+        if isinstance(document.get("success"), bool):
+            result["success"] = document["success"]
+        for name in ("transaction", "network", "errorReason", "errorMessage", "payer", "amount"):
+            value = document.get(name)
+            if isinstance(value, str):
+                value.encode("utf-8")  # a lone surrogate is dropped with the whole header
+                result[name] = value
+        return result
+    except Exception:  # never raise: this runs after the payment settled
         return None
-    if not isinstance(document, dict):
-        return None
-    result: dict[str, Any] = {}
-    if isinstance(document.get("success"), bool):
-        result["success"] = document["success"]
-    for name in ("transaction", "network", "errorReason", "errorMessage", "payer", "amount"):
-        value = document.get(name)
-        if isinstance(value, str):
-            result[name] = value
-    return result

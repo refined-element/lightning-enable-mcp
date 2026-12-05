@@ -8,6 +8,7 @@ x402-foundation/x402 PR #3727, fixture_version 1) plus the shared client-side re
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 
@@ -446,3 +447,64 @@ class TestLiveChallengeFixture:
         assert _reason(
             lambda: x.select_offer(fixture["payment_required"], request, now=fixture["captured_at_unix"] + 3600)
         ) == "invalid_exact_lnbtc_invoice_expired"
+
+
+# ------------------------------------------------------------- strictness / parity
+class TestStrictnessParity:
+    """Shared with the .NET port (shared/x402-lnbtc-strictness-cases.json) plus generated
+    cases. Nothing is paid in any of them; the ports must agree on every refusal."""
+
+    def test_shared_strictness_cases(self):
+        for case in load_shared("x402-lnbtc-strictness-cases.json")["cases"]:
+            req = apply_patch(requirement(), case["patch"])
+            try:
+                _select(payment_required([req]))
+                outcome = "valid"
+            except x.X402LnbtcError as e:
+                outcome = e.reason
+            assert outcome == case["expect"], case["id"]
+
+    def test_deeply_nested_payment_required_is_a_normal_refusal(self):
+        header = base64.b64encode(("[" * 5000 + "]" * 5000).encode()).decode()
+        assert _reason(lambda: x.select_offer(header, ARTICLE_A, now=NOW)) == "invalid_payment_required"
+
+    def test_nesting_just_inside_the_cap_is_parsed(self):
+        doc = payment_required([requirement()])
+        doc["deep"] = json.loads("[" * 60 + "]" * 60)
+        _select(doc)
+
+    def test_oversized_payment_required_is_refused(self):
+        doc = payment_required([requirement()])
+        doc["padding"] = "a" * 70_000
+        assert _reason(lambda: _select(doc)) == "invalid_payment_required"
+
+    def test_invalid_utf8_payment_required_is_refused(self):
+        header = base64.b64encode(b'{"x402Version":2,"accepts":[1],"r":"\xff"}').decode()
+        assert _reason(lambda: x.select_offer(header, ARTICLE_A, now=NOW)) == "invalid_payment_required"
+
+    def test_base64_with_embedded_whitespace_is_refused(self):
+        header = b64_json(payment_required([requirement()]))
+        spaced = header[:40] + " " + header[40:80] + "\n" + header[80:]
+        assert _reason(lambda: x.select_offer(spaced, ARTICLE_A, now=NOW)) == "invalid_payment_required"
+
+    def test_payment_response_never_raises(self):
+        hostile = [
+            base64.b64encode(("[" * 5000).encode()).decode(),
+            base64.b64encode(("[" * 5000 + "]" * 5000).encode()).decode(),
+            base64.b64encode(b'{"transaction":"' + b"a" * 1_000_000 + b'"}').decode(),
+            base64.b64encode(b'{"transaction":"\xff\xfe"}').decode(),
+            base64.b64encode(b'{"transaction":"\ud800"}').decode(),
+            "!!!not base64!!!",
+        ]
+        for value in hostile:
+            result = x.parse_payment_response(value)
+            assert result is None or isinstance(result, dict)
+
+    def test_lone_surrogate_requirement_is_echoed_as_an_escape(self):
+        req = requirement()
+        req["extra"]["note"] = "\ud800"
+        offer = _select(payment_required([req]))
+        header = x.build_payment_signature(offer, SPEC_PREIMAGE)
+        text = base64.b64decode(header).decode("utf-8")
+        assert r'"note":"\ud800"' in text
+        assert json.loads(text)["accepted"]["extra"]["note"] == "\ud800"

@@ -1,9 +1,18 @@
 """Wallet onboarding — the tool an agent reaches for BEFORE it can do anything else.
 
 Called with no arguments it answers "is there a wallet, and where did it come from?"
-and, when there is not, hands back the shortest path to one. Called with an NWC
-connection string it validates the string, proves it reaches a live wallet, and only
-then writes it to ``~/.lightning-enable/config.json``.
+and, when there is not, hands back the shortest path to one.
+
+``action="connect"`` is the recommended way to add a wallet: the server generates the NWC
+client key locally and returns a one-click approval link (Alby Hub, or a
+``nostr+walletauth://`` URI for NWA wallets) that carries only the PUBLIC key. After the
+user approves, ``action="status"`` finds the wallet's signed info event, probes the wallet
+and saves the connection. The secret never passes through the conversation
+(see :mod:`lightning_enable_mcp.nwc_connect`).
+
+Called with an NWC connection string (the manual fallback) it validates the string,
+proves it reaches a live wallet, and only then writes it to
+``~/.lightning-enable/config.json``.
 
 Two rules shape everything here:
 
@@ -32,6 +41,21 @@ from urllib.parse import parse_qs
 
 from mcp.types import Tool
 
+from ..nwc_connect import (
+    APP_NAME,
+    POLL_INTERVAL_SECONDS,
+    REQUEST_METHODS,
+    WALLET_ALBY_HUB,
+    WALLET_KINDS,
+    WALLET_NWA,
+    NwcConnectManager,
+    clamp_wait_seconds,
+    normalize_hub_url,
+    validate_daily_budget,
+    validate_relay_url,
+)
+from ..nwc_connect import get_manager as get_connect_manager
+
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ..config import ConfigurationService
 
@@ -46,6 +70,14 @@ PROBE_TIMEOUT_SECONDS = 10.0
 _HEX_KEY_LENGTH = 64
 
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+#: Added to every result of the manual paste path.
+PASTE_SECURITY_WARNING = (
+    "Pasting a connection string puts the wallet secret in this conversation. Prefer "
+    'setup_wallet(action="connect"), which never exposes it.'
+)
+
+ACTIONS: tuple[str, ...] = ("status", "connect", "cancel")
 
 #: The config shape a human can paste by hand instead of using this tool.
 CONFIG_SHAPE = (
@@ -334,26 +366,329 @@ async def setup_wallet(
     config_service: ConfigurationService | None = None,
     probe: Callable[[str], Awaitable[dict]] | None = None,
     config_path: str | Path | None = None,
+    action: str | None = None,
+    wallet: str | None = None,
+    hub_url: str | None = None,
+    relay_url: str | None = None,
+    daily_budget_sats: Any = None,
+    wait_seconds: Any = None,
+    connect_manager: NwcConnectManager | None = None,
 ) -> str:
-    """Report the configured wallet, or validate + save an NWC connection string."""
+    """Report the wallet, connect one with a one-click link, or save a pasted string."""
+    normalized_action = (action or "").strip().lower() or "status"
+    if normalized_action not in ACTIONS:
+        return _error(
+            f"Unknown action '{_short(action)}'. Allowed values: {', '.join(ACTIONS)}."
+        )
+
+    has_string = bool(nwc_connection_string and nwc_connection_string.strip())
+    if has_string and (action or "").strip():
+        if normalized_action != "status":
+            # Never act on an ambiguous request: one call must not both mint a new
+            # connection and save a pasted one. Nothing is done and nothing is echoed.
+            return _error(
+                f'nwc_connection_string cannot be combined with action="{normalized_action}". '
+                'Use action="connect" on its own (recommended), or pass only '
+                "nwc_connection_string. Nothing was done.",
+                security=PASTE_SECURITY_WARNING,
+            )
+
     try:
         state = describe_wallet_state(config_service)
     except Exception as ex:  # noqa: BLE001
+        return _error(f"Could not read the current wallet configuration: {ex}")
+
+    manager = connect_manager or get_connect_manager()
+    resolved_path = Path(config_path) if config_path else Path(state["configFile"])
+
+    if normalized_action == "cancel":
+        cancelled = manager.cancel()
         return json.dumps({
-            "success": False,
-            "error": f"Could not read the current wallet configuration: {ex}",
+            "success": True,
+            "cancelled": cancelled,
+            "note": (
+                "The pending connection was discarded. If you already approved it, delete "
+                f'the unused "{APP_NAME}" connection in your wallet.'
+                if cancelled
+                else "There was no pending connection."
+            ),
         }, indent=2)
 
-    if not nwc_connection_string or not nwc_connection_string.strip():
-        return _report(state)
+    if normalized_action == "connect":
+        return _start_connect(
+            state, manager, wallet, hub_url, relay_url, daily_budget_sats
+        )
 
-    return await _connect_nwc(
-        nwc_connection_string.strip(),
-        state,
-        probe or _default_probe,
-        Path(config_path) if config_path else Path(state["configFile"]),
+    if has_string:
+        return await _connect_nwc(
+            nwc_connection_string.strip(),  # type: ignore[union-attr]
+            state,
+            probe or _default_probe,
+            resolved_path,
+            config_service,
+        )
+
+    if manager.pending is not None:
+        return await _pending_status(
+            manager, wait_seconds, probe or _default_probe, resolved_path, config_service
+        )
+
+    return _report(state)
+
+
+def _error(message: str, **extra: Any) -> str:
+    return json.dumps({"success": False, "error": message, **extra}, indent=2)
+
+
+def _short(value: Any) -> str:
+    """A caller-supplied value, cut short so an error never carries a long string."""
+    text = str(value)
+    return text if len(text) <= 32 else text[:32] + "..."
+
+
+def _env_refusal(state: dict, *, nothing: str) -> dict:
+    return {
+        "success": False,
+        "saved": False,
+        "error": (
+            f"A wallet is already selected by the environment ({state['source']}), and "
+            f"environment variables take precedence over the config file. {nothing}"
+        ),
+        "wallet": state["provider"],
+        "source": state["source"],
+        "howToProceed": (
+            "Unset that environment variable and call setup_wallet again, or keep using "
+            "the wallet the environment selects."
+        ),
+    }
+
+
+def _start_connect(
+    state: dict,
+    manager: NwcConnectManager,
+    wallet: str | None,
+    hub_url: str | None,
+    relay_url: str | None,
+    daily_budget_sats: Any,
+) -> str:
+    """Mint a local client key and return the approval link. Never returns the secret."""
+    kind = (wallet or "").strip().lower() or WALLET_ALBY_HUB
+    if kind not in WALLET_KINDS:
+        return _error(
+            f"Unknown wallet '{_short(wallet)}'. Allowed values: {', '.join(WALLET_KINDS)}."
+        )
+
+    try:
+        if kind != WALLET_ALBY_HUB and hub_url and hub_url.strip():
+            raise ValueError('hub_url applies only to wallet="alby_hub".')
+        hub_base = normalize_hub_url(hub_url) if kind == WALLET_ALBY_HUB else ""
+        extra_relay = validate_relay_url(relay_url)
+        budget = validate_daily_budget(daily_budget_sats)
+    except ValueError as ex:
+        return _error(f"{ex} Nothing was started.")
+
+    # Environment wins over the config file: a wallet saved here would be ignored. An
+    # NWC_CONNECTION_STRING in the environment would also shadow the saved one even when
+    # a different wallet currently wins priority.
+    if state["fromEnvironment"] or _env("NWC_CONNECTION_STRING"):
+        if not state["fromEnvironment"]:
+            state = {**state, "source": "environment (NWC_CONNECTION_STRING)",
+                     "provider": "NWC"}
+        return json.dumps(
+            _env_refusal(state, nothing="Nothing was started and no link was created."),
+            indent=2,
+        )
+
+    pending = manager.start(kind, hub_base, extra_relay, budget)
+
+    result: dict[str, Any] = {
+        "success": True,
+        "status": "pending",
+        "wallet": kind,
+        pending.link_key: pending.link,
+        "appPubkey": pending.app_pubkey,
+        "requestedPermissions": list(REQUEST_METHODS),
+        "dailyBudgetSats": budget,
+        "expiresAt": pending.expires_at_iso,
+        "instructions": (
+            "Open the link, check the budget and permissions, and press Approve/Connect "
+            "in your wallet."
+        ),
+        "nextStep": (
+            'After approving, call setup_wallet with action="status" and wait_seconds=60.'
+        ),
+        "note": (
+            "The wallet secret was generated on this machine and is never shown or sent "
+            "anywhere except in signed NWC requests to your wallet."
+        ),
+    }
+    if kind == WALLET_NWA:
+        result["hint"] = (
+            "Open this link on the device where your wallet app is installed (e.g. Alby "
+            "Go), or paste it into the wallet's connect screen."
+        )
+    if "NWC" in state["configuredProviders"]:
+        result["replaces"] = "NWC"
+        result["replacesNote"] = (
+            "Approving replaces the NWC connection string currently in the config file."
+        )
+    if state["configured"] and state["provider"] != "NWC":
+        result["warning"] = (
+            f"{state['provider']} is also configured and wins wallet priority "
+            "(LND > NWC > Strike > OpenNode), so the new NWC wallet will not be used until "
+            f"you remove {state['provider']} from the config file or set WALLET_PRIORITY=nwc."
+        )
+    return json.dumps(result, indent=2)
+
+
+async def _pending_status(
+    manager: NwcConnectManager,
+    wait_seconds: Any,
+    probe: Callable[[str], Awaitable[dict]],
+    config_path: Path,
+    config_service: ConfigurationService | None,
+) -> str:
+    """Look for the wallet's approval; on exactly one answer, probe and save."""
+    pending = manager.pending
+    assert pending is not None
+
+    try:
+        wait = clamp_wait_seconds(wait_seconds)
+    except ValueError as ex:
+        return _error(str(ex))
+
+    if manager.is_expired(pending):
+        manager.cancel()
+        return json.dumps(_expired_body(), indent=2)
+
+    deadline = manager.clock() + wait
+    find = None
+    while True:
+        find = await manager.find_answers(pending)
+        if find.answers:
+            break
+        if manager.pending is not pending:
+            # Cancelled or replaced while we were waiting.
+            return json.dumps({
+                "success": False,
+                "status": "cancelled",
+                "error": "The pending connection was cancelled or replaced while waiting.",
+                "nextStep": 'Call setup_wallet(action="status") to see the current state.',
+            }, indent=2)
+        now = manager.clock()
+        if now >= pending.expires_at:
+            manager.cancel()
+            return json.dumps(_expired_body(), indent=2)
+        if now + POLL_INTERVAL_SECONDS > deadline:
+            break
+        await manager.sleep(POLL_INTERVAL_SECONDS)
+
+    if len(find.answers) > 1:
+        if manager.pending is pending:
+            manager.cancel()
+        return json.dumps({
+            "success": False,
+            "status": "failed",
+            "saved": False,
+            "error": (
+                "More than one wallet answered this connection request; refusing to guess. "
+                "Start again."
+            ),
+            "nextStep": (
+                'Call setup_wallet(action="connect") again, and delete any unused '
+                f'"{APP_NAME}" connections in your wallet.'
+            ),
+        }, indent=2)
+
+    if not find.answers:
+        body: dict[str, Any] = {
+            "success": True,
+            "status": "pending",
+            "wallet": pending.wallet,
+            pending.link_key: pending.link,
+            "expiresAt": pending.expires_at_iso,
+            "nextStep": (
+                "Waiting for approval in your wallet. Call setup_wallet(action=\"status\", "
+                "wait_seconds=60) again after approving."
+            ),
+        }
+        if find.relays_answered == 0:
+            body["relayWarning"] = (
+                f"None of the {find.relays_queried} relays answered, so an approval could "
+                "not be seen. Check this machine's network access to the relays."
+            )
+        return json.dumps(body, indent=2)
+
+    answer = find.answers[0]
+    connection_string = pending.connection_string(answer.wallet_pubkey, answer.relay)
+
+    try:
+        result = await probe(connection_string)
+    except Exception as ex:  # noqa: BLE001
+        result = {"success": False, "error": str(ex)}
+
+    if not result.get("success"):
+        # Keep the pending connection: a later status call retries until it expires.
+        return json.dumps({
+            "success": False,
+            "status": "failed",
+            "saved": False,
+            "error": (
+                "Your wallet approved the connection, but it could not be reached: "
+                f"{pending.scrub(result.get('error'))}"
+            ),
+            "relay": answer.relay,
+            "stillPending": True,
+            "expiresAt": pending.expires_at_iso,
+            "nextStep": (
+                'Nothing was saved. Call setup_wallet(action="status", wait_seconds=60) to '
+                "retry, or action=\"cancel\" to give up."
+            ),
+        }, indent=2)
+
+    if manager.pending is not pending:
+        return json.dumps({
+            "success": False,
+            "status": "cancelled",
+            "saved": False,
+            "error": "The pending connection was cancelled or replaced. Nothing was saved.",
+        }, indent=2)
+
+    body = _save_and_report(
+        connection_string,
+        answer.relay,
+        result,
+        config_path,
         config_service,
+        scrub=pending.scrub,
     )
+    if body.get("saved"):
+        manager.cancel()
+        body["status"] = "connected"
+        body["connectedVia"] = pending.wallet
+        body["dailyBudgetSats"] = pending.daily_budget_sats
+        body["permittedMethods"] = answer.permitted_methods
+        body["security"] = (
+            "The wallet secret was generated on this machine, written only to the config "
+            "file (permissions restricted to your user), and never shown in this "
+            "conversation."
+        )
+    return json.dumps(body, indent=2)
+
+
+def _expired_body() -> dict:
+    return {
+        "success": False,
+        "status": "expired",
+        "error": (
+            "The connection request expired before the wallet approved it. Nothing was "
+            "saved."
+        ),
+        "nextStep": (
+            'Call setup_wallet(action="connect") again. If you approved after expiry, delete '
+            f'the unused "{APP_NAME}" connection in your wallet.'
+        ),
+    }
 
 
 def _report(state: dict) -> str:
@@ -378,19 +713,34 @@ def _report(state: dict) -> str:
         "configured": False,
         "configFile": state["configFile"],
         "nextStep": (
-            "Connect a wallet. The shortest path is NWC: copy a connection string from your "
-            "wallet app and call setup_wallet again with nwc_connection_string set."
+            'Connect a wallet. The shortest path is setup_wallet with action="connect": it '
+            "returns a one-click approval link and the wallet secret never passes through "
+            "this conversation."
         ),
         "options": [
             {
-                "wallet": "NWC (recommended - Alby Hub, CoinOS, or any NIP-47 wallet)",
+                "wallet": "One-click connect (recommended - Alby Hub, Alby Go, or any NWA wallet)",
+                "how": (
+                    'Call setup_wallet with action="connect" (wallet="alby_hub" by default, '
+                    'or wallet="nwa" for a nostr+walletauth:// link), open the link and '
+                    "approve."
+                ),
+                "then": (
+                    'setup_wallet with action="status" and wait_seconds=60. The key is made '
+                    "on this machine and the secret is never shown."
+                ),
+                "l402": "Returns a preimage, so L402 works.",
+            },
+            {
+                "wallet": "NWC connection string (fallback for wallets without connect links)",
                 "how": (
                     "In the wallet app, create a Nostr Wallet Connect connection and copy "
                     "the nostr+walletconnect:// string it gives you."
                 ),
                 "then": (
                     "setup_wallet with nwc_connection_string set to that string. This tool "
-                    "validates it, checks it against the live wallet, and saves it."
+                    "validates it, checks it against the live wallet, and saves it. The "
+                    "string (and its secret) passes through this chat."
                 ),
                 "l402": "Returns a preimage, so L402 works.",
             },
@@ -433,7 +783,7 @@ async def _connect_nwc(
     config_path: Path,
     config_service: ConfigurationService | None,
 ) -> str:
-    """Validate, refuse-if-env-wins, probe, save."""
+    """Validate, refuse-if-env-wins, probe, save (the manual paste path)."""
     # 1. Parse only. A malformed string never reaches a relay, and the failure names the
     #    malformed field without echoing it.
     try:
@@ -450,26 +800,15 @@ async def _connect_nwc(
                 "Copy the string again from your wallet app - it must be complete, including "
                 "the relay and secret parameters."
             ),
+            "security": PASTE_SECURITY_WARNING,
         }, indent=2)
 
     # 2. Environment wins over the config file, so writing the file here would leave the
     #    operator with a config that looks right and a server that ignores it.
     if state["fromEnvironment"]:
-        return json.dumps({
-            "success": False,
-            "saved": False,
-            "error": (
-                f"A wallet is already selected by the environment ({state['source']}), and "
-                "environment variables take precedence over the config file. Nothing was "
-                "written."
-            ),
-            "wallet": state["provider"],
-            "source": state["source"],
-            "howToProceed": (
-                "Unset that environment variable and call setup_wallet again, or keep using "
-                "the wallet the environment selects."
-            ),
-        }, indent=2)
+        body = _env_refusal(state, nothing="Nothing was written.")
+        body["security"] = PASTE_SECURITY_WARNING
+        return json.dumps(body, indent=2)
 
     # 3. Prove the string reaches a live wallet BEFORE persisting it — a saved-but-dead
     #    credential fails later, at a payment, where it is far more expensive to diagnose.
@@ -491,52 +830,77 @@ async def _connect_nwc(
                 "Check that the relay is reachable and that this connection is still active "
                 "in your wallet app. Nothing was saved."
             ),
+            "security": PASTE_SECURITY_WARNING,
         }, indent=2)
 
-    # 4. Persist.
+    body = _save_and_report(
+        connection_string, parsed.relay_url, result, config_path, config_service
+    )
+    body["security"] = PASTE_SECURITY_WARNING
+    if body.get("saved"):
+        body["storage"] = (
+            "The connection string was written to the config file and the file's "
+            "permissions were restricted to your user. It is never returned by this tool."
+        )
+    return json.dumps(body, indent=2)
+
+
+def _save_and_report(
+    connection_string: str,
+    relay: str,
+    result: dict,
+    config_path: Path,
+    config_service: ConfigurationService | None,
+    scrub: Callable[[Any], str] = lambda v: "" if v is None else str(v),
+) -> dict:
+    """Persist a probed connection string and build the success shape (shared by the
+    paste path and one-click connect). Never includes the string itself."""
     try:
         save_nwc_connection_string(config_path, connection_string)
         if config_service is not None:
             config_service.reload()
     except Exception as ex:  # noqa: BLE001
-        return json.dumps({
+        return {
             "success": False,
             "saved": False,
-            "error": f"The wallet answered, but the connection string could not be saved: {ex}",
+            "error": (
+                "The wallet answered, but the connection string could not be saved: "
+                f"{scrub(ex)}"
+            ),
             "configFile": str(config_path),
             "configFileShape": CONFIG_SHAPE,
             "hint": "Add the connection string to the config file by hand using the shape above.",
-        }, indent=2)
+        }
 
     methods = result.get("methods") or []
     can_pay = any(str(m).lower() == "pay_invoice" for m in methods)
+    balance_note = result.get("error")
 
-    return json.dumps({
+    return {
         "success": True,
         "saved": True,
         "wallet": "NWC",
         "walletAlias": result.get("alias"),
-        "relay": parsed.relay_url,
+        "relay": relay,
         "configFile": str(config_path),
         "methods": methods,
         "balanceSats": result.get("balanceSats"),
-        "balanceNote": result.get("error"),
+        "balanceNote": scrub(balance_note) if balance_note is not None else None,
         "canPayL402": can_pay,
+        # The running server selects its wallet once, at startup (no test proves a
+        # freshly saved string is picked up live), so a restart is always required here.
+        "restartRequired": True,
         "note": (
             "The wallet declares pay_invoice, so it can pay L402 challenges."
             if can_pay
             else "The wallet did not declare pay_invoice in get_info. If payments fail, check "
                  "what this connection is permitted to do in your wallet app."
         ),
-        "security": (
-            "The connection string was written to the config file and the file's permissions "
-            "were restricted to your user. It is never returned by this tool."
-        ),
         "nextStep": (
             "Restart the MCP server so it picks up the new wallet, then run test_l402_payment "
             "to confirm it can pay an L402 challenge end to end (~1 sat)."
         ),
-    }, indent=2)
+    }
 
 
 # MCP tool schema (lives beside its handler; registered in tools/registry.py).
@@ -546,17 +910,22 @@ async def _connect_nwc(
 SETUP_WALLET_TOOL = Tool(
     name="setup_wallet",
     description=(
-        "Report the wallet this server pays from, or connect one. Call with no arguments "
-        "first - it also returns the setup steps when no wallet is configured."
+        "Report the wallet this server pays from, or connect one. action=\"connect\" "
+        "returns a one-click approval link (Alby Hub or any NWA wallet); call with no "
+        "arguments first."
     ),
     inputSchema={
         "type": "object",
         "properties": {
+            "action": {"type": "string", "enum": list(ACTIONS)},
+            "wallet": {"type": "string", "enum": list(WALLET_KINDS)},
+            "hub_url": {"type": "string"},
+            "relay_url": {"type": "string"},
+            "daily_budget_sats": {"type": "integer"},
+            "wait_seconds": {"type": "integer"},
             "nwc_connection_string": {
                 "type": "string",
-                "description": (
-                    "NWC connection string (nostr+walletconnect://...). Omit to just report."
-                ),
+                "description": "Fallback; exposes the secret in chat",
             },
         },
     },

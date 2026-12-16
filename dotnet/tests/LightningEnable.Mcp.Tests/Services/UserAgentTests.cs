@@ -107,7 +107,7 @@ public class UserAgentTests
     /// </summary>
     private static readonly (string File, string Marker, string Reason)[] UserAgentAllowlist =
     {
-        ("Program.cs", "AddHttpClient<TWallet>",
+        ("WalletRegistration.cs", "AddHttpClient<TWallet>",
             "wallet providers (Strike, OpenNode, LND): third-party wallet APIs, not Lightning Enable"),
         ("Program.cs", "AddHttpClient<IPriceService, PriceService>",
             "public BTC price feeds, not Lightning Enable"),

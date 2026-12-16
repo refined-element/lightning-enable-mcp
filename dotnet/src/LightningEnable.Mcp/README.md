@@ -115,6 +115,10 @@ NWC connects to your Lightning wallet via the Nostr protocol. L402 compatibility
 - **CLINK** (https://clink.tools) — Nostr-native, L402 works
 - **Alby Hub** (https://albyhub.com) — Self-custody, L402 verified
 
+**Recommended: one-click connect, no string to copy.** With the server running and no wallet set in the environment, ask your agent to run `setup_wallet` with `action="connect"`. It generates the NWC key on your machine and returns an approval link for Alby Hub (`hubUrl` for a self-hosted hub) or, with `wallet="nwa"`, a `nostr+walletauth://` link for a mobile wallet such as Alby Go. Approve it in the wallet (default daily budget 10,000 sats, `dailyBudgetSats` to change it), then run `setup_wallet` with `action="status"` and `waitSeconds=60`. The connection is verified and saved to `~/.lightning-enable/config.json`; the wallet secret never appears in the chat or any tool result.
+
+**Fallback:** set the connection string yourself (it then never passes through the chat), or paste it into `setup_wallet` with `nwcConnectionString` (it then does):
+
 ```bash
 export NWC_CONNECTION_STRING="nostr+walletconnect://<pubkey>?relay=<relay-url>&secret=<secret>"
 ```

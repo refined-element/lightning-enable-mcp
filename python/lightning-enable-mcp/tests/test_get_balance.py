@@ -254,6 +254,22 @@ class TestGetBalanceSingleWallet:
 
 
 class TestGetBalanceSession:
+    # Since #142 the session block is built from BudgetService.get_session_limits_report
+    # (which replaced get_remaining_session_sats as the source of remainingBudgetSats).
+    @staticmethod
+    def _report(remaining):
+        return {
+            "currency": "USD",
+            "maxPerPaymentUsd": 500.0,
+            "maxPerSessionUsd": 100.0,
+            "spentUsd": 1.0,
+            "remainingSessionUsd": 99.0 if remaining is not None else None,
+            "maxPerRequestSats": 500_000 if remaining is not None else None,
+            "maxPerSessionSats": 100_000 if remaining is not None else None,
+            "remainingBudgetSats": remaining,
+            "satsEquivalentNote": None if remaining is not None else "not yet computed — BTC price unavailable.",
+        }
+
     @pytest.mark.asyncio
     async def test_remaining_budget_is_not_hardwired_to_zero(self):
         wallet = AsyncMock()
@@ -264,7 +280,7 @@ class TestGetBalanceSession:
         budget.get_status = MagicMock(return_value={
             "session": {"spentSats": 1_000, "requestCount": 2},
         })
-        budget.get_remaining_session_sats = AsyncMock(return_value=99_000)
+        budget.get_session_limits_report = AsyncMock(return_value=self._report(99_000))
 
         data = json.loads(await get_balance(wallet=wallet, budget_service=budget))
         assert data["session"]["remainingBudgetSats"] == 99_000
@@ -278,8 +294,10 @@ class TestGetBalanceSession:
 
         budget = MagicMock()
         budget.get_status = MagicMock(return_value={"session": {"spentSats": 0, "requestCount": 0}})
-        budget.get_remaining_session_sats = AsyncMock(return_value=None)
+        budget.get_session_limits_report = AsyncMock(return_value=self._report(None))
 
         data = json.loads(await get_balance(wallet=wallet, budget_service=budget))
         assert data["session"]["remainingBudgetSats"] is None
         assert "remainingBudgetNote" in data["session"]
+        assert data["session"]["maxPerRequestSats"] is None
+        assert data["session"]["satsEquivalentNote"]

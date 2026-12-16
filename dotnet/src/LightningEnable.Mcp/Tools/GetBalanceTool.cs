@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Text.Json;
+using LightningEnable.Mcp.Models;
 using LightningEnable.Mcp.Services;
 using ModelContextProtocol.Server;
 
@@ -150,6 +151,23 @@ public static class GetBalanceTool
 
             var config = budgetService?.GetConfig();
 
+            // Issue #142: the configured limits in their own currency, with sats
+            // equivalents computed now. A sats figure that cannot be computed is null with
+            // a reason, never 0 (which reads as "no budget"). A price failure never fails
+            // get_balance; the report method swallows it and says so.
+            SessionLimitsReport? limits = null;
+            if (budgetService != null)
+            {
+                try
+                {
+                    limits = await budgetService.GetSessionLimitsReportAsync(cancellationToken);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    limits = null;
+                }
+            }
+
             return JsonSerializer.Serialize(new
             {
                 success = true,
@@ -164,11 +182,19 @@ public static class GetBalanceTool
                 session = config != null ? new
                 {
                     spentSats = config.SessionSpent,
-                    remainingBudgetSats = config.RemainingSessionBudget,
-                    maxPerRequestSats = config.MaxSatsPerRequest,
-                    maxPerSessionSats = config.MaxSatsPerSession,
+                    remainingBudgetSats = limits?.RemainingBudgetSats,
+                    maxPerRequestSats = limits?.MaxPerRequestSats,
+                    maxPerSessionSats = limits?.MaxPerSessionSats,
                     requestCount = config.RequestCount,
-                    sessionStarted = config.SessionStarted
+                    sessionStarted = config.SessionStarted,
+                    currency = limits?.Currency,
+                    maxPerPaymentUsd = limits?.MaxPerPaymentUsd,
+                    maxPerSessionUsd = limits?.MaxPerSessionUsd,
+                    spentUsd = limits?.SpentUsd,
+                    remainingSessionUsd = limits?.RemainingSessionUsd,
+                    satsEquivalentNote = limits != null
+                        ? limits.SatsEquivalentNote
+                        : "not yet computed — the budget limits could not be read."
                 } : null,
                 message = $"Retrieved {formattedBalances.Count} currency balance(s) from {walletService.ProviderName}"
             });

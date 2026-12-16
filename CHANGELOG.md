@@ -5,6 +5,8 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-16
+
 ### Added
 
 - **One-click wallet connection in `setup_wallet` (.NET and Python).** `action="connect"` generates the

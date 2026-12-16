@@ -956,6 +956,136 @@ class BudgetService:
             return None
         return min(bounds)
 
+    #: How long :meth:`get_session_limits_report` waits for a BTC price (seconds).
+    REPORT_PRICE_TIMEOUT_SECONDS: float = 5.0
+
+    SATS_NOT_COMPUTED_NOTE = (
+        "not yet computed — BTC price unavailable. The USD limits are still enforced; "
+        "the sats equivalents are computed when a price source answers."
+    )
+
+    NO_LIMIT_NOTE = "no limit configured — spending is bounded only by the wallet balance."
+
+    async def get_session_limits_report(self) -> dict:
+        """Read-only report of the session limits for ``get_balance`` (issue #142).
+
+        The configured limits in their own currency, and their sats equivalents computed
+        now (a bounded price lookup). A sats figure that cannot be computed is ``None``
+        with ``satsEquivalentNote`` saying why — never 0, which reads as "no budget".
+        Never raises on a price failure, and never changes enforcement state: the
+        threshold cache (``_max_per_payment_sats`` etc.) is deliberately NOT primed, so a
+        get_balance call cannot change what the next payment gate decides.
+
+        Mirrors the .NET ``BudgetService.GetSessionLimitsReportAsync``.
+        """
+        config = self._config_service.configuration
+        limits = config.limits
+
+        # One consistent snapshot: no await between these reads, so no other coroutine
+        # can interleave (self._lock is an asyncio.Lock and is not needed for reads).
+        spent_sats = self._session_spent_sats
+        spent_usd = self._session_spent_usd
+        runtime_request = self._runtime_max_per_request_sats
+        runtime_session = self._runtime_max_per_session_sats
+
+        timeout = self.REPORT_PRICE_TIMEOUT_SECONDS
+        usd_configured = limits.max_per_payment is not None or limits.max_per_session is not None
+
+        price_known = False
+        if usd_configured:
+            try:
+                price = await asyncio.wait_for(self._price_service.get_btc_price(), timeout)
+                price_known = price is not None and price > 0
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # PriceUnavailableError, a timeout, or any other source failure: a price
+                # problem must never fail get_balance.
+                price_known = False
+
+        async def to_sats(usd: Decimal) -> Optional[int]:
+            if usd <= 0:
+                return 0
+            try:
+                return await asyncio.wait_for(self._price_service.usd_to_sats(usd), timeout)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return None
+
+        # Spend in USD, the way this port's enforcement gate tracks it (recorded at
+        # payment time), so it needs no price here.
+        remaining_usd: Optional[Decimal] = (
+            max(Decimal("0"), limits.max_per_session - spent_usd)
+            if limits.max_per_session is not None
+            else None
+        )
+
+        unknown = False
+
+        usd_request_sats: Optional[int] = None
+        if limits.max_per_payment is not None:
+            usd_request_sats = await to_sats(limits.max_per_payment) if price_known else None
+            unknown = unknown or usd_request_sats is None
+
+        usd_session_sats: Optional[int] = None
+        usd_remaining_sats: Optional[int] = None
+        if limits.max_per_session is not None:
+            usd_session_sats = await to_sats(limits.max_per_session) if price_known else None
+            if remaining_usd is not None and remaining_usd <= 0:
+                # Exhausted by USD arithmetic alone: a KNOWN 0, not a guessed default.
+                usd_remaining_sats = 0
+            else:
+                usd_remaining_sats = await to_sats(remaining_usd) if price_known else None
+            unknown = unknown or usd_session_sats is None or usd_remaining_sats is None
+
+        def remaining(cap: Optional[int]) -> Optional[int]:
+            return max(0, cap - spent_sats) if cap is not None else None
+
+        # Same most-restrictive-wins rule as the gate. When a configured USD leg is
+        # unknown the true cap is min(known, unknown), so reporting the known legs alone
+        # could OVERSTATE headroom: report None instead.
+        request_cap = (
+            None
+            if limits.max_per_payment is not None and usd_request_sats is None
+            else _min_cap(usd_request_sats, limits.max_per_payment_sats, runtime_request)
+        )
+        session_cap = (
+            None
+            if limits.max_per_session is not None and usd_session_sats is None
+            else _min_cap(usd_session_sats, limits.max_per_session_sats, runtime_session)
+        )
+        remaining_sats = (
+            None
+            if limits.max_per_session is not None and usd_remaining_sats is None
+            else _min_cap(
+                usd_remaining_sats,
+                remaining(limits.max_per_session_sats),
+                remaining(runtime_session),
+            )
+        )
+
+        note: Optional[str] = None
+        if unknown:
+            note = self.SATS_NOT_COMPUTED_NOTE
+        elif request_cap is None or session_cap is None:
+            note = self.NO_LIMIT_NOTE
+
+        def usd(value: Optional[Decimal]) -> Optional[float]:
+            return float(round(value, 2)) if value is not None else None
+
+        return {
+            "currency": config.currency or "USD",
+            "maxPerPaymentUsd": usd(limits.max_per_payment),
+            "maxPerSessionUsd": usd(limits.max_per_session),
+            "spentUsd": usd(spent_usd),
+            "remainingSessionUsd": usd(remaining_usd),
+            "maxPerRequestSats": request_cap,
+            "maxPerSessionSats": session_cap,
+            "remainingBudgetSats": remaining_sats,
+            "satsEquivalentNote": note,
+        }
+
     @property
     def runtime_max_per_request_sats(self) -> Optional[int]:
         """The tighten-only runtime per-request cap (sats), or None if unset."""

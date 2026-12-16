@@ -83,6 +83,14 @@ public interface IBudgetService
     BudgetConfig GetConfig();
 
     /// <summary>
+    /// Read-only report of the session limits for <c>get_balance</c>: the configured limits
+    /// in their own currency, and their sats equivalents computed now (a bounded price
+    /// lookup). A sats figure that cannot be computed is null with a reason, never 0. Never
+    /// throws on a price failure, and never changes enforcement state (issue #142).
+    /// </summary>
+    Task<SessionLimitsReport> GetSessionLimitsReportAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// The spending caps in force right now, in satoshis, and which configured limit
     /// produced each — the USD limit converted, the sats limit, or the tighten-only
     /// runtime cap, whichever is strictest.

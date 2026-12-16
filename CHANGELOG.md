@@ -5,6 +5,23 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
 
 ## [Unreleased]
 
+### Fixed
+
+- **`get_balance` no longer reports 0 sats limits before the first payment when the limits
+  are set in USD, both ports ([#142](https://github.com/refined-element/lightning-enable-mcp/issues/142)).**
+  The `session` block's `maxPerRequestSats`, `maxPerSessionSats` and `remainingBudgetSats`
+  were read from a USD-to-sats cache that only a payment fills, so a fresh session showed 0
+  (.NET) or omitted the caps (Python), which reads as "no budget". They are now computed when
+  `get_balance` runs, as the strictest of the USD limit (converted at the current BTC price),
+  the sats limit and any `budget action=tighten` cap, with a bounded (5 s) price lookup. If
+  the price is unavailable, or no limit is configured, the field is `null` and the new
+  `satsEquivalentNote` says why; it is never 0 for an unknown limit, and a price failure
+  never fails `get_balance`. Added fields (existing names unchanged): `currency`,
+  `maxPerPaymentUsd`, `maxPerSessionUsd`, `spentUsd`, `remainingSessionUsd`,
+  `satsEquivalentNote`; the Python `session` block also gains `maxPerRequestSats` and
+  `maxPerSessionSats`, which .NET already had. Reporting only: enforcement is unchanged, and
+  `get_balance` does not prime the budget gate's price cache.
+
 ## [2.5.0] - 2026-12-05
 
 ### Added

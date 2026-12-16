@@ -89,29 +89,41 @@ async def _maybe_attach_wallet_info(response: dict, wallet: object) -> None:
 
 
 async def _attach_session(response: dict, budget_service: "BudgetService | None") -> None:
-    """Attach the session spend summary (from the old get_all_balances logic).
+    """Attach the session spend summary and the configured limits (issue #142).
 
-    `get_status()` has no `remainingSats` key — deriving it avoids the historical bug
-    of reporting a remaining budget of 0 forever. Unknown renders as null, never 0.
+    The limits are reported in their configured currency (``maxPerPaymentUsd``,
+    ``maxPerSessionUsd``, ``remainingSessionUsd``) and their sats equivalents are
+    computed now through the price service (bounded). A sats figure that cannot be
+    computed is null with ``satsEquivalentNote`` saying why — never 0, which reads as
+    "no budget". A price failure never fails get_balance.
     """
     if not budget_service:
         return
     try:
         status = budget_service.get_status()
         session = status.get("session", {})
-        remaining_sats = await budget_service.get_remaining_session_sats()
+        report = await budget_service.get_session_limits_report()
         response["session"] = {
             "spentSats": session.get("spentSats", 0),
-            "remainingBudgetSats": remaining_sats,
+            "remainingBudgetSats": report["remainingBudgetSats"],
+            "maxPerRequestSats": report["maxPerRequestSats"],
+            "maxPerSessionSats": report["maxPerSessionSats"],
             "requestCount": session.get("requestCount", 0),
+            "currency": report["currency"],
+            "maxPerPaymentUsd": report["maxPerPaymentUsd"],
+            "maxPerSessionUsd": report["maxPerSessionUsd"],
+            "spentUsd": report["spentUsd"],
+            "remainingSessionUsd": report["remainingSessionUsd"],
+            "satsEquivalentNote": report["satsEquivalentNote"],
         }
-        if remaining_sats is None:
+        if report["remainingBudgetSats"] is None:
+            # Kept for clients that read the pre-#142 field.
             response["session"]["remainingBudgetNote"] = (
                 "Remaining budget is unknown (no session limit configured, or the "
                 "BTC price is unavailable to convert the USD limit)."
             )
     except Exception:
-        pass
+        logger.debug("Session summary unavailable for get_balance", exc_info=True)
 
 
 def _format_strike_balances(balances) -> list:

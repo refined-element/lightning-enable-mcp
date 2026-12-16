@@ -237,6 +237,7 @@ def describe_wallet_state(config_service: ConfigurationService | None = None) ->
             "fromEnvironment": False,
             "configuredProviders": [],
             "configFile": config_path,
+            "priority": priority,
         }
 
     provider, env_var, from_env, _ = configured[0]
@@ -247,6 +248,7 @@ def describe_wallet_state(config_service: ConfigurationService | None = None) ->
         "fromEnvironment": from_env,
         "configuredProviders": [c[0] for c in configured],
         "configFile": config_path,
+        "priority": priority,
     }
 
 
@@ -532,13 +534,32 @@ def _start_connect(
         result["replacesNote"] = (
             "Approving replaces the NWC connection string currently in the config file."
         )
-    if state["configured"] and state["provider"] != "NWC":
+    outranking = _provider_outranking_nwc(state)
+    if outranking is not None:
         result["warning"] = (
-            f"{state['provider']} is also configured and wins wallet priority "
-            "(LND > NWC > Strike > OpenNode), so the new NWC wallet will not be used until "
-            f"you remove {state['provider']} from the config file or set WALLET_PRIORITY=nwc."
+            f"{outranking} is configured and outranks NWC, so the server would keep using "
+            f"{outranking}. Set wallets.priority to \"nwc\" in the config file (or "
+            f"WALLET_PRIORITY=nwc), or remove the {outranking} credentials, so the new "
+            "wallet is used."
         )
     return json.dumps(result, indent=2)
+
+
+def _provider_outranking_nwc(state: dict[str, Any]) -> str | None:
+    """The configured wallet the server would pick OVER a newly saved NWC string, if any.
+
+    Mirrors the server's selection: an explicit priority (``WALLET_PRIORITY`` or
+    ``wallets.priority``) wins when it names a configured wallet; otherwise the default
+    order LND > NWC > Strike > OpenNode applies, so only LND outranks NWC.
+    """
+    configured = [p for p in state.get("configuredProviders", []) if p != "NWC"]
+    priority = (state.get("priority") or "").lower()
+    if priority == "nwc":
+        return None
+    for provider in configured:
+        if provider.lower() == priority:
+            return provider
+    return "LND" if "LND" in configured else None
 
 
 async def _pending_status(
@@ -569,12 +590,7 @@ async def _pending_status(
             break
         if manager.pending is not pending:
             # Cancelled or replaced while we were waiting.
-            return json.dumps({
-                "success": False,
-                "status": "cancelled",
-                "error": "The pending connection was cancelled or replaced while waiting.",
-                "nextStep": 'Call setup_wallet(action="status") to see the current state.',
-            }, indent=2)
+            return json.dumps(_cancelled_body(), indent=2)
         now = manager.clock()
         if now >= pending.expires_at:
             manager.cancel()
@@ -647,12 +663,7 @@ async def _pending_status(
         }, indent=2)
 
     if manager.pending is not pending:
-        return json.dumps({
-            "success": False,
-            "status": "cancelled",
-            "saved": False,
-            "error": "The pending connection was cancelled or replaced. Nothing was saved.",
-        }, indent=2)
+        return json.dumps(_cancelled_body(), indent=2)
 
     body = _save_and_report(
         connection_string,
@@ -665,6 +676,13 @@ async def _pending_status(
     if body.get("saved"):
         manager.cancel()
         body["status"] = "connected"
+        body["walletPubkey"] = answer.wallet_pubkey
+        body["confirmWithUser"] = (
+            "Confirm with the user that the wallet name and balance above match the wallet "
+            "they approved this connection in. If they do not, remove "
+            "wallets.nwcConnectionString from the config file and delete the "
+            f'"{APP_NAME}" connection in that wallet.'
+        )
         body["connectedVia"] = pending.wallet
         body["dailyBudgetSats"] = pending.daily_budget_sats
         body["permittedMethods"] = answer.permitted_methods
@@ -674,6 +692,18 @@ async def _pending_status(
             "conversation."
         )
     return json.dumps(body, indent=2)
+
+
+def _cancelled_body() -> dict[str, Any]:
+    return {
+        "success": False,
+        "status": "cancelled",
+        "saved": False,
+        "error": (
+            "The connection request was cancelled or replaced while it was being checked. "
+            "Nothing was saved."
+        ),
+    }
 
 
 def _expired_body() -> dict:

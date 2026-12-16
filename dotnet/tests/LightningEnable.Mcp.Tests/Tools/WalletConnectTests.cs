@@ -35,10 +35,16 @@ public class WalletConnectTests
         public WalletSetupState Describe() => State;
         public string? ResolveOwnNwcConnectionString() => null;
 
-        public Task<NwcProbeResult> ProbeNwcAsync(string connectionString, CancellationToken ct = default)
+        /// <summary>When set, the probe blocks on it (after signalling <see cref="Entered"/>).</summary>
+        public TaskCompletionSource? Gate { get; set; }
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task<NwcProbeResult> ProbeNwcAsync(string connectionString, CancellationToken ct = default)
         {
             Probed.Add(connectionString);
-            return Task.FromResult(Probes.Count > 0 ? Probes.Dequeue() : DefaultProbe);
+            Entered.TrySetResult();
+            if (Gate != null) await Gate.Task;
+            return Probes.Count > 0 ? Probes.Dequeue() : DefaultProbe;
         }
 
         public void SaveNwcConnectionString(string connectionString) => Saved.Add(connectionString);
@@ -93,15 +99,19 @@ public class WalletConnectTests
         }
     }
 
-    private sealed record Rig(WalletConnectService Service, RecordingOnboarding Onboarding, FakeRelays Relays, Clock Clock);
+    private sealed record Rig(
+        WalletConnectService Service, RecordingOnboarding Onboarding, FakeRelays Relays, Clock Clock,
+        Dictionary<string, string?> Env);
 
     private static Rig NewRig(IServiceScopeFactory? scopes = null)
     {
         var onboarding = new RecordingOnboarding();
         var relays = new FakeRelays();
         var clock = new Clock();
-        var service = new WalletConnectService(onboarding, relays, scopes, () => clock.Now, clock.Delay);
-        return new Rig(service, onboarding, relays, clock);
+        var env = new Dictionary<string, string?>();
+        var service = new WalletConnectService(onboarding, relays, scopes, () => clock.Now, clock.Delay,
+            name => env.TryGetValue(name, out var v) ? v : null);
+        return new Rig(service, onboarding, relays, clock, env);
     }
 
     private static string WalletPubkey(string secretHex)
@@ -113,10 +123,14 @@ public class WalletConnectTests
     /// <summary>A real, signed NIP-47 info event, optionally mangled AFTER signing.</summary>
     private static JsonObject InfoEvent(
         string walletSecret, string? pTag, long createdAt, int kind = 13194,
-        string content = "pay_invoice get_balance get_info make_invoice lookup_invoice")
+        string content = "pay_invoice get_balance get_info make_invoice lookup_invoice",
+        bool upperPubkey = false)
     {
         NostrEvents.TryParseSecretKey(walletSecret, out var key).Should().BeTrue();
         var pubkey = NostrEvents.XOnlyPubkeyHex(key!);
+        // Uppercase hex names the same key, so the id (computed over the uppercase string) and
+        // the signature stay VALID: only the lowercase rule can reject it.
+        if (upperPubkey) pubkey = pubkey.ToUpperInvariant();
         var tags = new JsonArray();
         if (pTag != null) tags.Add(new JsonArray("p", pTag));
         tags.Add(new JsonArray("encryption", "nip44_v2 nip04"));
@@ -394,12 +408,8 @@ public class WalletConnectTests
             e["sig"] = (sig[0] == 'a' ? "b" : "a") + sig[1..];
             return e;
         }) };
-        yield return new object[] { "uppercase pubkey", (Func<string, long, JsonObject>)((pk, t) =>
-        {
-            var e = InfoEvent(WalletSecretA, pk, t);
-            e["pubkey"] = e["pubkey"]!.GetValue<string>().ToUpperInvariant();
-            return e;
-        }) };
+        yield return new object[] { "uppercase pubkey (validly signed)", (Func<string, long, JsonObject>)((pk, t) =>
+            InfoEvent(WalletSecretA, pk, t, upperPubkey: true)) };
     }
 
     [Theory]
@@ -548,6 +558,243 @@ public class WalletConnectTests
         J(rig.Service.Cancel()).GetProperty("cancelled").GetBoolean().Should().BeTrue();
         rig.Service.HasPending.Should().BeFalse();
         J(rig.Service.Cancel()).GetProperty("cancelled").GetBoolean().Should().BeFalse();
+    }
+
+    // ── review fixes (PR #143) ──────────────────────────────────────────────
+
+    [Fact]
+    public void UppercasePubkeyEvent_PassesSignatureVerification_SoTheLowercaseRuleIsWhatRejectsIt()
+    {
+        var ev = InfoEvent(WalletSecretA, new string('a', 64), 1_800_000_000, upperPubkey: true);
+        NostrEvents.Verify(ev).Should().BeTrue("the fixture must reach the lowercase check");
+        WalletConnectService.IsAcceptableInfoEvent(ev, new string('a', 64), 0, out _, out _).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task CancelDuringProbe_SavesNothing()
+    {
+        var rig = NewRig();
+        var (pk, createdAt) = Connect(rig);
+        rig.Relays.Add("wss://relay.getalby.com", InfoEvent(WalletSecretA, pk, createdAt + 5));
+        rig.Onboarding.Gate = new TaskCompletionSource();
+
+        var inFlight = rig.Service.CheckPendingAsync(NoWallet, 0, CancellationToken.None);
+        await rig.Onboarding.Entered.Task;
+        J(rig.Service.Cancel()).GetProperty("cancelled").GetBoolean().Should().BeTrue();
+        rig.Onboarding.Gate.SetResult();
+        var r = J((await inFlight)!);
+
+        r.GetProperty("success").GetBoolean().Should().BeFalse();
+        r.GetProperty("status").GetString().Should().Be("cancelled");
+        r.GetProperty("error").GetString().Should().Be(
+            "The connection request was cancelled or replaced while it was being checked. Nothing was saved.");
+        rig.Onboarding.Saved.Should().BeEmpty("the connection was cancelled before the save");
+        r.EnumerateObject().Select(p => p.Name).Should().BeEquivalentTo(new[] { "success", "status", "saved", "error" });
+        rig.Service.HasPending.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task CancelDuringTheWait_ReturnsCancelledAndSavesNothing()
+    {
+        var onboarding = new RecordingOnboarding();
+        var relays = new FakeRelays { ServeAfterPass = 1 }; // the approval shows up on the second pass
+        var clock = new Clock();
+        WalletConnectService? service = null;
+        // The human cancels while the status call is waiting between passes.
+        service = new WalletConnectService(onboarding, relays, null, () => clock.Now,
+            (d, ct) => { clock.Now += d; service!.Cancel(); return Task.CompletedTask; },
+            _ => null);
+        var pk = J(service.Connect(NoWallet, null, null, null, null)).GetProperty("appPubkey").GetString()!;
+        relays.Add("wss://relay.getalby.com", InfoEvent(WalletSecretA, pk, clock.Now.ToUnixTimeSeconds()));
+
+        var r = J((await service.CheckPendingAsync(NoWallet, 30, CancellationToken.None))!);
+
+        r.GetProperty("status").GetString().Should().Be("cancelled");
+        r.GetProperty("error").GetString().Should().Be(WalletConnectService.CancelledWhileCheckingError);
+        onboarding.Probed.Should().BeEmpty();
+        onboarding.Saved.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task ReconnectDuringProbe_SavesNothing_AndKeepsTheNewPendingConnection()
+    {
+        var rig = NewRig();
+        var (pk, createdAt) = Connect(rig);
+        rig.Relays.Add("wss://relay.getalby.com", InfoEvent(WalletSecretA, pk, createdAt + 5));
+        rig.Onboarding.Gate = new TaskCompletionSource();
+
+        var inFlight = rig.Service.CheckPendingAsync(NoWallet, 0, CancellationToken.None);
+        await rig.Onboarding.Entered.Task;
+        var (newPk, _) = Connect(rig);
+        rig.Onboarding.Gate.SetResult();
+        var r = J((await inFlight)!);
+
+        r.GetProperty("status").GetString().Should().Be("cancelled");
+        rig.Onboarding.Saved.Should().BeEmpty();
+        rig.Service.HasPending.Should().BeTrue("the replacement connection is still pending");
+        newPk.Should().NotBe(pk);
+    }
+
+    [Fact]
+    public void EnvNwcString_RefusesConnect_EvenWhenAnotherWalletWins()
+    {
+        // NWC_CONNECTION_STRING beats wallets.nwcConnectionString, so a saved string would be
+        // shadowed even when the winner (here LND from the config file) is not from the env.
+        var rig = NewRig();
+        rig.Env["NWC_CONNECTION_STRING"] = "nostr+walletconnect://x";
+        var lnd = new WalletSetupState(true, "LND", "config file (/tmp/config.json)", false,
+            new[] { "LND", "NWC" }, "/tmp/config.json");
+
+        var r = J(rig.Service.Connect(lnd, null, null, null, null));
+
+        r.GetProperty("success").GetBoolean().Should().BeFalse();
+        r.GetProperty("error").GetString().Should().Contain("NWC_CONNECTION_STRING");
+        rig.Service.HasPending.Should().BeFalse();
+    }
+
+    [Fact]
+    public void UnexpandedEnvNwcString_DoesNotRefuse()
+    {
+        var rig = NewRig();
+        rig.Env["NWC_CONNECTION_STRING"] = "${user_config.nwc_connection_string}";
+        J(rig.Service.Connect(NoWallet, null, null, null, null)).GetProperty("success").GetBoolean().Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task EnvNwcString_RefusesTheSaveAtStatus()
+    {
+        var rig = NewRig();
+        var (pk, createdAt) = Connect(rig);
+        rig.Relays.Add("wss://relay.getalby.com", InfoEvent(WalletSecretA, pk, createdAt));
+        rig.Env["NWC_CONNECTION_STRING"] = "nostr+walletconnect://x";
+
+        var r = await Status(rig);
+
+        r.GetProperty("status").GetString().Should().Be("failed");
+        r.GetProperty("error").GetString().Should().Contain("NWC_CONNECTION_STRING");
+        rig.Onboarding.Saved.Should().BeEmpty();
+    }
+
+    private const string PriorityFix =
+        "Set wallets.priority to \"nwc\" in the config file (or WALLET_PRIORITY=nwc), or remove the {0} "
+        + "credentials, so the new wallet is used.";
+
+    [Theory]
+    [InlineData("Strike")]
+    [InlineData("OpenNode")]
+    public void StrikeOrOpenNodeOnly_NoPriorityWarning_BecauseNwcOutranksThem(string provider)
+    {
+        var rig = NewRig();
+        var state = new WalletSetupState(true, provider, "config file (/tmp/config.json)", false,
+            new[] { provider }, "/tmp/config.json");
+
+        var r = J(rig.Service.Connect(state, null, null, null, null));
+
+        r.GetProperty("replaces").GetString().Should().Be(provider);
+        r.TryGetProperty("warning", out _).Should().BeFalse();
+    }
+
+    [Fact]
+    public void LndUnderTheDefaultOrder_Warns()
+    {
+        var rig = NewRig();
+        var state = new WalletSetupState(true, "LND", "config file (/tmp/config.json)", false,
+            new[] { "LND" }, "/tmp/config.json");
+
+        var r = J(rig.Service.Connect(state, null, null, null, null));
+
+        r.GetProperty("warning").GetString().Should().Be(
+            "LND is configured and outranks NWC, so the server would keep using LND. " + string.Format(PriorityFix, "LND"));
+    }
+
+    [Fact]
+    public void ExplicitPriorityNamingStrike_Warns()
+    {
+        var rig = NewRig();
+        var state = new WalletSetupState(true, "Strike", "config file (/tmp/config.json)", false,
+            new[] { "Strike" }, "/tmp/config.json", Priority: "strike");
+
+        var r = J(rig.Service.Connect(state, null, null, null, null));
+
+        r.GetProperty("warning").GetString().Should().EndWith(string.Format(PriorityFix, "Strike"));
+    }
+
+    [Fact]
+    public void ExplicitNwcPriority_DoesNotWarnEvenWithLnd()
+    {
+        var rig = NewRig();
+        var state = new WalletSetupState(true, "LND", "config file (/tmp/config.json)", false,
+            new[] { "LND" }, "/tmp/config.json", Priority: "nwc");
+
+        J(rig.Service.Connect(state, null, null, null, null)).TryGetProperty("warning", out _).Should().BeFalse();
+    }
+
+    [Fact]
+    public void NwcInTheConfigFile_GetsTheReplacesNote_EvenWhenItDoesNotWin()
+    {
+        var rig = NewRig();
+        var state = new WalletSetupState(true, "LND", "config file (/tmp/config.json)", false,
+            new[] { "LND", "NWC" }, "/tmp/config.json");
+
+        J(rig.Service.Connect(state, null, null, null, null)).GetProperty("replacesNote").GetString()
+            .Should().Contain("replaces the NWC connection string");
+    }
+
+    [Fact]
+    public async Task Connected_NamesTheWalletPubkey_AndAsksToConfirmWithTheUser()
+    {
+        var rig = NewRig();
+        var (pk, createdAt) = Connect(rig);
+        rig.Relays.Add("wss://relay.getalby.com", InfoEvent(WalletSecretA, pk, createdAt));
+
+        var r = await Status(rig);
+
+        r.GetProperty("walletPubkey").GetString().Should().Be(WalletPubkey(WalletSecretA));
+        r.GetProperty("confirmWithUser").GetString().Should().Be(
+            "Confirm with the user that the wallet name and balance above match the wallet they approved "
+            + "this connection in. If they do not, remove wallets.nwcConnectionString from the config file "
+            + "and delete the \"Lightning Enable MCP\" connection in that wallet.");
+    }
+
+    [Fact]
+    public async Task PermittedMethods_AreSanitized()
+    {
+        var rig = NewRig();
+        var (pk, createdAt) = Connect(rig);
+        var junk = string.Join(' ', Enumerable.Range(0, 100).Select(i => "m" + i))
+            + " pay_invoice <script> " + new string('x', 65) + " ok-not";
+        rig.Relays.Add("wss://relay.getalby.com", InfoEvent(WalletSecretA, pk, createdAt, content: "pay_invoice bad!tok " + junk));
+
+        var r = await Status(rig);
+
+        var methods = r.GetProperty("permittedMethods").EnumerateArray().Select(e => e.GetString()!).ToList();
+        methods.Count.Should().BeLessThanOrEqualTo(32);
+        methods.Should().OnlyContain(m => System.Text.RegularExpressions.Regex.IsMatch(m, "^[A-Za-z0-9_]{1,64}$"));
+        methods[0].Should().Be("pay_invoice");
+    }
+
+    [Fact]
+    public void InfoEventSignedByOurOwnAppKey_IsIgnored()
+    {
+        // Anyone holding the app key (us) could otherwise "approve" its own request.
+        var ownPk = WalletPubkey(WalletSecretA);
+        WalletConnectService.IsAcceptableInfoEvent(InfoEvent(WalletSecretA, ownPk, 1_800_000_000), ownPk, 0, out _, out _)
+            .Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("http://[fd00::1]:8080", true)]
+    [InlineData("http://[fc12:3456::1]", true)]
+    [InlineData("http://[::ffff:192.168.1.5]:8080", true)]
+    [InlineData("http://[::ffff:127.0.0.1]", true)]
+    [InlineData("http://[::ffff:8.8.8.8]", false)]
+    [InlineData("http://[2001:db8::1]", false)]
+    [InlineData("https://hub.example.com\\evil", false)]
+    [InlineData("https://hub.example.com/a\\b", false)]
+    public void HubUrl_LocalHostParity(string hub, bool ok)
+    {
+        var rig = NewRig();
+        J(rig.Service.Connect(NoWallet, null, hub, null, null)).GetProperty("success").GetBoolean().Should().Be(ok, hub);
     }
 
     // ── through the tool ────────────────────────────────────────────────────

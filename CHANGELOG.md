@@ -25,6 +25,11 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
   wallet at startup, so it always reports `restartRequired: true`. Python parameter names are
   snake_case (`hub_url`, `relay_url`, `daily_budget_sats`, `wait_seconds`). `setup_wallet` is now
   annotated as non-idempotent and open-world (connect and status talk to Nostr relays).
+  The connected result includes the wallet's `walletPubkey` and a `confirmWithUser` instruction:
+  any key that sees the approval link's public key could answer first, so the agent confirms the
+  wallet name and balance with the user. Connect is refused while `NWC_CONNECTION_STRING` is set
+  in the environment (it would shadow the saved connection), and a cancel or new connect during an
+  in-flight status check saves nothing.
 
 ### Changed
 

@@ -295,16 +295,43 @@ class TestConnect:
         assert "warning" not in result
 
     @pytest.mark.asyncio
-    async def test_higher_priority_config_wallet_is_warned_about(self, h, config_service):
+    @pytest.mark.parametrize("wallets,priority_env,outranks", [
+        # NWC outranks Strike and OpenNode by default: no warning.
+        ({"strikeApiKey": "fixture-strike-value"}, None, None),
+        ({"openNodeApiKey": "fixture-opennode-value"}, None, None),
+        # LND outranks NWC under the default order.
+        ({"lndRestHost": "localhost:8080", "lndMacaroonHex": "ab" * 16}, None, "LND"),
+        # An explicit priority naming another configured wallet outranks NWC.
+        ({"strikeApiKey": "fixture-strike-value", "priority": "strike"}, None, "Strike"),
+        ({"strikeApiKey": "fixture-strike-value"}, "strike", "Strike"),
+        # A priority naming an unconfigured wallet is ignored (default order applies).
+        ({"strikeApiKey": "fixture-strike-value", "priority": "lnd"}, None, None),
+        # priority = nwc: nothing outranks it, not even LND.
+        ({"lndRestHost": "localhost:8080", "lndMacaroonHex": "ab" * 16, "priority": "nwc"},
+         None, None),
+    ])
+    async def test_warns_only_when_a_wallet_outranks_nwc(
+        self, h, config_service, monkeypatch, wallets, priority_env, outranks
+    ):
         path = config_service._config_file_path
         data = json.loads(path.read_text(encoding="utf-8"))
-        data.setdefault("wallets", {})["strikeApiKey"] = "fixture-strike-value"
+        data.setdefault("wallets", {}).update(wallets)
         path.write_text(json.dumps(data), encoding="utf-8")
         config_service.reload()
+        if priority_env:
+            monkeypatch.setenv("WALLET_PRIORITY", priority_env)
 
         result = await h.call(config_service, action="connect")
+
         assert result["success"] is True
-        assert "Strike" in result["warning"]
+        if outranks is None:
+            assert "warning" not in result
+        else:
+            assert outranks in result["warning"]
+            assert result["warning"].endswith(
+                'Set wallets.priority to "nwc" in the config file (or WALLET_PRIORITY=nwc), '
+                f"or remove the {outranks} credentials, so the new wallet is used."
+            )
 
     @pytest.mark.asyncio
     async def test_string_and_connect_together_is_an_error(self, h, config_service):
@@ -385,6 +412,9 @@ class TestStatus:
         assert result["balanceSats"] == 500
         assert "Restart" in result["nextStep"]
         assert result["restartRequired"] is True
+        assert result["walletPubkey"] == xonly_pubkey_hex(WALLET_KEY)
+        assert "confirm" in result["confirmWithUser"].lower()
+        assert "wallets.nwcConnectionString" in result["confirmWithUser"]
         assert h.manager.pending is None
 
         assert len(probe.calls) == 1
@@ -624,6 +654,9 @@ async def test_secret_never_appears_in_any_result(h, config_service, caplog):
     ("http://169.254.1.1", "http://169.254.1.1"),
     ("http://albyhub.local:8080", "http://albyhub.local:8080"),
     ("http://[::1]:8080", "http://[::1]:8080"),
+    ("http://[::ffff:127.0.0.1]:8080", "http://[::ffff:127.0.0.1]:8080"),
+    ("http://[::ffff:192.168.1.5]", "http://[::ffff:192.168.1.5]"),
+    ("http://[fd00::5]", "http://[fd00::5]"),
 ])
 def test_hub_url_accepted(url, expected):
     assert normalize_hub_url(url) == expected
@@ -643,6 +676,9 @@ def test_hub_url_accepted(url, expected):
     "https://",
     "https://hub example.com",
     "https://hub.example.com:99999",
+    "http://evil.com\\.local",
+    "https://hub.example.com\\path",
+    "http://[::ffff:8.8.8.8]",
 ])
 def test_hub_url_refused(url):
     with pytest.raises(ValueError):
@@ -683,3 +719,61 @@ def test_singleton_is_process_wide():
         assert nwc_connect.get_manager() is nwc_connect.get_manager()
     finally:
         nwc_connect.reset_manager()
+
+
+# ── review fixes ──────────────────────────────────────────────────────────────
+
+
+def test_scrub_cuts_everything_after_secret_equals():
+    from lightning_enable_mcp.nwc_connect import PendingConnection
+
+    p = PendingConnection(
+        secret_hex="ab" * 32, app_pubkey="cd" * 32, wallet="alby_hub", link="x",
+        query_relays=[], created_at=0, expires_at=1, daily_budget_sats=1,
+    )
+    other = "ef" * 32
+    assert p.scrub(f"failed for nostr+walletconnect://x?relay=r&SECRET={other} tail") == (
+        "failed for nostr+walletconnect://x?relay=r&SECRET=[redacted]"
+    )
+    assert other not in p.scrub(f"secret={other}")
+    assert p.scrub(None) == ""
+
+
+CANCELLED_BODY = {
+    "success": False,
+    "status": "cancelled",
+    "saved": False,
+    "error": (
+        "The connection request was cancelled or replaced while it was being checked. "
+        "Nothing was saved."
+    ),
+}
+
+
+@pytest.mark.asyncio
+async def test_cancelled_during_probe_result_is_exact(h, config_service):
+    started = await h.call(config_service, action="connect")
+    h.relays.events["wss://relay.getalby.com"] = [info_event(started["appPubkey"])]
+
+    async def probe(connection_string: str) -> dict:
+        h.manager.cancel()
+        return {"success": True, "error": None, "methods": ["pay_invoice"],
+                "balanceSats": 1, "alias": "x"}
+
+    result = await h.call(config_service, probe=probe)
+    assert result == CANCELLED_BODY
+    assert saved_nwc(config_service) is None
+
+
+@pytest.mark.asyncio
+async def test_cancelled_while_waiting_result_is_exact(h, config_service):
+    await h.call(config_service, action="connect")
+    original = h.manager.relay_query
+
+    async def query(flt, relay, timeout):
+        h.manager.cancel()
+        return await original(flt, relay, timeout)
+
+    h.manager.relay_query = query
+    result = await h.call(config_service, wait_seconds=10)
+    assert result == CANCELLED_BODY

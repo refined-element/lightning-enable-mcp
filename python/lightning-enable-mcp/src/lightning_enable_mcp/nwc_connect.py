@@ -23,6 +23,7 @@ Mirrors the .NET ``NwcConnectService``.
 from __future__ import annotations
 
 import ipaddress
+import re
 import secrets
 import time
 from collections.abc import Awaitable, Callable
@@ -111,6 +112,10 @@ def normalize_hub_url(hub_url: str | None) -> str:
     value = hub_url.strip()
     if any(ord(c) < 0x21 or ord(c) == 0x7F for c in value):
         raise ValueError("hub_url must not contain spaces or control characters.")
+    if "\\" in value:
+        # Parsers disagree about a backslash (browsers treat it as "/"), so
+        # "http://evil.com\.local" could pass as a local host here and open evil.com.
+        raise ValueError("hub_url must not contain a backslash.")
     if "#" in value:
         raise ValueError("hub_url must not contain a fragment (#...).")
     if "?" in value:
@@ -144,6 +149,9 @@ def _is_local_host(host: str) -> bool:
         ip = ipaddress.ip_address(host.strip("[]"))
     except ValueError:
         return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:  # ::ffff:a.b.c.d is judged as a.b.c.d
+        ip = mapped
     return any(ip in network for network in _PRIVATE_NETWORKS)
 
 
@@ -267,8 +275,11 @@ class PendingConnection:
         """``text`` with the secret (and any ``secret=`` value) removed."""
         s = "" if text is None else str(text)
         if self.secret_hex:
-            s = s.replace(self.secret_hex, "[redacted]")
-            s = s.replace(self.secret_hex.upper(), "[redacted]")
+            s = re.sub(re.escape(self.secret_hex), "[redacted]", s, flags=re.IGNORECASE)
+        # Anything after "secret=" may be (part of) a connection string: cut it all.
+        marker = s.lower().find("secret=")
+        if marker >= 0:
+            s = s[: marker + len("secret=")] + "[redacted]"
         return s
 
 

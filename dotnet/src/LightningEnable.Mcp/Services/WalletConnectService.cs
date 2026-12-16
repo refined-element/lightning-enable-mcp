@@ -90,6 +90,7 @@ public sealed class WalletConnectService : IWalletConnectService
     private readonly IServiceScopeFactory? _scopes;
     private readonly Func<DateTimeOffset> _now;
     private readonly Func<TimeSpan, CancellationToken, Task> _delay;
+    private readonly Func<string, string?> _env;
     private readonly object _gate = new();
     private Pending? _pending;
 
@@ -107,8 +108,10 @@ public sealed class WalletConnectService : IWalletConnectService
         INostrRelayClient relays,
         IServiceScopeFactory? scopes,
         Func<DateTimeOffset> now,
-        Func<TimeSpan, CancellationToken, Task> delay)
+        Func<TimeSpan, CancellationToken, Task> delay,
+        Func<string, string?>? env = null)
     {
+        _env = env ?? Environment.GetEnvironmentVariable;
         _onboarding = onboarding;
         _relays = relays;
         _scopes = scopes;
@@ -184,6 +187,11 @@ public sealed class WalletConnectService : IWalletConnectService
             }
         }
 
+        if (EnvNwcStringRefusal() is { } shadowed)
+        {
+            return shadowed;
+        }
+
         // Environment wins over the config file, so a saved wallet would never take effect.
         if (state.FromEnvironment)
         {
@@ -255,16 +263,15 @@ public sealed class WalletConnectService : IWalletConnectService
         if (state.Configured)
         {
             result["replaces"] = state.Provider;
-            if (!string.Equals(state.Provider, "NWC", StringComparison.Ordinal))
+            if (state.ConfiguredProviders.Contains("NWC", StringComparer.OrdinalIgnoreCase))
             {
-                result["warning"] = $"{state.Provider} is configured in the config file and wins the "
-                    + "wallet priority order (LND > NWC > Strike > OpenNode), so the new NWC wallet "
-                    + $"will be saved but not used until you remove {state.Provider} from the config "
-                    + "file or set wallets.priority to \"nwc\".";
-            }
-            else
-            {
+                // The env NWC string was refused above, so this NWC credential is the config file's.
                 result["replacesNote"] = "Approving replaces the NWC connection string in the config file.";
+            }
+            if (OutranksNwc(state) is { } outranker)
+            {
+                result["warning"] = $"{outranker} is configured and outranks NWC, so the server would keep "
+                    + $"using {outranker}. " + PriorityFix(outranker);
             }
         }
 
@@ -295,6 +302,7 @@ public sealed class WalletConnectService : IWalletConnectService
         while (true)
         {
             found = await QueryOnceAsync(pending, deadline, cancellationToken);
+            if (!IsCurrent(pending)) return CancelledWhileChecking();
             if (found.Count > 0) break;
 
             var now = _now();
@@ -306,6 +314,7 @@ public sealed class WalletConnectService : IWalletConnectService
             var remaining = deadline - now;
             if (remaining <= TimeSpan.Zero) break;
             await _delay(remaining < PollInterval ? remaining : PollInterval, cancellationToken);
+            if (!IsCurrent(pending)) return CancelledWhileChecking();
             if (_now() >= deadline) break;
         }
 
@@ -341,9 +350,21 @@ public sealed class WalletConnectService : IWalletConnectService
         }
 
         var (walletPubkey, hit) = found.First();
-        var permitted = hit.Content
-            .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .ToArray();
+        var permitted = SanitizeMethods(hit.Content);
+
+        if (EnvNwcStringRefusal() is not null)
+        {
+            ClearIfCurrent(pending);
+            return new
+            {
+                success = false,
+                status = "failed",
+                saved = false,
+                error = "NWC_CONNECTION_STRING is set in the environment and takes precedence over the "
+                    + "config file, so the approved wallet was not saved.",
+                howToProceed = "Unset NWC_CONNECTION_STRING and call setup_wallet(action=\"connect\") again.",
+            };
+        }
 
         if (state.FromEnvironment)
         {
@@ -394,11 +415,28 @@ public sealed class WalletConnectService : IWalletConnectService
             };
         }
 
-        try
+        // Cancel or a new connect may have run while the relays and the probe were awaited. The
+        // gate is held across the (synchronous) save, so neither can slip in between this check
+        // and the write: a cancelled or replaced connection is never saved.
+        Exception? saveError = null;
+        lock (_gate)
         {
-            _onboarding.SaveNwcConnectionString(connectionString);
+            if (!ReferenceEquals(_pending, pending))
+            {
+                return CancelledWhileChecking();
+            }
+            try
+            {
+                _onboarding.SaveNwcConnectionString(connectionString);
+                _pending = null;
+            }
+            catch (Exception ex)
+            {
+                saveError = ex;
+            }
         }
-        catch (Exception ex)
+
+        if (saveError is { } saveEx)
         {
             return new
             {
@@ -406,15 +444,13 @@ public sealed class WalletConnectService : IWalletConnectService
                 status = "failed",
                 saved = false,
                 error = "The wallet answered, but the connection could not be saved: "
-                    + Redact(ex.Message, pending),
+                    + Redact(saveEx.Message, pending),
                 configFile = state.ConfigFilePath,
                 stillPending = true,
                 expiresAt = Iso(pending.ExpiresAt),
                 nextStep = "Fix the config file problem above, then call setup_wallet(action=\"status\") again.",
             };
         }
-
-        ClearIfCurrent(pending);
 
         var canPay = probe.Methods.Contains("pay_invoice", StringComparer.OrdinalIgnoreCase)
             || permitted.Contains("pay_invoice", StringComparer.OrdinalIgnoreCase);
@@ -427,6 +463,7 @@ public sealed class WalletConnectService : IWalletConnectService
             saved = true,
             wallet = "NWC",
             connectedVia = pending.Wallet,
+            walletPubkey,
             walletAlias = probe.Alias,
             relay = hit.Relay,
             configFile = state.ConfigFilePath,
@@ -442,6 +479,7 @@ public sealed class WalletConnectService : IWalletConnectService
                   + "connection is permitted to do in your wallet app.",
             security = SecurityNote + " It was written to the config file, whose permissions "
                 + "were restricted to your user.",
+            confirmWithUser = ConfirmWithUser,
             restartRequired = !live,
             nextStep = live
                 ? "The running server already uses the new wallet - no restart needed. Run "
@@ -523,6 +561,9 @@ public sealed class WalletConnectService : IWalletConnectService
             if (pubkey == null || pubkey.Length != 64 || !pubkey.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))
                 return false;
 
+            // Our own key "approving" our own request proves nothing.
+            if (string.Equals(pubkey, appPubkey, StringComparison.OrdinalIgnoreCase)) return false;
+
             if ((ev["created_at"]?.GetValue<long>() ?? 0) < since) return false;
 
             var tagged = ev["tags"] is JsonArray tags && tags.Any(t =>
@@ -592,6 +633,81 @@ public sealed class WalletConnectService : IWalletConnectService
     }
 
     // ── helpers ─────────────────────────────────────────────────────────────
+
+    internal const string CancelledWhileCheckingError =
+        "The connection request was cancelled or replaced while it was being checked. Nothing was saved.";
+
+    internal const string ConfirmWithUser =
+        "Confirm with the user that the wallet name and balance above match the wallet they approved "
+        + "this connection in. If they do not, remove wallets.nwcConnectionString from the config file "
+        + "and delete the \"Lightning Enable MCP\" connection in that wallet.";
+
+    internal const int MaxPermittedMethods = 32;
+
+    private static object CancelledWhileChecking() => new
+    {
+        success = false,
+        status = "cancelled",
+        saved = false,
+        error = CancelledWhileCheckingError,
+    };
+
+    private bool IsCurrent(Pending pending)
+    {
+        lock (_gate) return ReferenceEquals(_pending, pending);
+    }
+
+    internal static string PriorityFix(string provider) =>
+        "Set wallets.priority to \"nwc\" in the config file (or WALLET_PRIORITY=nwc), or remove the "
+        + $"{provider} credentials, so the new wallet is used.";
+
+    /// <summary>
+    /// The configured wallet that would still win over a newly saved NWC string, or null when the
+    /// new NWC wallet will be the one used. Default order LND > NWC > Strike > OpenNode; an explicit
+    /// priority wins only when it names a configured wallet (as in <c>Describe</c> and Program).
+    /// </summary>
+    internal static string? OutranksNwc(WalletSetupState state)
+    {
+        var configured = state.ConfiguredProviders;
+        var priority = state.Priority?.Trim();
+        if (!string.IsNullOrEmpty(priority))
+        {
+            if (priority.Equals("nwc", StringComparison.OrdinalIgnoreCase)) return null;
+            var named = configured.FirstOrDefault(p => p.Equals(priority, StringComparison.OrdinalIgnoreCase));
+            if (named != null) return named;
+        }
+        return configured.FirstOrDefault(p => p.Equals("LND", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// Wallet-signed content is untrusted text headed for the model's context: keep at most
+    /// <see cref="MaxPermittedMethods"/> tokens that look like NIP-47 method names.
+    /// </summary>
+    internal static string[] SanitizeMethods(string content) =>
+        content.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(m => m.Length is >= 1 and <= 64
+                && m.All(c => c is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or >= '0' and <= '9' or '_'))
+            .Take(MaxPermittedMethods)
+            .ToArray();
+
+    /// <summary>
+    /// <c>NWC_CONNECTION_STRING</c> (expanded) beats <c>wallets.nwcConnectionString</c>, so a saved
+    /// connection would be shadowed even when the winning wallet comes from the config file.
+    /// </summary>
+    private object? EnvNwcStringRefusal()
+    {
+        var value = _env("NWC_CONNECTION_STRING");
+        if (string.IsNullOrEmpty(value) || value.StartsWith("${", StringComparison.Ordinal)) return null;
+        return new
+        {
+            success = false,
+            error = "NWC_CONNECTION_STRING is set in the environment and takes precedence over the "
+                + "config file, so a connected wallet would never be used. No connection was started.",
+            source = "environment (NWC_CONNECTION_STRING)",
+            howToProceed = "Unset NWC_CONNECTION_STRING and call setup_wallet(action=\"connect\") again, "
+                + "or keep using the wallet it selects.",
+        };
+    }
 
     private void ClearIfCurrent(Pending pending)
     {
@@ -675,6 +791,8 @@ public sealed class WalletConnectService : IWalletConnectService
             return "must use https:// (or http:// for a hub on your own machine or local network)";
         if (!string.IsNullOrEmpty(uri.UserInfo) || raw.Contains('@'))
             return "must not contain a user name or password";
+        if (raw.Contains('\\'))
+            return "must not contain a backslash";
         if (raw.Contains('?') || raw.Contains('#'))
             return "must not contain a query string or fragment";
         if (uri.Scheme == Uri.UriSchemeHttp && !IsLocalHost(uri))
@@ -698,11 +816,13 @@ public sealed class WalletConnectService : IWalletConnectService
         {
             var b = ip.GetAddressBytes();
             return b[0] == 10
+                || b[0] == 127
                 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31)
                 || (b[0] == 192 && b[1] == 168)
                 || (b[0] == 169 && b[1] == 254);
         }
-        return ip.IsIPv6LinkLocal;
+        // Link-local fe80::/10 and unique-local fc00::/7.
+        return ip.IsIPv6LinkLocal || (ip.GetAddressBytes()[0] & 0xFE) == 0xFC;
     }
 
     private static string? Redact(string? text, Pending pending)

@@ -366,8 +366,12 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Install mcp-publisher
+        env:
+          MCP_PUBLISHER_VERSION: v1.8.33
         run: |
-          curl -sL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher
+          # Pinned: an unpinned "latest" broke the 2.6.0 publish when mcp-publisher
+          # v1.8.33 dropped the --file flag. Bump deliberately and re-check the CLI.
+          curl -sL "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher
 
       - name: Wait for published packages to exist (NuGet, PyPI)
         run: |
@@ -428,7 +432,7 @@ jobs:
           # "cannot publish duplicate version" even though the package jobs correctly
           # no-op. Only the duplicate case is swallowed; any other failure still fails.
           set +e
-          OUT=$(./mcp-publisher publish --file=server.json 2>&1)
+          OUT=$(./mcp-publisher publish --skip-existing server.json 2>&1)
           CODE=$?
           echo "$OUT"
           if [ $CODE -ne 0 ]; then

@@ -113,7 +113,7 @@ public class SetupWalletToolTests
     {
         var onboarding = new StubOnboarding();
 
-        var json = await SetupWalletTool.SetupWallet(ValidNwc, onboarding);
+        var json = await SetupWalletTool.SetupWallet(nwcConnectionString: ValidNwc, onboarding: onboarding);
         var result = Parse(json);
 
         result.GetProperty("success").GetBoolean().Should().BeTrue();
@@ -139,7 +139,7 @@ public class SetupWalletToolTests
             Probe = new(true, null, new[] { "get_balance", "make_invoice" }, 0, null),
         };
 
-        var result = Parse(await SetupWalletTool.SetupWallet(ValidNwc, onboarding));
+        var result = Parse(await SetupWalletTool.SetupWallet(nwcConnectionString: ValidNwc, onboarding: onboarding));
 
         result.GetProperty("success").GetBoolean().Should().BeTrue();
         result.GetProperty("canPayL402").GetBoolean().Should().BeFalse();
@@ -155,7 +155,7 @@ public class SetupWalletToolTests
                 new[] { "Strike" }, "/tmp/config.json"),
         };
 
-        var result = Parse(await SetupWalletTool.SetupWallet(ValidNwc, onboarding));
+        var result = Parse(await SetupWalletTool.SetupWallet(nwcConnectionString: ValidNwc, onboarding: onboarding));
 
         result.GetProperty("success").GetBoolean().Should().BeFalse();
         result.GetProperty("saved").GetBoolean().Should().BeFalse();
@@ -178,7 +178,7 @@ public class SetupWalletToolTests
                 new[] { "NWC" }, "/tmp/config.json"),
         };
 
-        var result = Parse(await SetupWalletTool.SetupWallet(ValidNwc, onboarding));
+        var result = Parse(await SetupWalletTool.SetupWallet(nwcConnectionString: ValidNwc, onboarding: onboarding));
 
         result.GetProperty("success").GetBoolean().Should().BeTrue();
         onboarding.Saved.Should().Be(ValidNwc);
@@ -191,7 +191,7 @@ public class SetupWalletToolTests
     {
         var onboarding = new StubOnboarding();
 
-        var result = Parse(await SetupWalletTool.SetupWallet(blank, onboarding));
+        var result = Parse(await SetupWalletTool.SetupWallet(nwcConnectionString: blank, onboarding: onboarding));
 
         result.GetProperty("success").GetBoolean().Should().BeTrue(because);
         result.TryGetProperty("options", out _).Should().BeTrue();
@@ -214,7 +214,7 @@ public class SetupWalletToolTests
     {
         var onboarding = new StubOnboarding();
 
-        var json = await SetupWalletTool.SetupWallet(connectionString, onboarding);
+        var json = await SetupWalletTool.SetupWallet(nwcConnectionString: connectionString, onboarding: onboarding);
         var result = Parse(json);
 
         result.GetProperty("success").GetBoolean().Should().BeFalse(why);
@@ -234,7 +234,7 @@ public class SetupWalletToolTests
             Probe = NwcProbeResult.Failed("the wallet did not answer within 10 seconds"),
         };
 
-        var result = Parse(await SetupWalletTool.SetupWallet(ValidNwc, onboarding));
+        var result = Parse(await SetupWalletTool.SetupWallet(nwcConnectionString: ValidNwc, onboarding: onboarding));
 
         result.GetProperty("success").GetBoolean().Should().BeFalse();
         result.GetProperty("saved").GetBoolean().Should().BeFalse();
@@ -253,7 +253,7 @@ public class SetupWalletToolTests
             SaveThrows = new IOException("config.json is read-only"),
         };
 
-        var result = Parse(await SetupWalletTool.SetupWallet(ValidNwc, onboarding));
+        var result = Parse(await SetupWalletTool.SetupWallet(nwcConnectionString: ValidNwc, onboarding: onboarding));
 
         result.GetProperty("success").GetBoolean().Should().BeFalse();
         result.GetProperty("error").GetString().Should().Contain("read-only");

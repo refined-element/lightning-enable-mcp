@@ -54,7 +54,7 @@
     "nwc_connection_string": {
       "type": "string",
       "title": "Nostr Wallet Connect string",
-      "description": "NWC connection string (nostr+walletconnect://...) for CoinOS, CLINK, or Alby Hub. Alternative to Strike/LND. Leave blank if unused.",
+      "description": "NWC connection string (nostr+walletconnect://...) for CoinOS, CLINK, or Alby Hub. Alternative to Strike/LND. Leave blank to connect with one click instead: ask the agent to run setup_wallet with action=connect.",
       "sensitive": true,
       "required": false
     },

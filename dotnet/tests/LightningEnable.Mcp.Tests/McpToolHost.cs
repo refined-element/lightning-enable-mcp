@@ -136,6 +136,7 @@ internal sealed class McpToolHost : IAsyncDisposable
         services.AddSingleton<IRateLimiter>(_ => null!);
         services.AddSingleton<IOperationLedger>(_ => null!);
         services.AddSingleton<IWalletOnboardingService>(_ => null!);
+        services.AddSingleton<IWalletConnectService>(_ => null!);
         services.AddSingleton<IDocsService>(_ => null!);
         services.AddSingleton<IProducerClaimClient>(_ => null!);
         services.AddSingleton<AttestationKeyStore>(_ => null!);

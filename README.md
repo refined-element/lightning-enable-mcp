@@ -65,13 +65,27 @@ Run setup_wallet
 
 With no arguments it reports which wallet is configured and where the credential came from — the provider and the source, never the credential itself. If there is no wallet, it hands back the setup steps.
 
-**The shortest path is NWC.** In your wallet app (Alby Hub, CoinOS, or any NIP-47 wallet) create a Nostr Wallet Connect connection, copy the `nostr+walletconnect://` string, and give it to the agent:
+**The shortest path is one-click connect.** Ask the agent:
+
+```
+Run setup_wallet with action="connect"
+```
+
+The server generates a fresh Nostr Wallet Connect key **on your machine** and returns an approval link that carries only the public key — an [Alby Hub](https://albyhub.com) link by default (`hubUrl` for a self-hosted hub), or a `nostr+walletauth://` link for a mobile wallet such as Alby Go (`wallet="nwa"`). Open it, check the daily budget (default 10,000 sats, `dailyBudgetSats` to change it; your wallet enforces it) and the permissions (only `pay_invoice`, `get_balance`, `get_info`, `make_invoice`, `lookup_invoice`), and press Approve. Then:
+
+```
+Run setup_wallet with action="status" and waitSeconds=60
+```
+
+The server finds your wallet's signed approval on the Nostr relays, proves the connection answers, and writes it to `~/.lightning-enable/config.json` with the file's permissions restricted to your user. **The wallet secret never appears in the chat, the transcript, or any tool result.** The link expires after 15 minutes; `action="cancel"` discards it. `setup_wallet` tells you whether a restart is needed: when the server started with no wallet (or with an NWC wallet from the config file) the new wallet is used on the next tool call.
+
+**Fallback — paste a connection string.** For a wallet without connect links (CoinOS, CLINK, any NIP-47 wallet), create a Nostr Wallet Connect connection in the wallet app, copy the `nostr+walletconnect://` string, and give it to the agent:
 
 ```
 Run setup_wallet with this connection string: nostr+walletconnect://...
 ```
 
-`setup_wallet` validates the string, connects to the wallet to prove it answers, then writes it to `~/.lightning-enable/config.json` with the file's permissions restricted to your user. It reports the wallet's declared methods and balance. Restart the server afterwards so it picks up the new wallet.
+`setup_wallet` validates the string, connects to the wallet to prove it answers, then saves it the same way. Note that a pasted string, including its secret, passes through the chat — prefer one-click connect when your wallet supports it.
 
 **Or set an environment variable** (in the [Claude Desktop config](#claude-desktop-config) below, say). L402 — the whole point of this server — needs a wallet that returns the payment **preimage**:
 
@@ -336,7 +350,7 @@ Some of these are *action* tools: pass `action` (or `source` for `receipts`) to 
 
 | Tool | Access | What it does |
 |------|--------|--------------|
-| `setup_wallet` | Free | Report the configured wallet, or connect one by pasting an NWC connection string |
+| `setup_wallet` | Free | Report the configured wallet, or connect one: a one-click approval link (Alby Hub or any NWA wallet), or a pasted NWC connection string as the fallback |
 | `pay_invoice` | Free | Pay a BOLT11 Lightning invoice directly, get the preimage |
 | `pay_l402_challenge` | Free | Pay an L402 challenge (invoice + macaroon), get the token |
 | `access_l402_resource` | Free | Fetch a URL, auto-paying any L402, MPP, or x402 (Lightning) challenge |

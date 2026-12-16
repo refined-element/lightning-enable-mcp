@@ -384,6 +384,12 @@ class LightningEnableServer:
                 if name == "setup_wallet":
                     result = await setup_wallet(
                         nwc_connection_string=arguments.get("nwc_connection_string"),
+                        action=arguments.get("action"),
+                        wallet=arguments.get("wallet"),
+                        hub_url=arguments.get("hub_url"),
+                        relay_url=arguments.get("relay_url"),
+                        daily_budget_sats=arguments.get("daily_budget_sats"),
+                        wait_seconds=arguments.get("wait_seconds"),
                     )
 
                 elif name == "access_l402_resource":

@@ -10,9 +10,13 @@ namespace LightningEnable.Mcp.Tools;
 /// Wallet onboarding — the tool an agent reaches for BEFORE it can do anything else.
 ///
 /// <para>Called with no arguments it answers "is there a wallet, and where did it come
-/// from?" and, when there is not, hands back the shortest path to one. Called with an NWC
-/// connection string it validates the string, proves it reaches a live wallet, and only
-/// then writes it to <c>~/.lightning-enable/config.json</c>.</para>
+/// from?" and, when there is not, hands back the shortest path to one.
+/// <c>action="connect"</c> starts a one-click connection (<see cref="IWalletConnectService"/>):
+/// the NWC key is generated locally and only an approval link with the PUBLIC key is
+/// returned; <c>action="status"</c> (the default) then finishes it once the wallet approves,
+/// and <c>action="cancel"</c> discards it. The fallback, an NWC connection string pasted in
+/// <c>nwcConnectionString</c>, is validated, proven against the live wallet, and only then
+/// written to <c>~/.lightning-enable/config.json</c>.</para>
 ///
 /// <para>Two rules shape everything here:</para>
 /// <list type="number">
@@ -39,17 +43,30 @@ public static class SetupWalletTool
         Title = "Set up wallet",
         ReadOnly = false,
         Destructive = false,
-        Idempotent = true,
-        OpenWorld = false)]
+        Idempotent = false,
+        OpenWorld = true)]
     // The description is deliberately terse: it is re-sent to the model every session,
     // while the guided setup path costs nothing until the tool is actually called.
     [Description(
-        "Report the wallet this server pays from, or connect one. Call with no arguments "
-        + "first - it also returns the setup steps when no wallet is configured.")]
+        "Report the wallet this server pays from, or connect one. action=\"connect\" returns a "
+        + "one-click approval link (Alby Hub or any NWA wallet); call with no arguments first.")]
     public static async Task<string> SetupWallet(
-        [Description("NWC connection string (nostr+walletconnect://...). Omit to just report.")]
+        [Description("status (default), connect or cancel.")]
+        string? action = null,
+        [Description("alby_hub (default) or nwa.")]
+        string? wallet = null,
+        [Description("Self-hosted Alby Hub.")]
+        string? hubUrl = null,
+        [Description("Extra wss:// relay.")]
+        string? relayUrl = null,
+        [Description("Default 10000.")]
+        int? dailyBudgetSats = null,
+        [Description("status: wait 0-120 s.")]
+        int? waitSeconds = null,
+        [Description("Fallback; puts the secret in chat.")]
         string? nwcConnectionString = null,
         IWalletOnboardingService? onboarding = null,
+        IWalletConnectService? walletConnect = null,
         CancellationToken cancellationToken = default)
     {
         if (onboarding == null)
@@ -59,6 +76,35 @@ public static class SetupWalletTool
                 success = false,
                 error = "Wallet onboarding is not available in this server instance.",
             });
+        }
+
+        var verb = string.IsNullOrWhiteSpace(action) ? "status" : action.Trim().ToLowerInvariant();
+        if (verb != "status" && verb != "connect" && verb != "cancel")
+        {
+            return Json(new
+            {
+                success = false,
+                error = $"Unknown action. Allowed values: {string.Join(", ", Actions)}.",
+            });
+        }
+
+        var pasted = !string.IsNullOrWhiteSpace(nwcConnectionString);
+        if (pasted && verb != "status")
+        {
+            return Json(new
+            {
+                success = false,
+                error = $"nwcConnectionString cannot be combined with action=\"{verb}\". Nothing was done.",
+                hint = "Use action=\"connect\" on its own (recommended: the secret never enters the chat), "
+                    + "or pass only nwcConnectionString.",
+            });
+        }
+
+        if (verb == "cancel")
+        {
+            return walletConnect == null
+                ? Json(new { success = true, cancelled = false, note = "No connection was pending." })
+                : Json(walletConnect.Cancel());
         }
 
         WalletSetupState state;
@@ -75,10 +121,67 @@ public static class SetupWalletTool
             });
         }
 
-        return string.IsNullOrWhiteSpace(nwcConnectionString)
-            ? Report(state)
-            : await ConnectNwcAsync(nwcConnectionString!, state, onboarding, cancellationToken);
+        if (verb == "connect")
+        {
+            if (walletConnect == null)
+            {
+                return Json(new
+                {
+                    success = false,
+                    error = "One-click wallet connection is not available in this server instance.",
+                    hint = "Pass nwcConnectionString instead.",
+                });
+            }
+            try
+            {
+                return Json(walletConnect.Connect(state, wallet, hubUrl, relayUrl, dailyBudgetSats));
+            }
+            catch (Exception ex)
+            {
+                return Json(new { success = false, error = $"Could not start the wallet connection: {ex.Message}" });
+            }
+        }
+
+        if (pasted)
+        {
+            return await ConnectNwcAsync(nwcConnectionString!, state, onboarding, walletConnect, cancellationToken);
+        }
+
+        if (walletConnect != null)
+        {
+            try
+            {
+                var pending = await walletConnect.CheckPendingAsync(state, waitSeconds, cancellationToken);
+                if (pending != null)
+                {
+                    return Json(pending);
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                return Json(new
+                {
+                    success = false,
+                    status = "failed",
+                    error = $"Could not check the pending wallet connection: {ex.GetType().Name}",
+                    nextStep = "Call setup_wallet(action=\"status\") again, or start over with action=\"connect\".",
+                });
+            }
+        }
+
+        return Report(state);
     }
+
+    private static readonly string[] Actions = { "status", "connect", "cancel" };
+
+    /// <summary>Added to every paste-path answer: the string travelled through the chat.</summary>
+    internal const string PasteSecurityNote =
+        "Pasting a connection string puts the wallet secret in this conversation. Prefer "
+        + "setup_wallet(action=\"connect\"), which never exposes it.";
 
     /// <summary>The no-arguments answer: what is configured, or how to configure something.</summary>
     private static string Report(WalletSetupState state)
@@ -104,17 +207,29 @@ public static class SetupWalletTool
             success = true,
             configured = false,
             configFile = state.ConfigFilePath,
-            nextStep = "Connect a wallet. The shortest path is NWC: copy a connection string from "
-                + "your wallet app and call setup_wallet again with nwcConnectionString set.",
+            nextStep = "Connect a wallet. The shortest path is one-click: call setup_wallet with "
+                + "action=\"connect\", open the link it returns, and press Approve in your wallet.",
             options = new object[]
             {
                 new
                 {
-                    wallet = "NWC (recommended - Alby Hub, CoinOS, or any NIP-47 wallet)",
+                    wallet = "One-click connect (recommended - Alby Hub, or any NWA wallet such as Alby Go)",
+                    how = "setup_wallet with action=\"connect\" (add wallet=\"nwa\" for a mobile wallet, "
+                        + "or hubUrl for a self-hosted Alby Hub). It returns an approval link with a "
+                        + "daily budget; open it and press Approve.",
+                    then = "setup_wallet with action=\"status\" and waitSeconds=60. The wallet secret is "
+                        + "generated on this machine and never passes through the chat.",
+                    l402 = "Alby Hub returns a preimage, so L402 works.",
+                },
+                new
+                {
+                    wallet = "NWC connection string (fallback for wallets without connect links - CoinOS, "
+                        + "CLINK, or any NIP-47 wallet)",
                     how = "In the wallet app, create a Nostr Wallet Connect connection and copy the "
                         + "nostr+walletconnect:// string it gives you.",
                     then = "setup_wallet with nwcConnectionString set to that string. This tool "
-                        + "validates it, checks it against the live wallet, and saves it.",
+                        + "validates it, checks it against the live wallet, and saves it. The string, "
+                        + "including its secret, passes through this chat.",
                     l402 = "Returns a preimage, so L402 works.",
                 },
                 new
@@ -151,6 +266,7 @@ public static class SetupWalletTool
         string nwcConnectionString,
         WalletSetupState state,
         IWalletOnboardingService onboarding,
+        IWalletConnectService? walletConnect,
         CancellationToken cancellationToken)
     {
         // 1. Parse only. A malformed string never reaches a relay, and the failure names the
@@ -170,6 +286,7 @@ public static class SetupWalletTool
                     + "&secret=<64-hex client secret>",
                 hint = "Copy the string again from your wallet app - it must be complete, including "
                     + "the relay and secret parameters.",
+                security = PasteSecurityNote,
             });
         }
 
@@ -188,6 +305,7 @@ public static class SetupWalletTool
                 source = state.Source,
                 howToProceed = "Unset that environment variable and call setup_wallet again, or "
                     + "keep using the wallet the environment selects.",
+                security = PasteSecurityNote,
             });
         }
 
@@ -214,6 +332,7 @@ public static class SetupWalletTool
                 relay = config.RelayUrl,
                 hint = "Check that the relay is reachable and that this connection is still active "
                     + "in your wallet app. Nothing was saved.",
+                security = PasteSecurityNote,
             });
         }
 
@@ -232,10 +351,12 @@ public static class SetupWalletTool
                 configFile = state.ConfigFilePath,
                 configFileShape = ConfigShape,
                 hint = "Add the connection string to the config file by hand using the shape above.",
+                security = PasteSecurityNote,
             });
         }
 
         var canPay = probe.Methods.Contains("pay_invoice", StringComparer.OrdinalIgnoreCase);
+        var live = walletConnect?.RunningServerUses(config.WalletPubkey) ?? false;
 
         return Json(new
         {
@@ -253,10 +374,15 @@ public static class SetupWalletTool
                 ? "The wallet declares pay_invoice, so it can pay L402 challenges."
                 : "The wallet did not declare pay_invoice in get_info. If payments fail, check what "
                   + "this connection is permitted to do in your wallet app.",
-            security = "The connection string was written to the config file and the file's "
+            security = PasteSecurityNote,
+            storage = "The connection string was written to the config file and the file's "
                 + "permissions were restricted to your user. It is never returned by this tool.",
-            nextStep = "Restart the MCP server so it picks up the new wallet, then run "
-                + "test_l402_payment to confirm it can pay an L402 challenge end to end (~1 sat).",
+            restartRequired = !live,
+            nextStep = live
+                ? "The running server already uses the new wallet - no restart needed. Run "
+                  + "test_l402_payment to confirm it can pay an L402 challenge end to end (~1 sat)."
+                : "Restart the MCP server so it picks up the new wallet, then run "
+                  + "test_l402_payment to confirm it can pay an L402 challenge end to end (~1 sat).",
         });
     }
 

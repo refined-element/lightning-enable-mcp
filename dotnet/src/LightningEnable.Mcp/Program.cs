@@ -88,6 +88,11 @@ public class Program
         // connection string against the live wallet, and persists it.
         builder.Services.AddSingleton<IWalletOnboardingService, WalletOnboardingService>();
 
+        // One-click wallet connection (setup_wallet action=connect|status|cancel): holds at
+        // most ONE pending connection, in memory only. A singleton because the pending key must
+        // survive from the connect call to the status call.
+        builder.Services.AddSingleton<IWalletConnectService, WalletConnectService>();
+
         // Load config to check for wallet settings
         var configService = new BudgetConfigurationService();
         var config = configService.Configuration;
@@ -177,25 +182,9 @@ public class Program
         // IWalletService.PayInvoiceAsync/SendOnChainAsync, so every payment (pay_invoice,
         // L402 flows, on-chain, and any future tool) leaves exactly one receipts.jsonl
         // line without per-tool receipt code.
+        // (WalletRegistration holds the registration so tests can build exactly this.)
         void AddWallet<TWallet>() where TWallet : class, IWalletService
-        {
-            var walletClient = builder.Services.AddHttpClient<TWallet>();
-            if (typeof(TWallet) == typeof(LndWalletService))
-            {
-                // A self-signed LND tls.cert needs LND_TLS_CERT_PATH (pin) or
-                // LND_SKIP_TLS_VERIFY=true (dev); both are documented on LndWalletService.
-                walletClient.ConfigurePrimaryHttpMessageHandler(LndWalletService.CreateHttpHandler);
-            }
-            // Decorator chain (outermost first): IdempotentWalletService guards against a
-            // blind duplicate payment (durable operation ledger) BEFORE the receipt seam and
-            // the real wallet — so a refused duplicate neither pays nor writes a receipt.
-            builder.Services.AddTransient<IWalletService>(sp => new IdempotentWalletService(
-                new ReceiptRecordingWalletService(
-                    sp.GetRequiredService<TWallet>(),
-                    sp.GetRequiredService<IReceiptService>(),
-                    sp.GetRequiredService<IBudgetService>()),
-                sp.GetRequiredService<IOperationLedger>()));
-        }
+            => WalletRegistration.AddWallet<TWallet>(builder.Services);
         var lndRestHost = Environment.GetEnvironmentVariable("LND_REST_HOST");
         var lndMacaroonHex = Environment.GetEnvironmentVariable("LND_MACAROON_HEX");
         var nwcConnection = Environment.GetEnvironmentVariable("NWC_CONNECTION_STRING");

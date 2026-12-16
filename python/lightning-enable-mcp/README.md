@@ -74,6 +74,21 @@ Spending limits are a **single source of truth: `BudgetService`**, configured by
 
 Configure one wallet provider. If multiple are set, priority order is: LND > NWC > Strike > OpenNode.
 
+### Quickest start: one-click wallet connection (recommended)
+
+No environment variable and no copy-pasting a secret. Start the server with no wallet configured and ask your agent to connect one:
+
+1. The agent calls `setup_wallet` with `action="connect"`. The server generates the wallet-connection key **on your machine** and returns a one-click approval link that carries only the public key:
+   - `wallet="alby_hub"` (default): an Alby Hub link (`https://my.albyhub.com/apps/new?...`; pass `hub_url` for a self-hosted hub).
+   - `wallet="nwa"`: a `nostr+walletauth://` link for Nostr Wallet Auth wallets such as Alby Go.
+2. Open the link, check the daily budget (default 10,000 sats, set with `daily_budget_sats`) and the permissions, and press **Approve**/**Connect** in your wallet. The wallet enforces the budget.
+3. The agent calls `setup_wallet` with `action="status"` and `wait_seconds=60`. The server finds the wallet's signed approval on the relays, checks that the wallet answers, and saves the connection to `~/.lightning-enable/config.json` (permissions restricted to your user).
+4. Restart the MCP server, then run `test_l402_payment` to confirm it can pay end to end (~1 sat).
+
+The wallet secret is never shown in the conversation, so it does not end up in the model's context, the chat transcript, or the AI provider's logs. The request expires after 15 minutes; `action="cancel"` discards it. Environment variables still win over the config file, so connect is refused while an environment variable selects a wallet.
+
+Pasting an NWC connection string (`setup_wallet` with `nwc_connection_string`, or `NWC_CONNECTION_STRING`, below) still works as the fallback for wallets without connect links, but a pasted string passes through the chat.
+
 ### Wallet Options
 
 #### Option 1: Strike (Recommended)
@@ -99,7 +114,7 @@ export LND_MACAROON_HEX="your-admin-macaroon-in-hex"
 
 #### Option 3: Nostr Wallet Connect (NWC)
 
-NWC connects to your Lightning wallet via the Nostr protocol. L402 compatibility depends on the wallet:
+NWC connects to your Lightning wallet via the Nostr protocol. For Alby Hub, Alby Go and other NWA wallets, prefer the [one-click connection](#quickest-start-one-click-wallet-connection-recommended) above; set the variable below only for wallets without connect links. L402 compatibility depends on the wallet:
 
 - **CoinOS** (https://coinos.io) — Free, L402 works
 - **CLINK** (https://clink.tools) — Nostr-native, L402 works
@@ -201,6 +216,22 @@ The `-v` mount shares your `~/.lightning-enable` folder (spending limits, API ke
 > Some of them still use pre-consolidation tool names (`get_payment_history`, `configure_budget`, `get_btc_price`, …). They all still work as deprecated aliases; the [old name → new call table](https://github.com/refined-element/lightning-enable-mcp#old-name--new-call) gives the replacement for each.
 >
 > **Deprecated aliases** (accepted but unadvertised, forward to the new tool, removed in v3.0.0): `confirm_payment` → `verify_confirmation_code`; `check_wallet_balance` and `get_all_balances` → `get_balance`.
+
+### setup_wallet
+
+Report the wallet this server pays from, or connect one. Call it with no arguments first.
+
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| `action` | string | No | `status` | `status` (report, or check a pending connection), `connect` (start a one-click connection), `cancel` (discard a pending connection) |
+| `wallet` | string | No | `alby_hub` | `connect` only: `alby_hub` (Alby Hub approval link) or `nwa` (`nostr+walletauth://` link for NWA wallets such as Alby Go) |
+| `hub_url` | string | No | `https://my.albyhub.com` | `connect` with `alby_hub` only: a self-hosted hub. `https://`, or `http://` for a hub on this machine or the local network |
+| `relay_url` | string | No | - | `connect` only: an extra `wss://` relay to watch (the first relay in an NWA link) |
+| `daily_budget_sats` | integer | No | 10000 | `connect` only: daily spending budget the wallet enforces (1 to 10,000,000) |
+| `wait_seconds` | integer | No | 0 | `status` only: wait up to this long (max 120) for your wallet's approval |
+| `nwc_connection_string` | string | No | - | Fallback: paste a `nostr+walletconnect://` string. The secret passes through the chat |
+
+**Returns:** for `connect`, `status: "pending"` with `approvalUrl` (Alby Hub) or `walletAuthUri` (NWA), `appPubkey`, `requestedPermissions`, `dailyBudgetSats`, `expiresAt`, `instructions` and `nextStep`. For `status` while a connection is pending: `pending` (the same link again), `expired`, `failed` (more than one wallet answered, or the wallet could not be reached; nothing saved), or the saved wallet (`saved`, `wallet`, `walletAlias`, `relay`, `methods`, `permittedMethods`, `balanceSats`, `canPayL402`, `connectedVia`, `configFile`). For `cancel`, `cancelled`. The wallet secret is never returned.
 
 ### create_lightning_enable_account
 
@@ -443,7 +474,7 @@ This MCP server handles steps 2-5 automatically when you use `access_l402_resour
   USD approval tiers in `~/.lightning-enable/config.json` (these drive the confirmation flow
   and fail closed if the BTC price feed is unavailable). An agent can `configure_budget` to
   *tighten* the runtime sats caps but can never raise them above the config-file limits.
-- **Wallet Credentials**: Keep your NWC connection string, API keys, and macaroons secure
+- **Wallet Credentials**: Keep your NWC connection string, API keys, and macaroons secure. Prefer `setup_wallet` with `action="connect"`: it generates the NWC key locally and never puts the secret in the conversation
 - **Session Isolation**: Each server instance maintains its own budget and payment history
 - **Invoice Verification**: The server verifies invoice amounts before paying
 - **Dedicated Wallet**: Never use your main wallet or business funds for AI agents

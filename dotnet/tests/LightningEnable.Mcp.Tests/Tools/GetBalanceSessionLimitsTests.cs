@@ -82,10 +82,11 @@ public class GetBalanceSessionLimitsTests
 
     private sealed class FakeConfigService : IBudgetConfigurationService
     {
-        public FakeConfigService(PaymentLimits limits)
+        public FakeConfigService(PaymentLimits limits, string currency = "USD")
         {
             Configuration = new UserBudgetConfiguration
             {
+                Currency = currency,
                 Limits = limits,
                 Session = new SessionSettings
                 {
@@ -175,13 +176,16 @@ public class GetBalanceSessionLimitsTests
     [Fact]
     public async Task PriceLookupThatHangs_IsBounded_AndReportsNullWithReason()
     {
-        var budget = new BudgetService(new FakeConfigService(UsdLimits()), new HangingPriceService());
+        var budget = new BudgetService(new FakeConfigService(UsdLimits()), new HangingPriceService())
+        {
+            ReportPriceTimeout = TimeSpan.FromMilliseconds(50),
+        };
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
         var session = await SessionOf(budget);
         sw.Stop();
 
-        sw.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(15));
+        sw.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(5));
         session.GetProperty("maxPerRequestSats").ValueKind.Should().Be(JsonValueKind.Null);
         session.GetProperty("satsEquivalentNote").GetString().Should().Contain("BTC price unavailable");
     }
@@ -321,5 +325,117 @@ public class GetBalanceSessionLimitsTests
         after.SessionSpent.Should().Be(before.SessionSpent);
         after.RequestCount.Should().Be(before.RequestCount);
         capsAfter.Should().BeEquivalentTo(capsBefore);
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Review of PR #144: the report must agree with the reservation gate.
+    // ---------------------------------------------------------------------------------
+
+    /// <summary>The REAL conversions: UsdToSats rounds up, SatsToUsd rounds to cents.</summary>
+    private sealed class RealRoundingPriceService : IPriceService
+    {
+        private readonly decimal _price;
+
+        public RealRoundingPriceService(decimal price) => _price = price;
+
+        public Task<decimal> GetBtcPriceAsync(CancellationToken cancellationToken = default)
+            => Task.FromResult(_price);
+
+        public Task<long> UsdToSatsAsync(decimal usd, CancellationToken cancellationToken = default)
+            => Task.FromResult((long)Math.Ceiling(usd / _price * 100_000_000m));
+
+        public Task<decimal> SatsToUsdAsync(long sats, CancellationToken cancellationToken = default)
+            => Task.FromResult(Math.Round(sats / 100_000_000m * _price, 2));
+
+        public decimal GetCachedBtcPrice() => _price;
+
+        public PriceSnapshot? GetLastSnapshot() => null;
+    }
+
+    private static async Task PayAsync(BudgetService budget, long sats)
+    {
+        var r = await budget.TryReserveAsync(sats);
+        r.Success.Should().BeTrue(r.DenialReason);
+        budget.CommitReservation(r.ReservationId!, sats);
+    }
+
+    [Fact]
+    public async Task ManySmallPayments_AreCounted()
+    {
+        var budget = new BudgetService(
+            new FakeConfigService(UsdLimits()), new RealRoundingPriceService(100_000m));
+        for (var i = 0; i < 4_000; i++)
+        {
+            await PayAsync(budget, 4);
+        }
+
+        var session = await SessionOf(budget);
+
+        session.GetProperty("spentSats").GetInt64().Should().Be(16_000);
+        session.GetProperty("remainingBudgetSats").GetInt64().Should().Be(84_000);
+        session.GetProperty("spentUsd").GetDecimal().Should().Be(16m);
+        session.GetProperty("remainingSessionUsd").GetDecimal().Should().Be(84m);
+    }
+
+    [Fact]
+    public async Task ASubCentPayment_IsNotRoundedAway()
+    {
+        var budget = new BudgetService(
+            new FakeConfigService(UsdLimits()), new RealRoundingPriceService(100_000m));
+        await PayAsync(budget, 4);
+
+        var session = await SessionOf(budget);
+
+        session.GetProperty("remainingBudgetSats").GetInt64().Should().Be(99_996);
+    }
+
+    [Fact]
+    public async Task InFlightReservations_AreSubtracted()
+    {
+        var budget = new BudgetService(
+            new FakeConfigService(UsdLimits()), new RealRoundingPriceService(100_000m));
+        (await budget.TryReserveAsync(10_000)).Success.Should().BeTrue(); // not committed
+
+        var session = await SessionOf(budget);
+
+        session.GetProperty("spentSats").GetInt64().Should().Be(0);
+        session.GetProperty("spentUsd").GetDecimal().Should().Be(0m);
+        session.GetProperty("remainingBudgetSats").GetInt64().Should().Be(90_000);
+        session.GetProperty("remainingSessionUsd").GetDecimal().Should().Be(90m);
+    }
+
+    [Theory]
+    [InlineData("100000")]
+    [InlineData("97531.17")]
+    public async Task Remaining_IsExactlyWhatTryReserveWillAllow(string btcUsd)
+    {
+        var budget = new BudgetService(
+            new FakeConfigService(UsdLimits()),
+            new RealRoundingPriceService(decimal.Parse(btcUsd, System.Globalization.CultureInfo.InvariantCulture)));
+        for (var i = 0; i < 250; i++)
+        {
+            await PayAsync(budget, 7);
+        }
+        await PayAsync(budget, 12_345);
+        (await budget.TryReserveAsync(3_333)).Success.Should().BeTrue();
+
+        var session = await SessionOf(budget);
+        var remaining = session.GetProperty("remainingBudgetSats").GetInt64();
+        remaining.Should().BePositive();
+
+        (await budget.TryReserveAsync(remaining + 1)).Success.Should().BeFalse();
+        var exact = await budget.TryReserveAsync(remaining);
+        exact.Success.Should().BeTrue(exact.DenialReason);
+    }
+
+    [Fact]
+    public async Task BlankCurrency_FallsBackToUsd()
+    {
+        var budget = new BudgetService(
+            new FakeConfigService(UsdLimits(), currency: "   "), new FakePriceService());
+
+        var session = await SessionOf(budget);
+
+        session.GetProperty("currency").GetString().Should().Be("USD");
     }
 }

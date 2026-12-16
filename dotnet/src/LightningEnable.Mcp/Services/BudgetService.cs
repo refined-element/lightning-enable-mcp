@@ -806,8 +806,14 @@ public class BudgetService : IBudgetService
         }
     }
 
-    /// <summary>How long <see cref="GetSessionLimitsReportAsync"/> waits for a BTC price.</summary>
-    internal static readonly TimeSpan ReportPriceTimeout = TimeSpan.FromSeconds(5);
+    /// <summary>Default bound on each price call <see cref="GetSessionLimitsReportAsync"/> makes.</summary>
+    internal static readonly TimeSpan DefaultReportPriceTimeout = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Bound on each price call <see cref="GetSessionLimitsReportAsync"/> makes. Settable so
+    /// tests of a hanging price source need not wait the full default.
+    /// </summary>
+    internal TimeSpan ReportPriceTimeout { get; set; } = DefaultReportPriceTimeout;
 
     internal const string SatsNotComputedNote =
         "not yet computed — BTC price unavailable. The USD limits are still enforced; "
@@ -817,114 +823,85 @@ public class BudgetService : IBudgetService
         "no limit configured — spending is bounded only by the wallet balance.";
 
     /// <inheritdoc />
+    /// <remarks>
+    /// <para>The remaining figure is derived exactly as <see cref="TryReserveAsync"/> decides:
+    /// strictest effective session cap in sats, minus settled spend, minus in-flight
+    /// reservations, floored at 0. So the reported <c>remainingBudgetSats</c> is the largest
+    /// amount the gate will reserve right now.</para>
+    /// <para>Known, accepted difference: the gate converts the USD limits through its
+    /// threshold cache (refreshed at most every 5 minutes), while this report converts at the
+    /// current price. After a price move inside that window the two can differ by the move.
+    /// The gate is deliberately not changed here (#142 is reporting only).</para>
+    /// </remarks>
     public async Task<SessionLimitsReport> GetSessionLimitsReportAsync(CancellationToken cancellationToken = default)
     {
         var config = _configService.Configuration;
         var limits = config.Limits;
 
         long spentSats;
+        long reservedSats;
         long? runtimeRequest;
         long? runtimeSession;
         lock (_lock)
         {
             spentSats = _sessionSpentSats;
+            reservedSats = _reservedSats;
             runtimeRequest = _runtimeMaxPerRequestSats;
             runtimeSession = _runtimeMaxPerSessionSats;
         }
 
-        var usdConfigured = limits.MaxPerPayment.HasValue || limits.MaxPerSession.HasValue;
-
-        // Bounded price lookup, only when a USD limit needs converting. Read-only: the
-        // enforcement threshold cache (_maxPerPaymentSats etc.) is deliberately NOT touched,
-        // so a get_balance call cannot change what the next payment gate decides.
-        decimal? btcPrice = null;
-        if (usdConfigured)
+        // Every price call is bounded and failure-tolerant: a price problem never fails
+        // get_balance; it turns the affected figure into null. Read-only: the enforcement
+        // threshold cache (_maxPerPaymentSats etc.) is deliberately NOT touched, so a
+        // get_balance call cannot change what the next payment gate decides.
+        async Task<(bool Ok, T Value)> Bounded<T>(Func<CancellationToken, Task<T>> call)
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(ReportPriceTimeout);
             try
             {
-                var price = await _priceService.GetBtcPriceAsync(timeout.Token);
-                if (price > 0)
-                {
-                    btcPrice = price;
-                }
+                return (true, await call(timeout.Token));
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
-                // Timed out: report the sats equivalents as unknown.
+                return (false, default!);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                // PriceUnavailableException or any other source failure: a price problem
-                // must never fail get_balance.
+                return (false, default!);
             }
         }
 
-        var priceKnown = btcPrice.HasValue;
+        var usdConfigured = limits.MaxPerPayment.HasValue || limits.MaxPerSession.HasValue;
+        var priceKnown = false;
+        if (usdConfigured)
+        {
+            var (ok, price) = await Bounded(ct => _priceService.GetBtcPriceAsync(ct));
+            priceKnown = ok && price > 0;
+        }
 
         async Task<long?> ToSatsAsync(decimal usd)
         {
-            if (usd <= 0)
-            {
-                return 0;
-            }
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(ReportPriceTimeout);
-            try
-            {
-                return await _priceService.UsdToSatsAsync(usd, timeout.Token);
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            if (!priceKnown)
             {
                 return null;
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            var (ok, sats) = await Bounded(ct => _priceService.UsdToSatsAsync(usd, ct));
+            return ok ? sats : null;
+        }
+
+        async Task<decimal?> ToUsdAsync(long sats)
+        {
+            if (sats == 0)
+            {
+                return 0m;
+            }
+            if (!priceKnown)
             {
                 return null;
             }
-        }
-
-        // Spend in USD, the way the enforcement gate computes it (spent sats at the
-        // current price). Zero needs no price.
-        decimal? spentUsd = spentSats == 0 ? 0m : null;
-        if (spentSats > 0 && priceKnown)
-        {
-            try
-            {
-                spentUsd = await _priceService.SatsToUsdAsync(spentSats, cancellationToken);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                spentUsd = null;
-            }
-        }
-
-        decimal? remainingUsd = limits.MaxPerSession.HasValue && spentUsd.HasValue
-            ? Math.Max(0m, limits.MaxPerSession.Value - spentUsd.Value)
-            : null;
-
-        // USD legs in sats. "unknown" = a USD limit is configured but could not be converted.
-        var unknown = false;
-
-        long? usdRequestSats = null;
-        if (limits.MaxPerPayment.HasValue)
-        {
-            usdRequestSats = priceKnown ? await ToSatsAsync(limits.MaxPerPayment.Value) : null;
-            unknown |= !usdRequestSats.HasValue;
-        }
-
-        long? usdSessionSats = null;
-        long? usdRemainingSats = null;
-        if (limits.MaxPerSession.HasValue)
-        {
-            usdSessionSats = priceKnown ? await ToSatsAsync(limits.MaxPerSession.Value) : null;
-            // Exhausted by USD arithmetic alone is a KNOWN 0 (ToSatsAsync needs no price
-            // for it); anything else needs the price.
-            usdRemainingSats = remainingUsd.HasValue && (priceKnown || remainingUsd.Value <= 0)
-                ? await ToSatsAsync(remainingUsd.Value)
-                : null;
-            unknown |= !usdSessionSats.HasValue || !usdRemainingSats.HasValue;
+            var (ok, usd) = await Bounded(ct => _priceService.SatsToUsdAsync(sats, ct));
+            return ok ? usd : null;
         }
 
         static long? Min(params long?[] values)
@@ -940,20 +917,42 @@ public class BudgetService : IBudgetService
             return min;
         }
 
-        long? Remaining(long? cap) => cap.HasValue ? Math.Max(0, cap.Value - spentSats) : null;
+        // USD legs converted now. A configured USD limit that cannot be converted makes the
+        // whole cap unknown: the true cap is min(known, unknown), so reporting the known
+        // legs alone could OVERSTATE headroom.
+        long? usdRequestSats = limits.MaxPerPayment.HasValue
+            ? await ToSatsAsync(limits.MaxPerPayment.Value)
+            : null;
+        long? usdSessionSats = limits.MaxPerSession.HasValue
+            ? await ToSatsAsync(limits.MaxPerSession.Value)
+            : null;
+        var unknown = (limits.MaxPerPayment.HasValue && !usdRequestSats.HasValue)
+                      || (limits.MaxPerSession.HasValue && !usdSessionSats.HasValue);
 
-        // Same most-restrictive-wins rule as the gate. When a configured USD leg is unknown
-        // the true cap is min(known, unknown), so reporting the known legs alone could
-        // OVERSTATE headroom: report null instead.
+        // Same most-restrictive-wins rule as EffectiveRequestCap / EffectiveSessionCap.
         long? requestCap = limits.MaxPerPayment.HasValue && !usdRequestSats.HasValue
             ? null
             : Min(usdRequestSats, limits.MaxPerPaymentSats, runtimeRequest);
         long? sessionCap = limits.MaxPerSession.HasValue && !usdSessionSats.HasValue
             ? null
             : Min(usdSessionSats, limits.MaxPerSessionSats, runtimeSession);
-        long? remainingSats = limits.MaxPerSession.HasValue && !usdRemainingSats.HasValue
-            ? null
-            : Min(usdRemainingSats, Remaining(limits.MaxPerSessionSats), Remaining(runtimeSession));
+
+        // Exactly TryReserveAsync's rule: cap - (settled + in-flight reservations), floor 0.
+        long? remainingSats = sessionCap.HasValue
+            ? Math.Max(0, sessionCap.Value - spentSats - reservedSats)
+            : null;
+
+        // USD view of the same sats: spend is settled sats at the current price (as the
+        // approval gate computes it); remaining USD also counts in-flight reservations.
+        var spentUsd = await ToUsdAsync(spentSats);
+        decimal? remainingUsd = null;
+        if (limits.MaxPerSession.HasValue)
+        {
+            var committedUsd = await ToUsdAsync(spentSats + reservedSats);
+            remainingUsd = committedUsd.HasValue
+                ? Math.Max(0m, limits.MaxPerSession.Value - committedUsd.Value)
+                : null;
+        }
 
         string? note = null;
         if (unknown)

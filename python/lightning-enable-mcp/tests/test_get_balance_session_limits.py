@@ -75,8 +75,9 @@ def _hanging_price_service():
     return price
 
 
-def _config_service(limits: PaymentLimits):
+def _config_service(limits: PaymentLimits, currency: str = "USD"):
     cfg = UserBudgetConfiguration(
+        currency=currency,
         tiers=TierThresholds(),
         limits=limits,
         session=SessionSettings(require_approval_for_first_payment=False, cooldown_seconds=0),
@@ -153,11 +154,14 @@ class TestPriceFailure:
 
     @pytest.mark.asyncio
     async def test_a_hanging_price_lookup_is_bounded(self):
+        budget = _service(_usd_limits(), _hanging_price_service())
+        budget.REPORT_PRICE_TIMEOUT_SECONDS = 0.05
+
         start = time.monotonic()
-        session = await _session_of(_service(_usd_limits(), _hanging_price_service()))
+        session = await _session_of(budget)
         elapsed = time.monotonic() - start
 
-        assert elapsed < 15
+        assert elapsed < 5
         assert session["maxPerRequestSats"] is None
         assert "BTC price unavailable" in session["satsEquivalentNote"]
 
@@ -284,3 +288,100 @@ class TestEnforcementUnchanged:
         )
         assert after == before
         assert budget.get_status() == status_before
+
+
+# ── Review of PR #144: the report must agree with the reservation gate ───────────────
+
+
+def _real_rounding_price(btc_usd: str = "100000"):
+    """A fake price with the REAL conversions: usd_to_sats rounds up, sats_to_usd rounds
+    to cents (as ``PriceService`` does)."""
+    import math
+
+    price = Decimal(btc_usd)
+    p = MagicMock()
+    p.get_btc_price = AsyncMock(return_value=price)
+    p.usd_to_sats = AsyncMock(
+        side_effect=lambda usd: math.ceil(Decimal(str(usd)) / price * 100_000_000)
+    )
+    p.sats_to_usd = AsyncMock(
+        side_effect=lambda sats: round(Decimal(sats) / Decimal(100_000_000) * price, 2)
+    )
+    p.get_cached_btc_price = MagicMock(return_value=price)
+    p.get_last_snapshot = MagicMock(return_value=None)
+    return p
+
+
+async def _pay(budget: BudgetService, sats: int) -> None:
+    r = await budget.try_reserve(sats)
+    assert r.success, r.denial_reason
+    budget.commit_reservation(r.reservation_id, sats)
+
+
+class TestReportMatchesTheReservationGate:
+    @pytest.mark.asyncio
+    async def test_many_small_payments_are_counted(self):
+        # 4,000 payments of 4 sats: each is under a cent, so a per-payment cent-rounded
+        # USD tally would count none of them. The gate counts sats.
+        budget = _service(_usd_limits(), _real_rounding_price())
+        for _ in range(4_000):
+            await _pay(budget, 4)
+
+        session = await _session_of(budget)
+
+        assert session["spentSats"] == 16_000
+        assert session["remainingBudgetSats"] == 84_000
+        assert session["spentUsd"] == 16.0
+        assert session["remainingSessionUsd"] == 84.0
+
+    @pytest.mark.asyncio
+    async def test_a_sub_cent_payment_is_not_rounded_away(self):
+        budget = _service(_usd_limits(), _real_rounding_price())
+        await _pay(budget, 4)
+
+        session = await _session_of(budget)
+
+        assert session["remainingBudgetSats"] == 99_996
+
+    @pytest.mark.asyncio
+    async def test_in_flight_reservations_are_subtracted(self):
+        budget = _service(_usd_limits(), _real_rounding_price())
+        r = await budget.try_reserve(10_000)  # reserved, not yet committed
+        assert r.success
+
+        session = await _session_of(budget)
+
+        assert session["spentSats"] == 0
+        assert session["spentUsd"] == 0.0
+        assert session["remainingBudgetSats"] == 90_000
+        assert session["remainingSessionUsd"] == 90.0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("btc_usd", ["100000", "97531.17"])
+    async def test_remaining_is_exactly_what_try_reserve_will_allow(self, btc_usd):
+        budget = _service(_usd_limits(), _real_rounding_price(btc_usd))
+        for _ in range(250):
+            await _pay(budget, 7)
+        await _pay(budget, 12_345)
+        in_flight = await budget.try_reserve(3_333)
+        assert in_flight.success
+
+        session = await _session_of(budget)
+        remaining = session["remainingBudgetSats"]
+        assert remaining is not None and remaining > 0
+
+        over = await budget.try_reserve(remaining + 1)
+        assert not over.success
+        exact = await budget.try_reserve(remaining)
+        assert exact.success, exact.denial_reason
+
+    @pytest.mark.asyncio
+    async def test_blank_currency_falls_back_to_usd(self):
+        budget = BudgetService(
+            config_service=_config_service(_usd_limits(), currency="   "),
+            price_service=_price_service(),
+        )
+
+        session = await _session_of(budget)
+
+        assert session["currency"] == "USD"

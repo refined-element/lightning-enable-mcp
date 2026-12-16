@@ -970,11 +970,21 @@ class BudgetService:
         """Read-only report of the session limits for ``get_balance`` (issue #142).
 
         The configured limits in their own currency, and their sats equivalents computed
-        now (a bounded price lookup). A sats figure that cannot be computed is ``None``
-        with ``satsEquivalentNote`` saying why — never 0, which reads as "no budget".
-        Never raises on a price failure, and never changes enforcement state: the
-        threshold cache (``_max_per_payment_sats`` etc.) is deliberately NOT primed, so a
-        get_balance call cannot change what the next payment gate decides.
+        now (each price call bounded by ``REPORT_PRICE_TIMEOUT_SECONDS``). A sats figure that
+        cannot be computed is ``None`` with ``satsEquivalentNote`` saying why — never 0,
+        which reads as "no budget". Never raises on a price failure, and never changes
+        enforcement state: the threshold cache (``_max_per_payment_sats`` etc.) is
+        deliberately NOT primed, so a get_balance call cannot change what the next payment
+        gate decides.
+
+        ``remainingBudgetSats`` is derived exactly as :meth:`try_reserve` decides: the
+        strictest effective session cap in sats, minus settled spend, minus in-flight
+        reservations, floored at 0 — the largest amount the gate will reserve right now.
+
+        Known, accepted difference: the gate converts the USD limits through its threshold
+        cache (refreshed at most every 5 minutes), while this report converts at the current
+        price; after a price move inside that window the two can differ by the move. The
+        gate is deliberately not changed here (#142 is reporting only).
 
         Mirrors the .NET ``BudgetService.GetSessionLimitsReportAsync``.
         """
@@ -984,67 +994,55 @@ class BudgetService:
         # One consistent snapshot: no await between these reads, so no other coroutine
         # can interleave (self._lock is an asyncio.Lock and is not needed for reads).
         spent_sats = self._session_spent_sats
-        spent_usd = self._session_spent_usd
+        reserved_sats = self._reserved_sats
         runtime_request = self._runtime_max_per_request_sats
         runtime_session = self._runtime_max_per_session_sats
 
         timeout = self.REPORT_PRICE_TIMEOUT_SECONDS
-        usd_configured = limits.max_per_payment is not None or limits.max_per_session is not None
 
+        async def bounded(coro):
+            """(ok, value). A price failure or timeout is (False, None), never an error."""
+            try:
+                return True, await asyncio.wait_for(coro, timeout)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return False, None
+
+        usd_configured = limits.max_per_payment is not None or limits.max_per_session is not None
         price_known = False
         if usd_configured:
-            try:
-                price = await asyncio.wait_for(self._price_service.get_btc_price(), timeout)
-                price_known = price is not None and price > 0
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                # PriceUnavailableError, a timeout, or any other source failure: a price
-                # problem must never fail get_balance.
-                price_known = False
+            ok, price = await bounded(self._price_service.get_btc_price())
+            price_known = ok and price is not None and price > 0
 
         async def to_sats(usd: Decimal) -> Optional[int]:
-            if usd <= 0:
-                return 0
-            try:
-                return await asyncio.wait_for(self._price_service.usd_to_sats(usd), timeout)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
+            if not price_known:
                 return None
+            ok, sats = await bounded(self._price_service.usd_to_sats(usd))
+            return sats if ok else None
 
-        # Spend in USD, the way this port's enforcement gate tracks it (recorded at
-        # payment time), so it needs no price here.
-        remaining_usd: Optional[Decimal] = (
-            max(Decimal("0"), limits.max_per_session - spent_usd)
-            if limits.max_per_session is not None
-            else None
+        async def to_usd(sats: int) -> Optional[Decimal]:
+            if sats == 0:
+                return Decimal("0")
+            if not price_known:
+                return None
+            ok, usd = await bounded(self._price_service.sats_to_usd(sats))
+            return usd if ok else None
+
+        # USD legs converted now. A configured USD limit that cannot be converted makes the
+        # whole cap unknown: the true cap is min(known, unknown), so reporting the known
+        # legs alone could OVERSTATE headroom.
+        usd_request_sats = (
+            await to_sats(limits.max_per_payment) if limits.max_per_payment is not None else None
+        )
+        usd_session_sats = (
+            await to_sats(limits.max_per_session) if limits.max_per_session is not None else None
+        )
+        unknown = (limits.max_per_payment is not None and usd_request_sats is None) or (
+            limits.max_per_session is not None and usd_session_sats is None
         )
 
-        unknown = False
-
-        usd_request_sats: Optional[int] = None
-        if limits.max_per_payment is not None:
-            usd_request_sats = await to_sats(limits.max_per_payment) if price_known else None
-            unknown = unknown or usd_request_sats is None
-
-        usd_session_sats: Optional[int] = None
-        usd_remaining_sats: Optional[int] = None
-        if limits.max_per_session is not None:
-            usd_session_sats = await to_sats(limits.max_per_session) if price_known else None
-            if remaining_usd is not None and remaining_usd <= 0:
-                # Exhausted by USD arithmetic alone: a KNOWN 0, not a guessed default.
-                usd_remaining_sats = 0
-            else:
-                usd_remaining_sats = await to_sats(remaining_usd) if price_known else None
-            unknown = unknown or usd_session_sats is None or usd_remaining_sats is None
-
-        def remaining(cap: Optional[int]) -> Optional[int]:
-            return max(0, cap - spent_sats) if cap is not None else None
-
-        # Same most-restrictive-wins rule as the gate. When a configured USD leg is
-        # unknown the true cap is min(known, unknown), so reporting the known legs alone
-        # could OVERSTATE headroom: report None instead.
+        # Same most-restrictive-wins rule as _effective_request_cap / _effective_session_cap.
         request_cap = (
             None
             if limits.max_per_payment is not None and usd_request_sats is None
@@ -1055,15 +1053,20 @@ class BudgetService:
             if limits.max_per_session is not None and usd_session_sats is None
             else _min_cap(usd_session_sats, limits.max_per_session_sats, runtime_session)
         )
+
+        # Exactly try_reserve's rule: cap - (settled + in-flight reservations), floor 0.
         remaining_sats = (
-            None
-            if limits.max_per_session is not None and usd_remaining_sats is None
-            else _min_cap(
-                usd_remaining_sats,
-                remaining(limits.max_per_session_sats),
-                remaining(runtime_session),
-            )
+            max(0, session_cap - spent_sats - reserved_sats) if session_cap is not None else None
         )
+
+        # USD view of the same sats: spend is settled sats at the current price (as the
+        # approval gate computes it); remaining USD also counts in-flight reservations.
+        spent_usd = await to_usd(spent_sats)
+        remaining_usd: Optional[Decimal] = None
+        if limits.max_per_session is not None:
+            committed_usd = await to_usd(spent_sats + reserved_sats)
+            if committed_usd is not None:
+                remaining_usd = max(Decimal("0"), limits.max_per_session - committed_usd)
 
         note: Optional[str] = None
         if unknown:
@@ -1071,15 +1074,20 @@ class BudgetService:
         elif request_cap is None or session_cap is None:
             note = self.NO_LIMIT_NOTE
 
-        def usd(value: Optional[Decimal]) -> Optional[float]:
-            return float(round(value, 2)) if value is not None else None
+        def as_float(value: Optional[Decimal], cents: bool) -> Optional[float]:
+            if value is None:
+                return None
+            return float(round(value, 2)) if cents else float(value)
+
+        currency = config.currency if config.currency and config.currency.strip() else "USD"
 
         return {
-            "currency": config.currency or "USD",
-            "maxPerPaymentUsd": usd(limits.max_per_payment),
-            "maxPerSessionUsd": usd(limits.max_per_session),
-            "spentUsd": usd(spent_usd),
-            "remainingSessionUsd": usd(remaining_usd),
+            "currency": currency,
+            # Configured limits as configured (unrounded), like .NET.
+            "maxPerPaymentUsd": as_float(limits.max_per_payment, cents=False),
+            "maxPerSessionUsd": as_float(limits.max_per_session, cents=False),
+            "spentUsd": as_float(spent_usd, cents=True),
+            "remainingSessionUsd": as_float(remaining_usd, cents=True),
             "maxPerRequestSats": request_cap,
             "maxPerSessionSats": session_cap,
             "remainingBudgetSats": remaining_sats,

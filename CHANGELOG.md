@@ -5,6 +5,40 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
 
 ## [Unreleased]
 
+### Added
+
+- **One-click wallet connection in `setup_wallet` (.NET and Python).** `action="connect"` generates the
+  Nostr Wallet Connect client key locally and returns an approval link that carries only the
+  public key: an Alby Hub `/apps/new` link (`hubUrl` for a self-hosted hub; `http://` only for
+  localhost, `*.local` or a private/link-local IP) or, with `wallet="nwa"`, a Nostr Wallet Auth
+  `nostr+walletauth://` URI for mobile wallets such as Alby Go. It requests only the methods this
+  server uses (`pay_invoice get_balance get_info make_invoice lookup_invoice`) with a daily budget
+  (`dailyBudgetSats`, default 10,000, sent as msat). `action="status"` (the default; `waitSeconds`
+  0-120 to wait) finds the wallet's kind 13194 info event on the relays, accepts it only with a
+  valid id and signature, the right `p` tag and a fresh `created_at`, refuses outright when more
+  than one wallet answers, proves the connection with the existing probe and saves it with the
+  existing config write. `action="cancel"` discards the pending connection; it also expires after
+  15 minutes. The secret lives only in memory until it is saved and never appears in a tool result.
+  An environment-selected wallet still refuses, as with the paste path. When the server started
+  with no wallet or with NWC, the result says no restart is needed (`restartRequired: false`),
+  which is checked against a freshly resolved wallet, not assumed. The Python server selects its
+  wallet at startup, so it always reports `restartRequired: true`. Python parameter names are
+  snake_case (`hub_url`, `relay_url`, `daily_budget_sats`, `wait_seconds`). `setup_wallet` is now
+  annotated as non-idempotent and open-world (connect and status talk to Nostr relays).
+  The connected result includes the wallet's `walletPubkey` and a `confirmWithUser` instruction:
+  any key that sees the approval link's public key could answer first, so the agent confirms the
+  wallet name and balance with the user. Connect is refused while `NWC_CONNECTION_STRING` is set
+  in the environment (it would shadow the saved connection), and a cancel or new connect during an
+  in-flight status check saves nothing.
+
+### Changed
+
+- **`setup_wallet` recommends one-click connect.** The no-wallet report lists it first; pasting a
+  connection string (`nwcConnectionString`) is now the fallback for wallets without connect links,
+  and its results carry a `security` note that the string passed through the chat (the former
+  storage note moved to `storage`). A pasted string combined with `action="connect"` or `"cancel"`
+  is refused.
+
 ### Fixed
 
 - **`get_balance` no longer reports 0 sats limits before the first payment when the limits

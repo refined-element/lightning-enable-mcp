@@ -66,11 +66,18 @@ public class ToolSchemaTests
     /// request/response hashes come from the local receipt log instead of arguments. The surface
     /// lands near 90.9%, with roughly 110 bytes of headroom. Owner to confirm.</para>
     ///
+    /// <para>Raised 0.915 → 0.95 when <c>setup_wallet</c> gained one-click wallet connection
+    /// (<c>action</c> connect/status/cancel, <c>wallet</c>, <c>hubUrl</c>, <c>relayUrl</c>,
+    /// <c>dailyBudgetSats</c>, <c>waitSeconds</c>): six arguments on an EXISTING verb so the human
+    /// approves a link in their wallet instead of pasting a spending secret into the chat. Argument
+    /// descriptions are cut to a few words each; the surface lands near 94.3%, with roughly 120
+    /// bytes of headroom. Owner to confirm.</para>
+    ///
     /// <para>The Python guard (<c>tests/test_tool_profiles.py</c>) holds the same line at a
     /// different number — its schemas are smaller because the .NET SDK emits a richer
     /// per-parameter schema — so the two fractions are tuned independently, not copied.</para>
     /// </summary>
-    private const double MaxStandardFraction = 0.915;
+    private const double MaxStandardFraction = 0.95;
 
     private static readonly IReadOnlySet<string> MoneyMovingTools = new HashSet<string>
     {
@@ -94,7 +101,7 @@ public class ToolSchemaTests
         "walletService", "budgetService", "priceService", "configService", "paymentHistory",
         "paymentHistoryService", "historyService", "receiptService", "l402Client",
         "apiService", "agentService", "rateLimiter", "operationLedger", "httpClientFactory",
-        "onboarding", "docsService", "claimClient",
+        "onboarding", "walletConnect", "docsService", "claimClient",
         "server", "cancellationToken",
     };
 

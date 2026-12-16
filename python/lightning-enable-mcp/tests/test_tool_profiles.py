@@ -74,10 +74,17 @@ PRE_CONSOLIDATION_SCHEMA_BYTES = 17_926
 #: from the local receipt log instead of arguments. The surface lands near 86.4%, with
 #: roughly 110 bytes of headroom. Owner to confirm.
 #:
+#: Raised 0.87 → 0.89 when ``setup_wallet`` gained one-click wallet connection (``action``
+#: connect/status/cancel, ``wallet``, ``hub_url``, ``relay_url``, ``daily_budget_sats``,
+#: ``wait_seconds``): six arguments on an EXISTING verb, left undescribed (the enums and
+#: names carry the meaning; the full guidance comes back in the tool's own results), so the
+#: wallet secret no longer has to be pasted into the conversation. The surface lands near
+#: 88.2%, with roughly 140 bytes of headroom.
+#:
 #: ``ToolSchemaTests.cs`` holds the same line at a different number — the .NET SDK emits a
 #: richer per-parameter schema, so that port's payload is larger. The two fractions are
 #: tuned independently rather than copied.
-MAX_STANDARD_FRACTION = 0.87
+MAX_STANDARD_FRACTION = 0.89
 
 
 def schema_bytes(tools) -> int:

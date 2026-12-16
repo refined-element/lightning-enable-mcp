@@ -18,13 +18,18 @@ namespace LightningEnable.Mcp.Services;
 /// </param>
 /// <param name="ConfiguredProviders">Every provider with a credential, in priority order.</param>
 /// <param name="ConfigFilePath">Where the config file lives.</param>
+/// <param name="Priority">
+/// The explicit wallet priority (<c>WALLET_PRIORITY</c>, else <c>wallets.priority</c>), lowercased,
+/// or null when none is set.
+/// </param>
 public sealed record WalletSetupState(
     bool Configured,
     string? Provider,
     string? Source,
     bool FromEnvironment,
     IReadOnlyList<string> ConfiguredProviders,
-    string ConfigFilePath);
+    string ConfigFilePath,
+    string? Priority = null);
 
 /// <summary>
 /// What a live NIP-47 probe learned about a wallet. Deliberately holds nothing that could
@@ -178,7 +183,10 @@ public sealed class WalletOnboardingService : IWalletOnboardingService
             Source: winner.Env ? $"environment ({winner.EnvVar})" : $"config file ({_configFilePath})",
             FromEnvironment: winner.Env,
             ConfiguredProviders: configured.Select(c => c.Provider).ToList(),
-            ConfigFilePath: _configFilePath);
+            ConfigFilePath: _configFilePath,
+            Priority: string.IsNullOrEmpty(priority) || priority.StartsWith("${", StringComparison.Ordinal)
+                ? null
+                : priority);
     }
 
     /// <inheritdoc />

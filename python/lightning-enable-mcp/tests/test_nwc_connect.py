@@ -207,6 +207,9 @@ class TestConnect:
         assert relays == ["wss://relay.example.com", "wss://relay.getalby.com/v1"]
         assert "approvalUrl" not in result
         assert "Alby Go" in result["hint"]
+        # Alby Go reads walletauth links only from Send; its connect screen wants a secret.
+        assert "in Alby Go: Send" in result["hint"]
+        assert "connect screen" not in result["hint"]
         assert pending.query_relays[0] == "wss://relay.example.com"
         assert set(DEFAULT_QUERY_RELAYS) <= set(pending.query_relays)
 

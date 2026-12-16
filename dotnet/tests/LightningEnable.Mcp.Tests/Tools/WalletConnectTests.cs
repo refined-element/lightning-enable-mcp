@@ -209,6 +209,9 @@ public class WalletConnectTests
             + "&name=Lightning%20Enable%20MCP&max_amount=5000000&budget_renewal=daily"
             + "&relay=wss%3A%2F%2Frelay.example.com&relay=wss%3A%2F%2Frelay.getalby.com%2Fv1");
         r.GetProperty("hint").GetString().Should().Contain("Alby Go");
+        // Alby Go reads walletauth links only from Send; its connect screen wants a secret.
+        r.GetProperty("hint").GetString().Should().Contain("in Alby Go: Send")
+            .And.NotContain("connect screen");
         r.TryGetProperty("approvalUrl", out _).Should().BeFalse();
     }
 

@@ -526,8 +526,9 @@ def _start_connect(
     }
     if kind == WALLET_NWA:
         result["hint"] = (
-            "Open this link on the device where your wallet app is installed (e.g. Alby "
-            "Go), or paste it into the wallet's connect screen."
+            "Open this link on the device where your wallet app is installed, or scan or paste it "
+            "where the wallet reads payment links (in Alby Go: Send). It is not a connection secret, so a "
+            "screen that asks for a nostr+walletconnect:// string will refuse it."
         )
     if "NWC" in state["configuredProviders"]:
         result["replaces"] = "NWC"

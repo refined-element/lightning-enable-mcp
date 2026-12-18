@@ -534,6 +534,9 @@ MIT License - see [LICENSE](LICENSE) for details.
 If something's broken or not working, email support@lightningenable.com — a real person reads it. For general questions, join the Discord: https://discord.gg/rX7NxHY8vx.
 Bug reports and feature requests: open an issue on this repo (https://github.com/refined-element/lightning-enable-mcp/issues).
 
+To support this project, you can tip any amount at [lightningenable.com/#support](https://www.lightningenable.com/#support). Tipping is optional, and nothing in the server depends on it.
+If you ask, your agent can pay the L402 tip endpoint `https://www.lightningenable.com/api/tip?sats=N` (21 to 1,000,000 sats) with `access_l402_resource` under your normal budget and confirmation rules. The server never suggests a tip on its own.
+
 - **Documentation**: https://docs.lightningenable.com
 
 ## Related Projects

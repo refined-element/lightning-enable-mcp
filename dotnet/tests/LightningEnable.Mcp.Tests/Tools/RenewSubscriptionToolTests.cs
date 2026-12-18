@@ -14,11 +14,20 @@ namespace LightningEnable.Mcp.Tests.Tools;
 /// two things this tool adds: it needs the merchant API key, and that key must never reach
 /// a model-visible result.
 /// </summary>
-public class RenewSubscriptionToolTests
+public class RenewSubscriptionToolTests : IDisposable
 {
     private readonly Mock<IL402HttpClient> _l402ClientMock = new();
     private readonly Mock<IBudgetService> _budgetServiceMock = new();
     private readonly Mock<ILightningEnableApiService> _apiServiceMock = new();
+
+    // Every test gets its own pending-credential directory, so nothing reads or writes the
+    // real ~/.lightning-enable on the machine running the suite.
+    private readonly string _pendingDir = Path.Combine(Path.GetTempPath(), "le-renew-tests-" + Guid.NewGuid().ToString("N"));
+
+    public void Dispose()
+    {
+        try { if (Directory.Exists(_pendingDir)) Directory.Delete(_pendingDir, recursive: true); } catch { /* best effort */ }
+    }
 
     // Neutral fixture names (gitleaks generic-api-key): not shaped like a real credential,
     // which also means CreateAccountTool.Scrub's le_live_ pattern can NOT catch it — the
@@ -73,12 +82,15 @@ public class RenewSubscriptionToolTests
         };
 
     private Task<string> Renew(int maxSats = 50_000, string? confirmationNonce = null, bool withBudget = false) =>
-        RenewSubscriptionTool.RenewLightningEnableSubscription(
-            maxSats: maxSats,
-            confirmationNonce: confirmationNonce,
+        RenewSubscriptionTool.RenewCoreAsync(
+            maxSats,
+            confirmationNonce,
+            server: null,
             l402Client: _l402ClientMock.Object,
             budgetService: withBudget ? _budgetServiceMock.Object : null,
-            apiService: _apiServiceMock.Object);
+            apiService: _apiServiceMock.Object,
+            pendingDirectory: _pendingDir,
+            cancellationToken: CancellationToken.None);
 
     // ----- API key -----
 
@@ -602,5 +614,251 @@ public class RenewSubscriptionToolTests
         json.GetProperty("hint").GetString().Should().Contain("redirected").And.Contain("Do not re-pay");
         json.GetProperty("warning").GetString().Should().Contain("Do NOT re-run");
         result.Should().NotContain(FixturePreimage);
+    }
+
+    // ----- Retryable 503 after payment (renewal_unavailable / renewal_contended) -----
+    //
+    // The API answers these AFTER verifying a paid token when it cannot read the renewal price
+    // floor (renewal_unavailable) or the account row is contended (renewal_contended). Nothing
+    // was credited, and the SAME Authorization header is credited at most once on a retry. The
+    // tool must keep the paid credential and resend it on the next call, never a new invoice.
+
+    private static string Unavailable503(string code) =>
+        "Request failed after payment: HTTP 503: {\"error\":\"" + code + "\",\"message\":" +
+        "\"Could not check this renewal right now; nothing was credited. Your payment is safe: retry this exact " +
+        "request with the same Authorization header in a moment; it is credited at most once.\"}";
+
+    private void SetupPaidRetryable503(string code = "renewal_unavailable") =>
+        SetupFetch(L402FetchResult.Failed(
+            "https://x/api/merchant/subscription/renew", Unavailable503(code), 503,
+            paidAmountSats: 25_000, l402Token: $"{FixtureMacaroon}:{FixturePreimage}", protocol: "L402"));
+
+    private void SetupRedeem(ApiCallResult result) =>
+        _apiServiceMock
+            .Setup(a => a.RedeemSubscriptionRenewalAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(result);
+
+    private static ApiCallResult RedeemOk(string body = RenewedJson) => new()
+    {
+        Success = true,
+        HttpStatus = 200,
+        Data = (System.Text.Json.Nodes.JsonObject)System.Text.Json.Nodes.JsonNode.Parse(body)!
+    };
+
+    private static ApiCallResult RedeemProblem(int status, string code, int? retryAfter = null) => new()
+    {
+        Success = false,
+        HttpStatus = status,
+        ErrorCode = code,
+        ErrorMessage = $"fixture-string-server-message for {code}",
+        RetryAfterSeconds = retryAfter
+    };
+
+    private void VerifyFetchedTimes(Times times) =>
+        _l402ClientMock.Verify(c => c.PostFirstPartyAuthenticatedAsync(
+            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()), times);
+
+    private string[] PendingFiles() =>
+        Directory.Exists(_pendingDir) ? Directory.GetFiles(_pendingDir) : Array.Empty<string>();
+
+    [Theory]
+    [InlineData("renewal_unavailable")]
+    [InlineData("renewal_contended")]
+    public async Task Renew_PaidThenRetryable503_ReportsTemporary_SafeToRetry_NotDoNotRerun(string code)
+    {
+        SetupPaidRetryable503(code);
+
+        var result = await Renew();
+
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("success").GetBoolean().Should().BeFalse();
+        json.GetProperty("errorCode").GetString().Should().Be(code);
+        json.GetProperty("statusCode").GetInt32().Should().Be(503);
+        json.GetProperty("retryable").GetBoolean().Should().BeTrue();
+        json.GetProperty("retryAfterSeconds").GetInt32().Should().Be(5);
+        json.GetProperty("credentialSaved").GetBoolean().Should().BeTrue();
+        json.GetProperty("activation").GetProperty("paid").GetBoolean().Should().BeTrue();
+        json.GetProperty("activation").GetProperty("amountSats").GetInt64().Should().Be(25_000);
+        json.GetProperty("paymentHash").GetString().Should().Be(ExpectedPaymentHash());
+        json.GetProperty("message").GetString().Should()
+            .Contain("temporary").And.Contain("Call renew_lightning_enable_subscription again")
+            .And.Contain("does not pay a new invoice");
+
+        // Not the paid-but-failed "do not re-run, contact support" shape: re-running is the fix.
+        json.TryGetProperty("warning", out _).Should().BeFalse();
+        result.Should().NotContain("Do NOT re-run").And.NotContain("Retrying would pay a new invoice");
+
+        // The credential is saved for the retry, never shown.
+        result.Should().NotContain(FixturePreimage).And.NotContain(FixtureMacaroon).And.NotContain(FixtureApiKey);
+        PendingFiles().Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task Renew_PaidThenRetryable503_SavedFileHoldsTheCredential_NotTheApiKey()
+    {
+        SetupPaidRetryable503();
+
+        await Renew();
+
+        var saved = File.ReadAllText(PendingFiles().Single());
+        saved.Should().Contain(FixtureMacaroon).And.Contain(FixturePreimage);
+        saved.Should().NotContain(FixtureApiKey, "the file is bound to the key by a hash, never the key itself");
+        if (!OperatingSystem.IsWindows())
+        {
+            File.GetUnixFileMode(PendingFiles().Single()).Should().Be(UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+    }
+
+    [Fact]
+    public async Task Renew_AfterRetryable503_NextCallResendsTheSameCredential_AndNeverPaysAgain()
+    {
+        SetupPaidRetryable503();
+        await Renew();
+
+        SetupRedeem(RedeemOk());
+        var result = await Renew(withBudget: true);
+
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("success").GetBoolean().Should().BeTrue();
+        json.GetProperty("resubmitted").GetBoolean().Should().BeTrue();
+        json.GetProperty("currentPeriodEnd").GetString().Should().Be("2026-11-10T00:00:00Z");
+        json.GetProperty("activation").GetProperty("paid").GetBoolean().Should().BeFalse("this call paid nothing");
+        json.GetProperty("previousPayment").GetProperty("amountSats").GetInt64().Should().Be(25_000);
+        json.GetProperty("message").GetString().Should().Contain("paid nothing");
+
+        // Exactly one paid fetch across both calls, and the resend carried that payment's credential.
+        VerifyFetchedTimes(Times.Once());
+        _apiServiceMock.Verify(a => a.RedeemSubscriptionRenewalAsync(FixtureMacaroon, FixturePreimage, It.IsAny<CancellationToken>()), Times.Once);
+        // A resend spends nothing, so it is not budget-gated or confirmed.
+        _budgetServiceMock.Verify(b => b.CheckApprovalLevelAsync(It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Never);
+        result.Should().NotContain(FixturePreimage).And.NotContain(FixtureMacaroon).And.NotContain(FixtureApiKey);
+        PendingFiles().Should().BeEmpty("a credited payment's credential is removed");
+    }
+
+    [Theory]
+    [InlineData(503, "renewal_unavailable")]
+    [InlineData(503, "renewal_contended")]
+    [InlineData(500, "internal_error")]
+    public async Task Renew_ResendStillUnavailable_KeepsTheCredential_StaysRetryable_NeverPays(int status, string code)
+    {
+        SetupPaidRetryable503();
+        await Renew();
+
+        SetupRedeem(RedeemProblem(status, code, retryAfter: 7));
+        var result = await Renew();
+
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("success").GetBoolean().Should().BeFalse();
+        json.GetProperty("resubmitted").GetBoolean().Should().BeTrue();
+        json.GetProperty("retryable").GetBoolean().Should().BeTrue();
+        json.GetProperty("retryAfterSeconds").GetInt32().Should().Be(7);
+        json.GetProperty("errorCode").GetString().Should().Be(code);
+        json.GetProperty("activation").GetProperty("paid").GetBoolean().Should().BeFalse();
+        json.GetProperty("previousPayment").GetProperty("paymentHash").GetString().Should().Be(ExpectedPaymentHash());
+        result.Should().NotContain("Do NOT re-run");
+        VerifyFetchedTimes(Times.Once());
+        PendingFiles().Should().ContainSingle("the paid credential is kept until the server answers definitively");
+    }
+
+    [Fact]
+    public async Task Renew_ResendTransportFailure_KeepsTheCredential_NeverPays()
+    {
+        SetupPaidRetryable503();
+        await Renew();
+
+        _apiServiceMock
+            .Setup(a => a.RedeemSubscriptionRenewalAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("connection reset"));
+        var result = await Renew();
+
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("success").GetBoolean().Should().BeFalse();
+        json.GetProperty("retryable").GetBoolean().Should().BeTrue();
+        VerifyFetchedTimes(Times.Once());
+        PendingFiles().Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task Renew_ResendRefused401_ClearsTheCredential_SaysContactSupport_DoesNotPay()
+    {
+        SetupPaidRetryable503();
+        await Renew();
+
+        SetupRedeem(RedeemProblem(401, "invalid_l402_token"));
+        var result = await Renew();
+
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("success").GetBoolean().Should().BeFalse();
+        json.GetProperty("retryable").GetBoolean().Should().BeFalse();
+        json.GetProperty("errorCode").GetString().Should().Be("invalid_l402_token");
+        json.GetProperty("warning").GetString().Should().Contain("support@lightningenable.com")
+            .And.Contain(ExpectedPaymentHash())
+            .And.Contain("new invoice");
+        VerifyFetchedTimes(Times.Once());
+        PendingFiles().Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Renew_PendingCredentialOfAnotherApiKey_IsNotResent()
+    {
+        SetupPaidRetryable503();
+        await Renew();
+
+        _apiServiceMock.Setup(a => a.ApiKey).Returns("fixture-string-other-merchant-key");
+        SetupSuccessfulFetch();
+        var result = await Renew();
+
+        JsonDocument.Parse(result).RootElement.GetProperty("success").GetBoolean().Should().BeTrue();
+        _apiServiceMock.Verify(a => a.RedeemSubscriptionRenewalAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        VerifyFetchedTimes(Times.Exactly(2));
+    }
+
+    [Fact]
+    public async Task Renew_PaidThenRetryable503_CredentialCannotBeSaved_FallsBackToDoNotRerun()
+    {
+        // A FILE where the directory should be: the save fails, so a re-run could not resend
+        // the credential and would pay again. The tool must then say do not re-run.
+        File.WriteAllText(_pendingDir, "fixture-string-not-a-directory");
+        try
+        {
+            SetupPaidRetryable503();
+
+            var result = await Renew();
+
+            var json = JsonDocument.Parse(result).RootElement;
+            json.GetProperty("success").GetBoolean().Should().BeFalse();
+            json.GetProperty("credentialSaved").GetBoolean().Should().BeFalse();
+            json.GetProperty("retryable").GetBoolean().Should().BeFalse();
+            json.GetProperty("activation").GetProperty("paid").GetBoolean().Should().BeTrue();
+            json.GetProperty("warning").GetString().Should().Contain("Do NOT re-run").And.Contain("support@lightningenable.com");
+            result.Should().NotContain(FixturePreimage).And.NotContain(FixtureMacaroon);
+        }
+        finally
+        {
+            File.Delete(_pendingDir);
+        }
+    }
+
+    [Theory]
+    [InlineData("renewal_unavailable")]
+    [InlineData("challenge_persist_failed")]
+    [InlineData("upstream_unavailable")]
+    public async Task Renew_Unpaid503Transient_ReportsRetryable_NothingCharged(string code)
+    {
+        SetupFetch(L402FetchResult.Failed(
+            "https://x/api/merchant/subscription/renew",
+            "HTTP 503: {\"error\":\"" + code + "\",\"message\":\"fixture-string-try-again\"}",
+            503));
+
+        var result = await Renew();
+
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("success").GetBoolean().Should().BeFalse();
+        json.GetProperty("errorCode").GetString().Should().Be(code);
+        json.GetProperty("retryable").GetBoolean().Should().BeTrue();
+        json.GetProperty("activation").GetProperty("paid").GetBoolean().Should().BeFalse();
+        json.GetProperty("hint").GetString().Should().Contain("temporary").And.Contain("Nothing was charged")
+            .And.NotContain("same answer");
+        PendingFiles().Should().BeEmpty();
     }
 }

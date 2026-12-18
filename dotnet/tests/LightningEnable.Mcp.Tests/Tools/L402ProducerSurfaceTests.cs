@@ -277,5 +277,9 @@ public class L402ProducerSurfaceTests
         public Task<LightningEnable.Mcp.Services.ApiCallResult> VerifyProxyOwnershipAsync(
             string proxyId, CancellationToken ct)
             => Unreachable<LightningEnable.Mcp.Services.ApiCallResult>();
+
+        public Task<LightningEnable.Mcp.Services.ApiCallResult> RedeemSubscriptionRenewalAsync(
+            string macaroon, string preimage, CancellationToken ct)
+            => Unreachable<LightningEnable.Mcp.Services.ApiCallResult>();
     }
 }

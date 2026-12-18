@@ -584,3 +584,297 @@ class TestSchema:
         assert set(schema["properties"]) == {"max_sats", "confirmation_nonce"}
         assert schema["properties"]["max_sats"]["default"] == 50000
         assert not schema.get("required")
+
+
+# ── Retryable 503 after payment (renewal_unavailable / renewal_contended) ────────
+#
+# The API answers these AFTER verifying a paid token when it cannot read the renewal
+# price floor (renewal_unavailable) or the account row is contended (renewal_contended).
+# Nothing was credited, and the SAME Authorization header is credited at most once on a
+# retry. The tool must keep the paid credential and resend it on the next call, never a
+# new invoice. Parity: the .NET RenewSubscriptionToolTests "Retryable 503" section.
+
+
+@pytest.fixture(autouse=True)
+def _isolated_pending_dir(tmp_path, monkeypatch):
+    """Every test gets its own pending-credential directory, never the real home."""
+    from lightning_enable_mcp.tools import renew_subscription as mod
+
+    pending = tmp_path / "renewal"
+    monkeypatch.setattr(mod, "_PENDING_DIR_OVERRIDE", pending)
+    return pending
+
+
+def _unavailable_503(code: str = "renewal_unavailable") -> str:
+    return "Request failed after payment: 503 " + json.dumps({
+        "error": code,
+        "message": "Could not check this renewal right now; nothing was credited. Your payment is "
+                   "safe: retry this exact request with the same Authorization header in a moment; "
+                   "it is credited at most once.",
+    })
+
+
+def _paid_retryable_client(code: str = "renewal_unavailable"):
+    return _raising_client(_paid_error(
+        _unavailable_503(code), token=f"{FIXTURE_MACAROON}:{FIXTURE_PREIMAGE}"
+    ))
+
+
+def _api_with_redeem(result=None, side_effect=None, key: str = FIXTURE_KEY):
+    redeem = AsyncMock(return_value=result, side_effect=side_effect)
+    return SimpleNamespace(is_configured=True, api_key=key, redeem_subscription_renewal=redeem)
+
+
+def _redeem_ok(body: str = _RENEWED) -> dict:
+    return {"success": True, "data": json.loads(body), "httpStatus": 200}
+
+
+def _redeem_problem(status: int, code: str, retry_after: "int | None" = None) -> dict:
+    result = {
+        "success": False,
+        "error": f"fixture-string-server-message for {code}",
+        "httpStatus": status,
+        "errorCode": code,
+    }
+    if retry_after is not None:
+        result["retryAfterSeconds"] = retry_after
+    return result
+
+
+def _pending_files(pending_dir) -> list:
+    return list(pending_dir.glob("*.json")) if pending_dir.exists() else []
+
+
+class TestRetryableAfterPayment:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("code", ["renewal_unavailable", "renewal_contended"])
+    async def test_paid_then_retryable_503_reports_temporary_and_safe_to_retry(self, code, _isolated_pending_dir):
+        text = await _renew(l402_client=_paid_retryable_client(code))
+        result = json.loads(text)
+
+        assert result["success"] is False
+        assert result["errorCode"] == code
+        assert result["statusCode"] == 503
+        assert result["retryable"] is True
+        assert result["retryAfterSeconds"] == 5
+        assert result["credentialSaved"] is True
+        assert result["activation"] == {"paid": True, "amountSats": 25000}
+        assert result["paymentHash"] == _expected_hash()
+        assert "temporary" in result["message"]
+        assert f"Call {TOOL} again" in result["message"]
+        assert "does not pay a new invoice" in result["message"]
+        # Not the paid-but-failed "do not re-run, contact support" shape.
+        assert "warning" not in result
+        assert "Do NOT re-run" not in text
+        assert "Retrying would pay a new invoice" not in text
+        for secret in (FIXTURE_PREIMAGE, FIXTURE_MACAROON, FIXTURE_KEY):
+            assert secret not in text
+        assert len(_pending_files(_isolated_pending_dir)) == 1
+
+    @pytest.mark.asyncio
+    async def test_saved_file_holds_the_credential_not_the_api_key(self, _isolated_pending_dir):
+        import os
+        import stat
+        import sys
+
+        await _renew(l402_client=_paid_retryable_client())
+
+        (path,) = _pending_files(_isolated_pending_dir)
+        saved = path.read_text()
+        assert FIXTURE_MACAROON in saved and FIXTURE_PREIMAGE in saved
+        assert FIXTURE_KEY not in saved
+        if sys.platform != "win32":
+            assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+
+    @pytest.mark.asyncio
+    async def test_next_call_resends_the_same_credential_and_never_pays_again(self, _isolated_pending_dir):
+        client = _paid_retryable_client()
+        await _renew(l402_client=client)
+
+        api = _api_with_redeem(_redeem_ok())
+        budget = _budget_with(ApprovalLevel.AUTO_APPROVE)
+        text = await _renew(l402_client=client, api_client=api, budget_service=budget)
+        result = json.loads(text)
+
+        assert result["success"] is True
+        assert result["resubmitted"] is True
+        assert result["currentPeriodEnd"] == "2026-11-10T00:00:00Z"
+        assert result["activation"] == {"paid": False, "amountSats": 0}
+        assert result["previousPayment"]["amountSats"] == 25000
+        assert "paid nothing" in result["message"]
+        # One paid fetch across both calls; the resend carried that payment's credential.
+        assert client.fetch.await_count == 1
+        api.redeem_subscription_renewal.assert_awaited_once_with(FIXTURE_MACAROON, FIXTURE_PREIMAGE)
+        # A resend spends nothing, so it is not budget-gated or confirmed.
+        budget.check_approval_level.assert_not_called()
+        for secret in (FIXTURE_PREIMAGE, FIXTURE_MACAROON, FIXTURE_KEY):
+            assert secret not in text
+        assert _pending_files(_isolated_pending_dir) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status,code", [
+        (503, "renewal_unavailable"), (503, "renewal_contended"), (500, "internal_error"),
+    ])
+    async def test_resend_still_unavailable_keeps_the_credential_and_stays_retryable(
+        self, status, code, _isolated_pending_dir
+    ):
+        client = _paid_retryable_client()
+        await _renew(l402_client=client)
+
+        text = await _renew(l402_client=client, api_client=_api_with_redeem(_redeem_problem(status, code, 7)))
+        result = json.loads(text)
+
+        assert result["success"] is False
+        assert result["resubmitted"] is True
+        assert result["retryable"] is True
+        assert result["retryAfterSeconds"] == 7
+        assert result["errorCode"] == code
+        assert result["activation"]["paid"] is False
+        assert result["previousPayment"]["paymentHash"] == _expected_hash()
+        assert "Do NOT re-run" not in text
+        assert client.fetch.await_count == 1
+        assert len(_pending_files(_isolated_pending_dir)) == 1
+
+    @pytest.mark.asyncio
+    async def test_resend_transport_failure_keeps_the_credential(self, _isolated_pending_dir):
+        client = _paid_retryable_client()
+        await _renew(l402_client=client)
+
+        api = _api_with_redeem(side_effect=ConnectionError("connection reset"))
+        result = json.loads(await _renew(l402_client=client, api_client=api))
+
+        assert result["success"] is False
+        assert result["retryable"] is True
+        assert client.fetch.await_count == 1
+        assert len(_pending_files(_isolated_pending_dir)) == 1
+
+    @pytest.mark.asyncio
+    async def test_resend_refused_401_clears_the_credential_and_says_contact_support(self, _isolated_pending_dir):
+        client = _paid_retryable_client()
+        await _renew(l402_client=client)
+
+        api = _api_with_redeem(_redeem_problem(401, "invalid_l402_token"))
+        result = json.loads(await _renew(l402_client=client, api_client=api))
+
+        assert result["success"] is False
+        assert result["retryable"] is False
+        assert result["errorCode"] == "invalid_l402_token"
+        assert "support@lightningenable.com" in result["warning"]
+        assert _expected_hash() in result["warning"]
+        assert "new invoice" in result["warning"]
+        assert client.fetch.await_count == 1
+        assert _pending_files(_isolated_pending_dir) == []
+
+    @pytest.mark.asyncio
+    async def test_pending_credential_of_another_api_key_is_not_resent(self):
+        await _renew(l402_client=_paid_retryable_client())
+
+        api = _api_with_redeem(_redeem_ok(), key="fixture-string-other-merchant-key")
+        client = _paid_client()
+        result = json.loads(await _renew(l402_client=client, api_client=api))
+
+        assert result["success"] is True
+        api.redeem_subscription_renewal.assert_not_called()
+        client.fetch.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_credential_cannot_be_saved_falls_back_to_do_not_rerun(self, _isolated_pending_dir):
+        # A FILE where the directory should be: the save fails, so a re-run could not
+        # resend the credential and would pay again. The tool must then say do not re-run.
+        _isolated_pending_dir.parent.mkdir(parents=True, exist_ok=True)
+        _isolated_pending_dir.write_text("fixture-string-not-a-directory")
+
+        text = await _renew(l402_client=_paid_retryable_client())
+        result = json.loads(text)
+
+        assert result["success"] is False
+        assert result["credentialSaved"] is False
+        assert result["retryable"] is False
+        assert result["activation"]["paid"] is True
+        assert "Do NOT re-run" in result["warning"]
+        assert "support@lightningenable.com" in result["warning"]
+        assert FIXTURE_PREIMAGE not in text and FIXTURE_MACAROON not in text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("code", ["renewal_unavailable", "challenge_persist_failed", "upstream_unavailable"])
+    async def test_unpaid_503_transient_reports_retryable_nothing_charged(self, code, _isolated_pending_dir):
+        err = L402Error("Request failed: 503 " + json.dumps({"error": code, "message": "fixture-string-try-again"}))
+        result = json.loads(await _renew(l402_client=_raising_client(err)))
+
+        assert result["success"] is False
+        assert result["errorCode"] == code
+        assert result["retryable"] is True
+        assert result["activation"] == {"paid": False, "amountSats": 0}
+        assert "temporary" in result["hint"]
+        assert "Nothing was charged" in result["hint"]
+        assert "same answer" not in result["hint"]
+        assert _pending_files(_isolated_pending_dir) == []
+
+
+class TestRedeemWire:
+    """LightningEnableApiClient.redeem_subscription_renewal: the wallet-less resend.
+    Parity: the .NET RedeemSubscriptionRenewalTests."""
+
+    @staticmethod
+    def _client(status: int, body: dict, retry_after: "int | None" = None):
+        import os
+        from unittest.mock import patch
+
+        import httpx
+
+        from lightning_enable_mcp.lightning_enable_api import LightningEnableApiClient
+
+        seen: list = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            headers = {"Retry-After": str(retry_after)} if retry_after is not None else {}
+            return httpx.Response(status, json=body, headers=headers)
+
+        env = {"LIGHTNING_ENABLE_API_KEY": FIXTURE_KEY, "LIGHTNING_ENABLE_API_URL": "https://api.example.test"}
+        with patch.dict(os.environ, env, clear=True):
+            client = LightningEnableApiClient()
+        client._client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), headers=dict(client._client.headers)
+        )
+        return client, seen
+
+    @pytest.mark.asyncio
+    async def test_posts_the_l402_credential_and_the_api_key_to_the_renew_route(self):
+        client, seen = self._client(200, {"success": True, "currentPeriodEnd": "2026-11-10T00:00:00Z"})
+
+        result = await client.redeem_subscription_renewal(FIXTURE_MACAROON, FIXTURE_PREIMAGE)
+
+        assert result["success"] is True
+        assert result["data"]["currentPeriodEnd"] == "2026-11-10T00:00:00Z"
+        (request,) = seen
+        assert request.method == "POST"
+        assert str(request.url) == "https://api.example.test/api/merchant/subscription/renew"
+        assert request.headers["Authorization"] == f"L402 {FIXTURE_MACAROON}:{FIXTURE_PREIMAGE}"
+        assert request.headers["X-Api-Key"] == FIXTURE_KEY
+        assert json.loads(request.content) == {}
+
+    @pytest.mark.asyncio
+    async def test_503_renewal_unavailable_returns_the_code_and_retry_after(self):
+        client, seen = self._client(
+            503, {"error": "renewal_unavailable", "message": "nothing was credited"}, retry_after=5
+        )
+
+        result = await client.redeem_subscription_renewal(FIXTURE_MACAROON, FIXTURE_PREIMAGE)
+
+        assert result["success"] is False
+        assert result["httpStatus"] == 503
+        assert result["errorCode"] == "renewal_unavailable"
+        assert result["retryAfterSeconds"] == 5
+        assert FIXTURE_PREIMAGE not in json.dumps(result)
+        assert len(seen) == 1  # one request per call: no retry loop
+
+    @pytest.mark.asyncio
+    async def test_402_is_a_failure_never_a_payment(self):
+        client, seen = self._client(402, {"invoice": "lnbc1fixture", "macaroon": "fixture-string-other"})
+
+        result = await client.redeem_subscription_renewal(FIXTURE_MACAROON, FIXTURE_PREIMAGE)
+
+        assert result["success"] is False
+        assert result["httpStatus"] == 402
+        assert len(seen) == 1

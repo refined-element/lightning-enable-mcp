@@ -5,6 +5,22 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
 
 ## [Unreleased]
 
+### Fixed
+
+- **`renew_lightning_enable_subscription` keeps a paid credential through a temporary 503 (.NET and
+  Python).** When the API answers a paid renewal credential with 503 `renewal_unavailable` (it could
+  not read the renewal price) or `renewal_contended`, nothing was credited and the same credential is
+  credited at most once on a retry. The tool used to report this as paid-but-failed ("do not re-run,
+  contact support"), which left the payment uncredited until support stepped in. It now says
+  `retryable: true` with `retryAfterSeconds`, saves the credential owner-only under
+  `~/.lightning-enable/renewal/`, and the next call resends that credential (no wallet involved, no
+  new invoice, no budget gate) instead of paying again. The credential is removed once the server
+  credits it or refuses it with a 4xx; a 5xx or transport failure keeps it. If it cannot be saved,
+  the old do-not-re-run result is returned. There is still no automatic retry inside a call.
+  Unpaid 503s that mean "try again shortly" (`renewal_unavailable`, `renewal_contended`,
+  `challenge_persist_failed`, `upstream_unavailable`) now also say `retryable: true` and that nothing
+  was charged.
+
 ## [2.6.0] - 2026-12-16
 
 ### Added

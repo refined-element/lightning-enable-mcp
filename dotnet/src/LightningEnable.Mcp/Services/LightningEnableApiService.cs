@@ -107,6 +107,17 @@ public interface ILightningEnableApiService
     /// runs past the server's bound answers <c>pending: true</c> with <c>retryAfterSeconds</c>.
     /// </summary>
     Task<ApiCallResult> VerifyProxyOwnershipAsync(string proxyId, CancellationToken ct);
+
+    // ── Subscription renewal (SubscriptionRenewalController) ────────────────
+
+    /// <summary>
+    /// <c>POST /api/merchant/subscription/renew</c> with <c>Authorization: L402 mac:preimage</c>:
+    /// resends an ALREADY-PAID renewal credential. Never pays anything: this client has no
+    /// wallet, and a 402 here is just a failure. The server credits each payment at most once,
+    /// so a resend after a temporary 503 is safe. The credential is sent, never returned,
+    /// never logged, and never placed in an error message.
+    /// </summary>
+    Task<ApiCallResult> RedeemSubscriptionRenewalAsync(string macaroon, string preimage, CancellationToken ct);
 }
 
 /// <summary>
@@ -467,12 +478,17 @@ public class LightningEnableApiService : ILightningEnableApiService
     public Task<ApiCallResult> VerifyProxyOwnershipAsync(string proxyId, CancellationToken ct)
         => SendAsync(HttpMethod.Post, $"/api/proxy/{Uri.EscapeDataString(proxyId)}/verify", null, ct);
 
+    /// <inheritdoc />
+    public Task<ApiCallResult> RedeemSubscriptionRenewalAsync(string macaroon, string preimage, CancellationToken ct)
+        => SendAsync(HttpMethod.Post, "/api/merchant/subscription/renew", new { }, ct,
+            authorization: $"L402 {macaroon}:{preimage}");
+
     /// <summary>
     /// One producer-setup API call. Never throws at the caller and never carries the API
     /// key: the key rides in a default request header set once in the constructor.
     /// </summary>
     private async Task<ApiCallResult> SendAsync(
-        HttpMethod method, string path, object? body, CancellationToken ct)
+        HttpMethod method, string path, object? body, CancellationToken ct, string? authorization = null)
     {
         if (!IsConfigured)
         {
@@ -484,6 +500,12 @@ public class LightningEnableApiService : ILightningEnableApiService
         {
             request.Content = new StringContent(
                 JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+        }
+        if (!string.IsNullOrEmpty(authorization))
+        {
+            // Per request, never a default header. HttpClient drops Authorization on a
+            // redirect, so the credential does not follow one off this origin.
+            request.Headers.TryAddWithoutValidation("Authorization", authorization);
         }
 
         HttpResponseMessage response;

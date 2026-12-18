@@ -710,12 +710,13 @@ class LightningEnableApiClient:
         *,
         json_body: dict[str, Any] | None = None,
         params: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """One producer-setup API call.
 
         Returns ``{"success": True, "data": {...}, "httpStatus": n}`` or a failure dict
         carrying the API's own error members. The API key rides in a header set once in
-        ``__init__`` and is never part of a result.
+        ``__init__`` and is never part of a result. ``headers`` are per request only.
         """
         if not self.is_configured:
             return {"success": False, "error": PRODUCER_API_KEY_REQUIRED}
@@ -726,6 +727,7 @@ class LightningEnableApiClient:
                 f"{self._base_url}{path}",
                 json=json_body,
                 params=params,
+                headers=headers,
             )
         except httpx.TimeoutException:
             return {
@@ -906,6 +908,22 @@ class LightningEnableApiClient:
         """
         return await self._producer_request(
             "POST", f"/api/proxy/{quote(proxy_id, safe='')}/verify"
+        )
+
+    async def redeem_subscription_renewal(self, macaroon: str, preimage: str) -> dict[str, Any]:
+        """``POST /api/merchant/subscription/renew`` with ``Authorization: L402 mac:preimage``.
+
+        Resends an ALREADY-PAID renewal credential. Never pays anything: this client has
+        no wallet, and a 402 here is just a failure. The server credits each payment at
+        most once, so a resend after a temporary 503 is safe. The credential is sent,
+        never returned, never logged, and never placed in an error message. Parity: the
+        .NET ``ILightningEnableApiService.RedeemSubscriptionRenewalAsync``.
+        """
+        return await self._producer_request(
+            "POST",
+            "/api/merchant/subscription/renew",
+            json_body={},
+            headers={"Authorization": f"L402 {macaroon}:{preimage}"},
         )
 
     @staticmethod

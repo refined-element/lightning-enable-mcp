@@ -247,22 +247,28 @@ public class LightningEnableApiService : ILightningEnableApiService
     {
     }
 
-    /// <summary>Test seam: <paramref name="redeemClient"/> stands in for the no-redirect resend client.</summary>
-    internal LightningEnableApiService(HttpClient httpClient, IBudgetConfigurationService configService, HttpClient redeemClient)
+    /// <summary>
+    /// Test seam: <paramref name="redeemClient"/> stands in for the no-redirect resend client (null =
+    /// the production one); <paramref name="apiKey"/> and <paramref name="apiUrl"/>, when given,
+    /// stand in for the raw <c>LIGHTNING_ENABLE_API_KEY</c> / <c>LIGHTNING_ENABLE_API_URL</c> values,
+    /// so a test never has to set process environment variables.
+    /// </summary>
+    internal LightningEnableApiService(HttpClient httpClient, IBudgetConfigurationService configService, HttpClient? redeemClient,
+        string? apiKey = null, string? apiUrl = null)
     {
         _httpClient = httpClient;
-        _redeemClient = redeemClient;
+        _redeemClient = redeemClient ?? SharedRedeemClient.Value;
         _httpClient.Timeout = TimeSpan.FromSeconds(30);
         _httpClient.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         _httpClient.DefaultRequestHeaders.Add("User-Agent", UserAgent.Value);
 
         // Read API key: env var → config file
-        _apiKey = Environment.GetEnvironmentVariable("LIGHTNING_ENABLE_API_KEY");
+        _apiKey = apiKey ?? Environment.GetEnvironmentVariable("LIGHTNING_ENABLE_API_KEY");
         if (string.IsNullOrEmpty(_apiKey) || _apiKey.StartsWith("${"))
             _apiKey = configService.Configuration?.LightningEnableApiKey;
 
         // Read API URL: env var → default
-        _baseUrl = Environment.GetEnvironmentVariable("LIGHTNING_ENABLE_API_URL")?.TrimEnd('/')
+        _baseUrl = (apiUrl ?? Environment.GetEnvironmentVariable("LIGHTNING_ENABLE_API_URL"))?.TrimEnd('/')
             ?? "https://api.lightningenable.com";
 
         if (!string.IsNullOrEmpty(_apiKey))

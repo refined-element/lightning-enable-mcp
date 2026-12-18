@@ -91,10 +91,21 @@ TRANSIENT_BEFORE_PAYMENT = frozenset({
 DEFAULT_RETRY_AFTER_SECONDS = 5
 _MAX_RETRY_AFTER_SECONDS = 60
 
-# A renewal macaroon lives 7 days. A saved credential older than that (plus a margin, so a
-# credential is never given up early: a late resend only gets a definitive 401) is expired.
-CREDENTIAL_LIFETIME = timedelta(days=7)
+# A saved credential lives until its macaroon's ``expires`` caveat (read by
+# _macaroon_expiry). When none can be read: the server's maximum renewal-token validity (its
+# TokenValiditySeconds is validated to at most 30 days), so the tool never gives up on a
+# credential the server would still take. It is expired an hour after that (a late resend
+# only gets a refusal, while giving up early could strand a creditable payment).
+FALLBACK_LIFETIME = timedelta(days=30)
 _EXPIRY_MARGIN = timedelta(hours=1)
+_ISO_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+# The caveat the API's L402Service mints: "expires = <unix seconds>".
+_EXPIRES_CAVEAT_PREFIX = "expires = "
+_PACKET_LENGTH_SHAPE = re.compile(r"^[0-9a-fA-F]{4}$")
+_UNIX_SECONDS_SHAPE = re.compile(r"^[0-9]{1,19}$")
+_MAX_UNIX_SECONDS = 253402300799  # 9999-12-31T23:59:59Z, the .NET DateTimeOffset maximum
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 # How the API answers a RESEND (Authorization: L402 ...) on /api/merchant/subscription/renew,
 # keyed by (status, error code) exactly as SubscriptionRenewalController and
@@ -103,9 +114,15 @@ _EXPIRY_MARGIN = timedelta(hours=1)
 #   Terminal: this credential can never be credited; the file is removed.
 _RESEND_TERMINAL = frozenset({
     (400, "invalid_authorization"),
-    (401, "invalid_l402_token"),
     (409, "business_plan_contact_support"),
     (409, "not_eligible"),
+})
+#   Refused for now: the API answers 401 invalid_l402_token for an expired or already-used
+#   token, AND when the price owed rose after the token was paid (the account's plan
+#   changed, or an operator raised the fixed price); then the same token is creditable again
+#   once the price owed is back at or below what was paid. The file is kept until it expires.
+_RESEND_REFUSED_FOR_NOW = frozenset({
+    (401, "invalid_l402_token"),
 })
 #   Action required: the credential is still good, but a person must fix something first.
 _RESEND_ACTION_REQUIRED = {
@@ -145,17 +162,79 @@ def _pending_path(api_key: str, renew_url: str) -> Path:
     return _pending_dir() / f"{_pending_stem(api_key, renew_url)}.json"
 
 
-def _pending_candidates(api_key: str, renew_url: str) -> list[Path]:
-    """The primary file, then any credential saved beside a different one, in name order."""
-    primary = _pending_path(api_key, renew_url)
-    candidates = [primary]
-    try:
-        candidates += sorted(
-            p for p in _pending_dir().glob(f"{_pending_stem(api_key, renew_url)}-*.json") if p != primary
-        )
-    except OSError:
-        pass
+def _list_dir(directory: Path) -> list[str]:
+    """The renewal directory's entry names. Raises like os.listdir (test seam)."""
+    return os.listdir(directory)
+
+
+def _pending_candidates(api_key: str, renew_url: str, names: "list[str]") -> list[Path]:
+    """The primary file, then any credential saved beside a different one, in name order,
+    taken from ONE listing of the directory (the caller handled a listing that failed)."""
+    directory = _pending_dir()
+    stem = _pending_stem(api_key, renew_url)
+    candidates = [directory / f"{stem}.json"] if f"{stem}.json" in names else []
+    candidates += [
+        directory / name
+        for name in sorted(n for n in names if n.startswith(f"{stem}-") and n.endswith(".json"))
+    ]
     return candidates
+
+
+def _format_iso(value: datetime) -> str:
+    return value.astimezone(timezone.utc).strftime(_ISO_FORMAT)
+
+
+def _macaroon_expiry(macaroon: "str | None") -> "datetime | None":
+    """Read the ``expires = <unix seconds>`` first-party caveat out of a serialized V1
+    macaroon (the format the API's Macaroons.Net library writes): base64 or base64url,
+    padding optional; then packets of a 4-hex-digit total length, ``key value`` and a
+    newline, walked by length (the binary identifier may contain newline bytes). Several
+    ``expires`` caveats: the earliest. None when the macaroon cannot be decoded, a packet is
+    malformed, an ``expires`` value is not whole seconds in range, or there is none. Never
+    logs or returns any part of the macaroon. Same rules as the .NET MacaroonExpiry."""
+    import base64
+    import binascii
+
+    if not isinstance(macaroon, str) or not macaroon.strip():
+        return None
+    text = macaroon.strip().replace("-", "+").replace("_", "/").rstrip("=")
+    text += "=" * ((4 - len(text) % 4) % 4)
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+
+    earliest: "int | None" = None
+    pos = 0
+    while pos < len(raw):
+        if pos + 4 > len(raw):
+            return None
+        length_text = raw[pos:pos + 4].decode("ascii", errors="replace")
+        if not _PACKET_LENGTH_SHAPE.match(length_text):
+            return None
+        length = int(length_text, 16)
+        # 4 length digits + at least "k " + newline.
+        if length < 7 or pos + length > len(raw) or raw[pos + length - 1] != 0x0A:
+            return None
+        body = raw[pos + 4:pos + length - 1]
+        space = body.find(b" ")
+        if space <= 0:
+            return None
+        if body[:space] == b"cid":
+            value = body[space + 1:].decode("utf-8", errors="replace")
+            if value.startswith(_EXPIRES_CAVEAT_PREFIX):
+                seconds = value[len(_EXPIRES_CAVEAT_PREFIX):]
+                if not _UNIX_SECONDS_SHAPE.match(seconds) or int(seconds) > _MAX_UNIX_SECONDS:
+                    return None
+                earliest = int(seconds) if earliest is None else min(earliest, int(seconds))
+        pos += length
+    return _EPOCH + timedelta(seconds=earliest) if earliest is not None else None
+
+
+def _derive_expiry(macaroon: str, saved_at: datetime) -> datetime:
+    """When the credential stops being accepted: the macaroon's ``expires`` caveat when it
+    carries one, else ``saved_at`` + FALLBACK_LIFETIME."""
+    return _macaroon_expiry(macaroon) or saved_at + FALLBACK_LIFETIME
 
 
 def _parse_saved_at(value: Any) -> "datetime | None":
@@ -174,16 +253,31 @@ def _parse_saved_at(value: Any) -> "datetime | None":
 
 
 def _load_pending(api_key: str, renew_url: str) -> "tuple[str, Any]":
-    """``("absent", None)``, ``("unusable", (path, reason))`` or ``("found", pending)``.
+    """``("absent", None)``, ``("unusable", (path, reason))``,
+    ``("unreadable_dir", (directory, reason))`` or ``("found", pending)``.
 
     A file that exists but cannot be read or does not hold a usable credential is NOT
-    treated as absent: the caller must refuse to pay, because it may hold a payment that
-    has not been credited yet."""
-    for path in _pending_candidates(api_key, renew_url):
-        if not os.path.lexists(path):
-            continue
+    treated as absent, nor is a renewal directory that exists but cannot be listed: the
+    caller must refuse to pay, because either may hold a payment that has not been credited
+    yet. Absent means the directory truly does not exist (or a non-directory sits at its
+    path, which cannot hold a credential), or it was listed and holds no matching file."""
+    directory = _pending_dir()
+    try:
+        names = list(_list_dir(directory))
+    except (FileNotFoundError, NotADirectoryError):
+        return "absent", None
+    except OSError as e:
+        if os.path.isfile(directory):
+            # A regular file where the directory should be: no credential can be inside it.
+            return "absent", None
+        reason = "permission denied" if isinstance(e, PermissionError) else "listing it failed"
+        return "unreadable_dir", (directory, reason)
+
+    for path in _pending_candidates(api_key, renew_url, names):
         try:
             raw = path.read_text(encoding="utf-8")
+        except (FileNotFoundError, NotADirectoryError):
+            continue  # removed between the listing and the read
         except Exception:
             return "unusable", (path, "could not be read")
         try:
@@ -208,6 +302,8 @@ def _load_pending(api_key: str, renew_url: str) -> "tuple[str, Any]":
                 saved_at = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
             except OSError:
                 return "unusable", (path, "could not be read")
+        # Stored when saved; a file from the previous format (no expiresAt) derives it the same way.
+        expires_at = _parse_saved_at(data.get("expiresAt")) or _derive_expiry(macaroon, saved_at)
         return "found", {
             "path": path,
             "macaroon": macaroon,
@@ -215,6 +311,7 @@ def _load_pending(api_key: str, renew_url: str) -> "tuple[str, Any]":
             "paymentHash": hashlib.sha256(bytes.fromhex(preimage)).hexdigest(),
             "paidSats": _int_or_none(data.get("paidSats")) or 0,
             "savedAt": saved_at,
+            "expiresAt": expires_at,
         }
     return "absent", None
 
@@ -254,6 +351,8 @@ def _save_pending(api_key: str, renew_url: str, token: "str | None", paid_sats: 
             other = target
             target = directory / f"{_pending_stem(api_key, renew_url)}-{payment_hash[:16]}.json"
 
+        # Whole seconds, so the stored savedAt and the fallback expiry agree exactly.
+        now = datetime.now(timezone.utc).replace(microsecond=0)
         payload = json.dumps({
             "version": 1,
             "renewUrl": renew_url,
@@ -261,7 +360,8 @@ def _save_pending(api_key: str, renew_url: str, token: "str | None", paid_sats: 
             "preimage": preimage,
             "paymentHash": payment_hash,
             "paidSats": paid_sats,
-            "savedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "savedAt": _format_iso(now),
+            "expiresAt": _format_iso(_derive_expiry(macaroon, now)),
         })
         # A unique temp name per write, created 0600 BEFORE the credential goes in, then
         # renamed into place so a crash never leaves a torn file.
@@ -302,13 +402,15 @@ def _expire_pending(path: Path) -> "Path | None":
         return None
 
 
-def _remaining_hours(saved_at: datetime) -> int:
-    remaining = saved_at + CREDENTIAL_LIFETIME - datetime.now(timezone.utc)
+def _remaining_hours(expires_at: datetime) -> int:
+    """Whole hours left in the credential's life (floored, never negative)."""
+    remaining = expires_at - datetime.now(timezone.utc)
     return max(0, int(remaining.total_seconds() // 3600))
 
 
-def _is_expired(saved_at: datetime) -> bool:
-    return datetime.now(timezone.utc) - saved_at > CREDENTIAL_LIFETIME + _EXPIRY_MARGIN
+def _is_expired(expires_at: datetime, now: "datetime | None" = None) -> bool:
+    """Expired once ``now`` is more than an hour past ``expires_at``."""
+    return (now or datetime.now(timezone.utc)) > expires_at + _EXPIRY_MARGIN
 
 
 def _renew_url() -> str:
@@ -479,14 +581,32 @@ def _unusable_result(path: Path, reason: str) -> str:
     }, indent=2)
 
 
+def _unreadable_dir_result(directory: Path, reason: str) -> str:
+    """The renewal directory exists but cannot be listed: it may hold an uncredited
+    payment's credential this tool cannot see, so refuse to pay."""
+    return json.dumps({
+        "success": False,
+        "retryable": False,
+        "credentialDirectory": str(directory),
+        "activation": dict(_NO_PAYMENT_THIS_CALL),
+        "error": (
+            f"The renewal credential directory {directory} exists but cannot be read ({reason}). "
+            "This call did not pay anything and did not start a new renewal, because that "
+            "directory may hold a saved payment that has not been credited yet, and this tool "
+            "cannot tell. Fix the directory's permissions so your user can list and read it, "
+            f"then call {TOOL_NAME} again; or contact {SUPPORT_EMAIL}."
+        ),
+    }, indent=2)
+
+
 def _expired_result(pending: dict) -> str:
     """A saved credential outlived its macaroon: move it aside, never resend it, never pay
     in this call. The NEXT call renews normally."""
     moved = _expire_pending(pending["path"])
     head = (
         f"A renewal payment saved on this machine ({_sats_phrase(pending['paidSats'])}payment "
-        f"hash {pending['paymentHash']}) was never credited, and its credential is now older "
-        "than its 7-day life, so this tool no longer resends it."
+        f"hash {pending['paymentHash']}) was never credited, and its credential expired at "
+        f"{_format_iso(pending['expiresAt'])}, so this tool no longer resends it."
     )
     if moved is None:
         return json.dumps({
@@ -497,9 +617,12 @@ def _expired_result(pending: dict) -> str:
             "paymentHash": pending["paymentHash"],
             "activation": dict(_NO_PAYMENT_THIS_CALL),
             "error": (
-                f"{head} It could not be moved aside from {pending['path']}. This call paid "
-                f"nothing. Move the file aside yourself, then call {TOOL_NAME} again to renew. "
-                f"Contact {SUPPORT_EMAIL} with the payment hash to have the payment looked at."
+                f"{head} It could not be moved aside, so the file is still at {pending['path']}. "
+                f"This call paid nothing. Until the file is moved, each call to {TOOL_NAME} "
+                "tries again to move it aside and pays nothing; it does not resend it and does "
+                f"not start a new renewal. Move the file aside yourself, then call {TOOL_NAME} "
+                f"again to renew. Contact {SUPPORT_EMAIL} with the payment hash to have the "
+                "payment looked at."
             ),
         }, indent=2)
     return json.dumps({
@@ -521,7 +644,8 @@ def _expired_result(pending: dict) -> str:
 
 
 def _classify_resend(status: int, code: "str | None") -> str:
-    """retryable | action | terminal | unexpected_402 | unrecognized (see the tables above)."""
+    """retryable | action | terminal | refused_for_now | unexpected_402 | unrecognized (see
+    the tables above)."""
     if status == 402:
         return "unexpected_402"
     if 400 <= status < 500:
@@ -529,6 +653,8 @@ def _classify_resend(status: int, code: "str | None") -> str:
             return "retryable"
         if (status, code) in _RESEND_TERMINAL:
             return "terminal"
+        if (status, code) in _RESEND_REFUSED_FOR_NOW:
+            return "refused_for_now"
         if (status, code) in _RESEND_ACTION_REQUIRED:
             return "action"
         return "unrecognized"
@@ -591,9 +717,9 @@ async def _resubmit(
     current_period_end = _str_or_none(data.get("currentPeriodEnd"))
 
     if r.get("success") is True and current_period_end:
-        _delete_pending(pending["path"])
+        credited_removed = _delete_pending(pending["path"])
         server_paid = _int_or_none(data.get("paidSats"))
-        return json.dumps({
+        credited = {
             "success": True,
             "resubmitted": True,
             "receipt_written": None,
@@ -604,19 +730,29 @@ async def _resubmit(
             "planTier": _str_or_none(data.get("planTier")),
             "activation": dict(_NO_PAYMENT_THIS_CALL),
             "previousPayment": previous_payment,
+            "credentialRemoved": credited_removed,
             "message": (
                 "Your earlier renewal payment was credited; the Lightning Enable subscription is "
                 f"paid through {current_period_end}. This call resent that payment's credential "
                 "and paid nothing."
             ),
-        }, indent=2)
+        }
+        if not credited_removed:
+            credited["credentialFile"] = path
+            credited["warning"] = (
+                f"Your renewal WAS credited (paid through {current_period_end}), but the saved "
+                f"credential file at {path} could not be removed. Remove it by hand: until you do, "
+                f"each call to {TOOL_NAME} resends that already-credited credential instead of "
+                "paying for a new renewal."
+            )
+        return json.dumps(credited, indent=2)
 
     error = _safe(str(r.get("error") or f"The renew endpoint answered HTTP {status}."), api_key)
     raw_code = r.get("errorCode") if isinstance(r.get("errorCode"), str) else None
     error_code = raw_code if raw_code and _ERROR_CODE_SHAPE.match(raw_code) else None
     code_part = f" ({error_code})" if error_code else ""
     outcome = _classify_resend(status, raw_code)
-    hours = _remaining_hours(pending["savedAt"])
+    hours = _remaining_hours(pending["expiresAt"])
     base = {
         "success": False,
         "resubmitted": True,
@@ -629,18 +765,31 @@ async def _resubmit(
 
     if outcome == "terminal":
         removed = _delete_pending(pending["path"])
+        head = (
+            f"The renewal payment you already made ({_sats_phrase(pending['paidSats'])}payment "
+            f"hash {pending['paymentHash']}) could not be credited: the server answered HTTP "
+            f"{status}{code_part}."
+        )
+        if removed:
+            warning = (
+                f"{head} The saved credential at {path} was removed, so calling this tool again "
+                "would pay a new invoice. Do not re-run it for this payment; contact "
+                f"{SUPPORT_EMAIL} with the payment hash."
+            )
+        else:
+            warning = (
+                f"{head} The saved credential could not be removed: the file is still at {path}. "
+                f"Until you remove it, each call to {TOOL_NAME} resends that same credential and "
+                "does not pay a new invoice, and will get the same answer. Remove the file "
+                "yourself; after that, calling this tool again would pay a new invoice. Contact "
+                f"{SUPPORT_EMAIL} with the payment hash."
+            )
         return json.dumps({
             **base,
             "retryable": False,
             "credentialRemoved": removed,
             "credentialFile": path,
-            "warning": (
-                f"The renewal payment you already made ({_sats_phrase(pending['paidSats'])}payment "
-                f"hash {pending['paymentHash']}) could not be credited: the server answered HTTP "
-                f"{status}{code_part}. The saved credential at {path} was removed, so calling this "
-                "tool again would pay a new invoice. Do not re-run it for this payment; contact "
-                f"{SUPPORT_EMAIL} with the payment hash."
-            ),
+            "warning": warning,
         }, indent=2)
 
     kept = {**base, "credentialSaved": True, "credentialFile": path, "credentialExpiresInHours": hours}
@@ -657,6 +806,21 @@ async def _resubmit(
             "retryable": False,
             "actionRequired": action,
             "message": _action_message(action, pending, hours),
+        }, indent=2)
+
+    if outcome == "refused_for_now":
+        return json.dumps({
+            **kept,
+            "retryable": False,
+            "message": (
+                f"Lightning Enable refused the saved renewal credential for now (HTTP "
+                f"{status}{code_part}). It may have expired, it may have been credited already, or "
+                "the price owed may have changed since it was paid (for example after a plan "
+                "change or a price increase); in that last case the same credential can be "
+                f"credited later. This call paid nothing. {saved} Contact {SUPPORT_EMAIL} with the "
+                f"payment hash to have it looked at. Calling {TOOL_NAME} again resends this same "
+                f"credential and does not pay a new invoice. {way_out}"
+            ),
         }, indent=2)
 
     if outcome == "unexpected_402":
@@ -862,10 +1026,12 @@ async def _renew(
         # A file that is there but unusable stops the call: it may hold an uncredited
         # payment. An expired one is moved aside; the NEXT call renews (never this one).
         state, pending = _load_pending(api_key, renew_url)
+        if state == "unreadable_dir":
+            return _unreadable_dir_result(*pending)
         if state == "unusable":
             return _unusable_result(*pending)
         if state == "found":
-            if _is_expired(pending["savedAt"]):
+            if _is_expired(pending["expiresAt"]):
                 return _expired_result(pending)
             return await _resubmit(pending, api_client, api_key, renew_url)
 

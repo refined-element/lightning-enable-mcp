@@ -45,22 +45,18 @@ public class RedeemSubscriptionRenewalTests
         public void Reload() { }
     }
 
-    private static LightningEnableApiService Make(Stub stub, string apiUrl = ApiBase)
+    // The key and URL are passed in, never set on the process environment (other tests run
+    // in parallel and read it). The stub stands in for the no-redirect resend client too.
+    private static LightningEnableApiService Make(Stub stub, string apiUrl = ApiBase) =>
+        new(new HttpClient(stub), new StubConfig(), new HttpClient(stub), apiKey: FixtureApiKey, apiUrl: apiUrl);
+
+    [Fact]
+    public void Make_TakesTheKeyAndUrlFromItsParameters_NotTheEnvironment()
     {
-        var previousKey = Environment.GetEnvironmentVariable("LIGHTNING_ENABLE_API_KEY");
-        var previousUrl = Environment.GetEnvironmentVariable("LIGHTNING_ENABLE_API_URL");
-        try
-        {
-            Environment.SetEnvironmentVariable("LIGHTNING_ENABLE_API_KEY", FixtureApiKey);
-            Environment.SetEnvironmentVariable("LIGHTNING_ENABLE_API_URL", apiUrl);
-            // The stub stands in for the dedicated no-redirect resend client too.
-            return new LightningEnableApiService(new HttpClient(stub), new StubConfig(), new HttpClient(stub));
-        }
-        finally
-        {
-            Environment.SetEnvironmentVariable("LIGHTNING_ENABLE_API_KEY", previousKey);
-            Environment.SetEnvironmentVariable("LIGHTNING_ENABLE_API_URL", previousUrl);
-        }
+        var service = Make(new Stub(HttpStatusCode.OK, "{}"), apiUrl: "https://api.example.test/");
+
+        service.ApiKey.Should().Be(FixtureApiKey);
+        service.BaseUrl.Should().Be(ApiBase);
     }
 
     [Fact]
@@ -120,17 +116,8 @@ public class RedeemSubscriptionRenewalTests
             }
         });
 
-        LightningEnableApiService service;
-        var previousKey = Environment.GetEnvironmentVariable("LIGHTNING_ENABLE_API_KEY");
-        try
-        {
-            Environment.SetEnvironmentVariable("LIGHTNING_ENABLE_API_KEY", FixtureApiKey);
-            service = new LightningEnableApiService(new HttpClient(), new StubConfig());
-        }
-        finally
-        {
-            Environment.SetEnvironmentVariable("LIGHTNING_ENABLE_API_KEY", previousKey);
-        }
+        // redeemClient: null = the production no-redirect resend client.
+        var service = new LightningEnableApiService(new HttpClient(), new StubConfig(), redeemClient: null, apiKey: FixtureApiKey);
 
         var result = await service.RedeemSubscriptionRenewalAsync(
             prefix + "api/merchant/subscription/renew", FixtureMacaroon, FixturePreimage, CancellationToken.None);

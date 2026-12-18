@@ -74,9 +74,20 @@ public static class RenewSubscriptionTool
     private static readonly IReadOnlySet<(int Status, string Code)> ResendTerminal = new HashSet<(int, string)>
     {
         (400, "invalid_authorization"),
-        (401, "invalid_l402_token"),
         (409, "business_plan_contact_support"),
         (409, "not_eligible"),
+    };
+
+    /// <summary>
+    /// Refused for now: the server will not credit the credential at the moment, but it may later.
+    /// The API answers 401 <c>invalid_l402_token</c> for an expired or already-used token, AND
+    /// when the price owed rose after the token was paid (the account's plan changed, or an
+    /// operator raised the fixed price); in that case the same token is creditable again once
+    /// the price owed is back at or below what was paid. So the file is kept until it expires.
+    /// </summary>
+    private static readonly IReadOnlySet<(int Status, string Code)> ResendRefusedForNow = new HashSet<(int, string)>
+    {
+        (401, "invalid_l402_token"),
     };
 
     /// <summary>Action required: the credential is still good, but a person must fix something first.</summary>
@@ -90,7 +101,7 @@ public static class RenewSubscriptionTool
             [(401, "Authentication required")] = "check_api_key",
         };
 
-    private enum ResendOutcome { Retryable, ActionRequired, Terminal, Unexpected402, Unrecognized }
+    private enum ResendOutcome { Retryable, ActionRequired, Terminal, RefusedForNow, Unexpected402, Unrecognized }
 
     /// <summary>
     /// Pays the subscription renewal challenge for the configured API key's account.
@@ -155,11 +166,13 @@ public static class RenewSubscriptionTool
             var load = PendingRenewalStore.Load(pendingDir, apiKey, renewUrl);
             if (load.State == PendingLoadState.Unusable)
             {
-                return UnusableResult(load.UnusablePath!, load.UnusableReason!);
+                return load.UnusableIsDirectory
+                    ? UnreadableDirectoryResult(load.UnusablePath!, load.UnusableReason!)
+                    : UnusableResult(load.UnusablePath!, load.UnusableReason!);
             }
             if (load.Pending is { } pending)
             {
-                if (PendingRenewalStore.IsExpired(pending.SavedAt, DateTimeOffset.UtcNow))
+                if (PendingRenewalStore.IsExpired(pending.ExpiresAt, DateTimeOffset.UtcNow))
                 {
                     return ExpiredResult(pending);
                 }
@@ -498,6 +511,23 @@ public static class RenewSubscriptionTool
         }, new JsonSerializerOptions { WriteIndented = true });
 
     /// <summary>
+    /// The renewal directory exists but cannot be listed: it may hold an uncredited payment's
+    /// credential this tool cannot see, so refuse to pay.
+    /// </summary>
+    private static string UnreadableDirectoryResult(string directory, string reason) =>
+        JsonSerializer.Serialize(new
+        {
+            success = false,
+            retryable = false,
+            credentialDirectory = directory,
+            activation = NoPaymentThisCall(),
+            error = $"The renewal credential directory {directory} exists but cannot be read ({reason}). This call did " +
+                    "not pay anything and did not start a new renewal, because that directory may hold a saved payment " +
+                    "that has not been credited yet, and this tool cannot tell. Fix the directory's permissions so your " +
+                    $"user can list and read it, then call {ToolName} again; or contact {SupportEmail}."
+        }, new JsonSerializerOptions { WriteIndented = true });
+
+    /// <summary>
     /// A saved credential outlived its macaroon: move it aside, never resend it, never pay in
     /// this call. The NEXT call renews normally.
     /// </summary>
@@ -505,7 +535,8 @@ public static class RenewSubscriptionTool
     {
         var moved = PendingRenewalStore.MoveAsideExpired(p.FilePath);
         var head = $"A renewal payment saved on this machine ({SatsPhrase(p.PaidSats)}payment hash {p.PaymentHash}) was " +
-                   "never credited, and its credential is now older than its 7-day life, so this tool no longer resends it.";
+                   $"never credited, and its credential expired at {PendingRenewalStore.ExpiryText(p.ExpiresAt)}, so this " +
+                   "tool no longer resends it.";
         if (moved == null)
         {
             return JsonSerializer.Serialize(new
@@ -516,9 +547,10 @@ public static class RenewSubscriptionTool
                 credentialFile = p.FilePath,
                 paymentHash = p.PaymentHash,
                 activation = NoPaymentThisCall(),
-                error = $"{head} It could not be moved aside from {p.FilePath}. This call paid nothing. Move the file aside " +
-                        $"yourself, then call {ToolName} again to renew. Contact {SupportEmail} with the payment hash to " +
-                        "have the payment looked at."
+                error = $"{head} It could not be moved aside, so the file is still at {p.FilePath}. This call paid nothing. " +
+                        $"Until the file is moved, each call to {ToolName} tries again to move it aside and pays nothing; it " +
+                        "does not resend it and does not start a new renewal. Move the file aside yourself, then call " +
+                        $"{ToolName} again to renew. Contact {SupportEmail} with the payment hash to have the payment looked at."
             }, new JsonSerializerOptions { WriteIndented = true });
         }
 
@@ -544,6 +576,7 @@ public static class RenewSubscriptionTool
             // Request timeout, too early, and the three rate limiters on this path.
             if (status is 408 or 425 or 429) return ResendOutcome.Retryable;
             if (code != null && ResendTerminal.Contains((status, code))) return ResendOutcome.Terminal;
+            if (code != null && ResendRefusedForNow.Contains((status, code))) return ResendOutcome.RefusedForNow;
             if (code != null && ResendActionRequired.ContainsKey((status, code))) return ResendOutcome.ActionRequired;
             return ResendOutcome.Unrecognized;
         }
@@ -606,24 +639,34 @@ public static class RenewSubscriptionTool
 
         if (r is { Success: true } && !string.IsNullOrEmpty(currentPeriodEnd))
         {
-            PendingRenewalStore.Delete(pending.FilePath);
+            var creditedRemoved = PendingRenewalStore.Delete(pending.FilePath);
             var alreadyCredited = r.Data?["alreadyCredited"] is JsonValue ac && ac.TryGetValue<bool>(out var b) && b;
             long? serverPaid = r.Data?["paidSats"] is JsonValue ps && ps.TryGetValue<long>(out var n) ? n : null;
-            return JsonSerializer.Serialize(new
+            var credited = new JsonObject
             {
-                success = true,
-                resubmitted = true,
-                receipt_written = (bool?)null,
-                currentPeriodEnd,
-                paidSats = serverPaid ?? pending.PaidSats,
-                paymentHash = NodeString(r.Data, "paymentHash") ?? pending.PaymentHash,
-                alreadyCredited,
-                planTier = NodeString(r.Data, "planTier"),
-                activation = NoPaymentThisCall(),
-                previousPayment,
-                message = $"Your earlier renewal payment was credited; the Lightning Enable subscription is paid through " +
-                          $"{currentPeriodEnd}. This call resent that payment's credential and paid nothing."
-            }, indented);
+                ["success"] = true,
+                ["resubmitted"] = true,
+                ["receipt_written"] = null,
+                ["currentPeriodEnd"] = currentPeriodEnd,
+                ["paidSats"] = serverPaid ?? pending.PaidSats,
+                ["paymentHash"] = NodeString(r.Data, "paymentHash") ?? pending.PaymentHash,
+                ["alreadyCredited"] = alreadyCredited,
+                ["planTier"] = NodeString(r.Data, "planTier"),
+                ["activation"] = JsonSerializer.SerializeToNode(NoPaymentThisCall()),
+                ["previousPayment"] = JsonSerializer.SerializeToNode(previousPayment),
+                ["credentialRemoved"] = creditedRemoved,
+                ["message"] = $"Your earlier renewal payment was credited; the Lightning Enable subscription is paid through " +
+                              $"{currentPeriodEnd}. This call resent that payment's credential and paid nothing.",
+            };
+            if (!creditedRemoved)
+            {
+                credited["credentialFile"] = pending.FilePath;
+                credited["warning"] =
+                    $"Your renewal WAS credited (paid through {currentPeriodEnd}), but the saved credential file at " +
+                    $"{pending.FilePath} could not be removed. Remove it by hand: until you do, each call to {ToolName} " +
+                    "resends that already-credited credential instead of paying for a new renewal.";
+            }
+            return credited.ToJsonString(indented);
         }
 
         var error = CreateAccountTool.Scrub(RedactKey(r?.ErrorMessage ?? $"The renew endpoint answered HTTP {status}.", apiKey));
@@ -631,11 +674,13 @@ public static class RenewSubscriptionTool
         var errorCode = rawCode != null && ErrorCodeShape.IsMatch(rawCode) ? rawCode : null;
         var codePart = errorCode != null ? $" ({errorCode})" : "";
         var outcome = ClassifyResend(status, rawCode);
-        var hours = PendingRenewalStore.RemainingHours(pending.SavedAt, DateTimeOffset.UtcNow);
+        var hours = PendingRenewalStore.RemainingHours(pending.ExpiresAt, DateTimeOffset.UtcNow);
 
         if (outcome == ResendOutcome.Terminal)
         {
             var removed = PendingRenewalStore.Delete(pending.FilePath);
+            var head = $"The renewal payment you already made ({SatsPhrase(pending.PaidSats)}payment hash " +
+                       $"{pending.PaymentHash}) could not be credited: the server answered HTTP {status}{codePart}.";
             return JsonSerializer.Serialize(new
             {
                 success = false,
@@ -648,10 +693,13 @@ public static class RenewSubscriptionTool
                 retryable = false,
                 credentialRemoved = removed,
                 credentialFile = pending.FilePath,
-                warning = $"The renewal payment you already made ({SatsPhrase(pending.PaidSats)}payment hash " +
-                          $"{pending.PaymentHash}) could not be credited: the server answered HTTP {status}{codePart}. The " +
-                          $"saved credential at {pending.FilePath} was removed, so calling this tool again would pay a new " +
-                          $"invoice. Do not re-run it for this payment; contact {SupportEmail} with the payment hash."
+                warning = removed
+                    ? $"{head} The saved credential at {pending.FilePath} was removed, so calling this tool again would pay " +
+                      $"a new invoice. Do not re-run it for this payment; contact {SupportEmail} with the payment hash."
+                    : $"{head} The saved credential could not be removed: the file is still at {pending.FilePath}. Until you " +
+                      $"remove it, each call to {ToolName} resends that same credential and does not pay a new invoice, and " +
+                      "will get the same answer. Remove the file yourself; after that, calling this tool again would pay a " +
+                      $"new invoice. Contact {SupportEmail} with the payment hash."
             }, indented);
         }
 
@@ -668,6 +716,14 @@ public static class RenewSubscriptionTool
             case ResendOutcome.ActionRequired:
                 actionRequired = ResendActionRequired[(status, rawCode!)];
                 message = ActionMessage(actionRequired, pending, hours);
+                break;
+            case ResendOutcome.RefusedForNow:
+                message = $"Lightning Enable refused the saved renewal credential for now (HTTP {status}{codePart}). It may " +
+                          "have expired, it may have been credited already, or the price owed may have changed since it was " +
+                          "paid (for example after a plan change or a price increase); in that last case the same credential " +
+                          $"can be credited later. This call paid nothing. {saved} Contact {SupportEmail} with the payment " +
+                          $"hash to have it looked at. Calling {ToolName} again resends this same credential and does not " +
+                          $"pay a new invoice. {wayOut}";
                 break;
             case ResendOutcome.Unexpected402:
                 message = "Lightning Enable answered the resend with HTTP 402 (payment required), which is unexpected for a " +

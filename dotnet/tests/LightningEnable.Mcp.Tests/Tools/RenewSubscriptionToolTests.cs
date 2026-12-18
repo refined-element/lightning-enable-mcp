@@ -103,11 +103,39 @@ public class RenewSubscriptionToolTests : IDisposable
 
     // ----- API key -----
 
+    // The public entry point has no directory parameter (it is the MCP schema); the store's
+    // async-local seam points it at this test's temp directory instead of the real home.
+    private async Task<string> RenewThroughPublicEntryPoint(IL402HttpClient? l402Client, ILightningEnableApiService? apiService)
+    {
+        PendingRenewalStore.Seams.Value = new PendingRenewalSeams { DefaultDirectory = _pendingDir };
+        try
+        {
+            return await RenewSubscriptionTool.RenewLightningEnableSubscription(l402Client: l402Client, apiService: apiService);
+        }
+        finally
+        {
+            PendingRenewalStore.Seams.Value = null;
+        }
+    }
+
+    [Fact]
+    public void DefaultDirectory_HonoursTheSeam()
+    {
+        PendingRenewalStore.Seams.Value = new PendingRenewalSeams { DefaultDirectory = _pendingDir };
+        try
+        {
+            PendingRenewalStore.DefaultDirectory().Should().Be(_pendingDir);
+        }
+        finally
+        {
+            PendingRenewalStore.Seams.Value = null;
+        }
+    }
+
     [Fact]
     public async Task Renew_NoApiService_ReturnsKeyRequiredError_PointingAtCreateAccount_DoesNotFetch()
     {
-        var result = await RenewSubscriptionTool.RenewLightningEnableSubscription(
-            l402Client: _l402ClientMock.Object, apiService: null);
+        var result = await RenewThroughPublicEntryPoint(_l402ClientMock.Object, apiService: null);
 
         var json = JsonDocument.Parse(result).RootElement;
         json.GetProperty("success").GetBoolean().Should().BeFalse();
@@ -138,12 +166,24 @@ public class RenewSubscriptionToolTests : IDisposable
     [Fact]
     public async Task Renew_NoClient_ReturnsError()
     {
-        var result = await RenewSubscriptionTool.RenewLightningEnableSubscription(
-            l402Client: null, apiService: _apiServiceMock.Object);
+        var result = await RenewThroughPublicEntryPoint(l402Client: null, apiService: _apiServiceMock.Object);
 
         var json = JsonDocument.Parse(result).RootElement;
         json.GetProperty("success").GetBoolean().Should().BeFalse();
         json.GetProperty("error").GetString().Should().Contain("No wallet configured");
+    }
+
+    [Fact]
+    public async Task Renew_PublicEntryPoint_ReadsTheSeamDirectory_NotTheHomeDirectory()
+    {
+        // A credential saved in the seam directory is found through the public entry point,
+        // which proves it looked there and not under the real ~/.lightning-enable.
+        SeedPending();
+        SetupRedeem(RedeemOk());
+
+        var result = await RenewThroughPublicEntryPoint(l402Client: null, apiService: _apiServiceMock.Object);
+
+        JsonDocument.Parse(result).RootElement.GetProperty("resubmitted").GetBoolean().Should().BeTrue();
     }
 
     // ----- Budget gating -----
@@ -787,8 +827,13 @@ public class RenewSubscriptionToolTests : IDisposable
         PendingFiles().Should().ContainSingle();
     }
 
+    /// <summary>
+    /// 401 invalid_l402_token is not always permanent: the API also answers it when the price
+    /// owed rose after the token was paid (a plan change, an operator raising the fixed price),
+    /// and the same token is creditable again later. The credential is kept until it expires.
+    /// </summary>
     [Fact]
-    public async Task Renew_ResendRefused401_ClearsTheCredential_SaysContactSupport_DoesNotPay()
+    public async Task Renew_ResendRefused401InvalidToken_KeepsTheCredential_NotAutoRetryable_SaysWhy()
     {
         SetupPaidRetryable503();
         await Renew();
@@ -799,12 +844,29 @@ public class RenewSubscriptionToolTests : IDisposable
         var json = JsonDocument.Parse(result).RootElement;
         json.GetProperty("success").GetBoolean().Should().BeFalse();
         json.GetProperty("retryable").GetBoolean().Should().BeFalse();
+        json.TryGetProperty("retryAfterSeconds", out _).Should().BeFalse("not auto-retryable");
         json.GetProperty("errorCode").GetString().Should().Be("invalid_l402_token");
-        json.GetProperty("warning").GetString().Should().Contain("support@lightningenable.com")
-            .And.Contain(ExpectedPaymentHash())
-            .And.Contain("new invoice");
+        json.GetProperty("credentialSaved").GetBoolean().Should().BeTrue();
+        json.TryGetProperty("credentialRemoved", out _).Should().BeFalse();
+        var path = PendingFiles().Single();
+        json.GetProperty("credentialFile").GetString().Should().Be(path);
+        json.GetProperty("credentialExpiresInHours").ValueKind.Should().Be(JsonValueKind.Number);
+        json.GetProperty("activation").GetProperty("paid").GetBoolean().Should().BeFalse();
+        json.GetProperty("message").GetString().Should()
+            .Contain("refused").And.Contain("for now")
+            .And.Contain("expired").And.Contain("credited already").And.Contain("price owed")
+            .And.Contain(ExpectedPaymentHash()).And.Contain("support@lightningenable.com")
+            .And.Contain(path).And.Contain("does not pay a new invoice").And.Contain("move");
+        result.Should().NotContain("was removed");
+        result.Should().NotContain(FixturePreimage).And.NotContain(FixtureMacaroon).And.NotContain(FixtureApiKey);
+
+        // Calling again resends the same credential; it never pays.
+        var again = await Renew();
+        JsonDocument.Parse(again).RootElement.GetProperty("resubmitted").GetBoolean().Should().BeTrue();
+        _apiServiceMock.Verify(a => a.RedeemSubscriptionRenewalAsync(
+            DefaultRenewUrl, FixtureMacaroon, FixturePreimage, It.IsAny<CancellationToken>()), Times.Exactly(2));
         VerifyFetchedTimes(Times.Once());
-        PendingFiles().Should().BeEmpty();
+        PendingFiles().Should().ContainSingle();
     }
 
     [Fact]
@@ -941,7 +1003,6 @@ public class RenewSubscriptionToolTests : IDisposable
 
     [Theory]
     [InlineData(400, "invalid_authorization")]
-    [InlineData(401, "invalid_l402_token")]
     [InlineData(409, "business_plan_contact_support")]
     [InlineData(409, "not_eligible")]
     public async Task Resend_TerminalCode_RemovesTheFile_SaysContactSupport(int status, string code)
@@ -955,9 +1016,142 @@ public class RenewSubscriptionToolTests : IDisposable
         var file = json.GetProperty("credentialFile").GetString()!;
         file.Should().EndWith(".json");
         json.GetProperty("warning").GetString().Should()
-            .Contain("support@lightningenable.com").And.Contain(ExpectedPaymentHash()).And.Contain(file);
+            .Contain("support@lightningenable.com").And.Contain(ExpectedPaymentHash()).And.Contain(file)
+            .And.Contain("was removed");
         VerifyFetchedTimes(Times.Once());
         PendingFiles().Should().BeEmpty();
+    }
+
+    // ----- A failed delete or move is reported as such, never as "removed" -----
+
+    private async Task<string> WithSeams(PendingRenewalSeams seams, Func<Task<string>> call)
+    {
+        PendingRenewalStore.Seams.Value = seams;
+        try
+        {
+            return await call();
+        }
+        finally
+        {
+            PendingRenewalStore.Seams.Value = null;
+        }
+    }
+
+    [Fact]
+    public async Task Resend_TerminalCode_DeleteFails_SaysTheFileIsStillThere_AndTheNextCallResendsIt()
+    {
+        SetupPaidRetryable503();
+        await Renew();
+        var path = PendingFiles().Single();
+        SetupRedeem(RedeemProblem(400, "invalid_authorization"));
+
+        var result = await WithSeams(new PendingRenewalSeams { Delete = _ => false }, () => Renew());
+
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("retryable").GetBoolean().Should().BeFalse();
+        json.GetProperty("credentialRemoved").GetBoolean().Should().BeFalse();
+        json.GetProperty("credentialFile").GetString().Should().Be(path);
+        json.GetProperty("warning").GetString().Should()
+            .Contain("could not be removed").And.Contain("still").And.Contain(path)
+            .And.Contain("resends").And.Contain("does not pay")
+            .And.Contain(ExpectedPaymentHash()).And.Contain("support@lightningenable.com")
+            .And.NotContain("was removed");
+        File.Exists(path).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task Resend_Credited_DeleteFails_SaysItWasCredited_AndTheFileMustBeRemovedByHand()
+    {
+        SetupPaidRetryable503();
+        await Renew();
+        var path = PendingFiles().Single();
+        SetupRedeem(RedeemOk());
+
+        var result = await WithSeams(new PendingRenewalSeams { Delete = _ => false }, () => Renew());
+
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("success").GetBoolean().Should().BeTrue();
+        json.GetProperty("currentPeriodEnd").GetString().Should().Be("2026-11-10T00:00:00Z");
+        json.GetProperty("credentialRemoved").GetBoolean().Should().BeFalse();
+        json.GetProperty("credentialFile").GetString().Should().Be(path);
+        json.GetProperty("warning").GetString().Should()
+            .Contain("WAS credited").And.Contain(path).And.Contain("by hand");
+    }
+
+    [Fact]
+    public async Task Resend_Credited_DeleteSucceeds_ReportsRemoved_NoWarning()
+    {
+        SetupPaidRetryable503();
+        await Renew();
+        SetupRedeem(RedeemOk());
+
+        var json = JsonDocument.Parse(await Renew()).RootElement;
+
+        json.GetProperty("credentialRemoved").GetBoolean().Should().BeTrue();
+        json.TryGetProperty("warning", out _).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task ExpiredCredential_MoveFails_SaysTheFileIsStillThere_AndNamesIt()
+    {
+        var path = SeedPending(macaroon: PendingRenewalStoreTests.MacaroonWithExpiry(
+            DateTimeOffset.UtcNow.AddDays(-2).ToUnixTimeSeconds()));
+
+        var result = await WithSeams(new PendingRenewalSeams { MoveAsideExpired = _ => null }, () => Renew());
+
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("credentialExpired").GetBoolean().Should().BeTrue();
+        json.GetProperty("credentialFile").GetString().Should().Be(path);
+        json.GetProperty("error").GetString().Should()
+            .Contain("could not be moved aside").And.Contain("still at " + path).And.Contain("pays nothing");
+        File.Exists(path).Should().BeTrue();
+        VerifyNeverFetched();
+    }
+
+    // ----- A renewal directory that cannot be read is never "absent" -----
+
+    [Fact]
+    public async Task PendingDirectoryCannotBeListed_RefusesToPay_NamesTheDirectory()
+    {
+        SetupSuccessfulFetch();
+
+        var result = await WithSeams(
+            new PendingRenewalSeams { ListDirectory = _ => throw new UnauthorizedAccessException("fixture denied") },
+            () => Renew(withBudget: true));
+
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("success").GetBoolean().Should().BeFalse();
+        json.GetProperty("retryable").GetBoolean().Should().BeFalse();
+        json.GetProperty("activation").GetProperty("paid").GetBoolean().Should().BeFalse();
+        json.GetProperty("credentialDirectory").GetString().Should().Be(_pendingDir);
+        json.GetProperty("error").GetString().Should()
+            .Contain(_pendingDir).And.Contain("cannot be read").And.Contain("did not pay");
+        VerifyNeverFetched();
+        _budgetServiceMock.Verify(b => b.CheckApprovalLevelAsync(It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task PendingDirectoryWithNoPermissions_RefusesToPay_OnPosix()
+    {
+        if (OperatingSystem.IsWindows()) return; // POSIX modes only; the seam test above covers Windows
+        Directory.CreateDirectory(_pendingDir);
+        File.SetUnixFileMode(_pendingDir, UnixFileMode.None);
+        try
+        {
+            try { _ = Directory.EnumerateFileSystemEntries(_pendingDir).ToArray(); return; } // root: modes not enforced
+            catch (UnauthorizedAccessException) { }
+            SetupSuccessfulFetch();
+
+            var json = JsonDocument.Parse(await Renew()).RootElement;
+
+            json.GetProperty("success").GetBoolean().Should().BeFalse();
+            json.GetProperty("credentialDirectory").GetString().Should().Be(_pendingDir);
+            VerifyNeverFetched();
+        }
+        finally
+        {
+            File.SetUnixFileMode(_pendingDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
     }
 
     [Theory]
@@ -1023,7 +1217,11 @@ public class RenewSubscriptionToolTests : IDisposable
 
     // ----- A file that exists but cannot be used is never treated as absent (review S2) -----
 
-    private string SeedPending(DateTimeOffset? savedAt = null, string preimage = FixturePreimage, string? path = null)
+    private static string Iso(DateTimeOffset t) => t.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
+
+    // No expiresAt = a file in the previous format (the expiry is derived on load).
+    private string SeedPending(DateTimeOffset? savedAt = null, string preimage = FixturePreimage, string? path = null,
+        string macaroon = FixtureMacaroon, DateTimeOffset? expiresAt = null)
     {
         Directory.CreateDirectory(_pendingDir);
         path ??= PendingFileFor();
@@ -1031,12 +1229,13 @@ public class RenewSubscriptionToolTests : IDisposable
         {
             ["version"] = 1,
             ["renewUrl"] = DefaultRenewUrl,
-            ["macaroon"] = FixtureMacaroon,
+            ["macaroon"] = macaroon,
             ["preimage"] = preimage,
             ["paymentHash"] = PendingRenewalStore.PaymentHashOf(preimage),
             ["paidSats"] = 25_000,
-            ["savedAt"] = (savedAt ?? DateTimeOffset.UtcNow).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture),
+            ["savedAt"] = Iso(savedAt ?? DateTimeOffset.UtcNow),
         };
+        if (expiresAt != null) o["expiresAt"] = Iso(expiresAt.Value);
         File.WriteAllText(path, o.ToJsonString());
         return path;
     }
@@ -1181,7 +1380,9 @@ public class RenewSubscriptionToolTests : IDisposable
     [Fact]
     public async Task ExpiredCredential_IsMovedAside_NotResent_NothingPaid_NextCallRenews()
     {
-        var path = SeedPending(savedAt: DateTimeOffset.UtcNow.AddDays(-8));
+        var expired = DateTimeOffset.UtcNow.AddHours(-2);
+        var path = SeedPending(savedAt: DateTimeOffset.UtcNow.AddDays(-8),
+            macaroon: PendingRenewalStoreTests.MacaroonWithExpiry(expired.ToUnixTimeSeconds()));
         SetupSuccessfulFetch();
         SetupRedeem(RedeemOk());
 
@@ -1212,7 +1413,8 @@ public class RenewSubscriptionToolTests : IDisposable
     [Fact]
     public async Task CredentialInsideItsLife_IsStillResent_WithTimeLeft()
     {
-        SeedPending(savedAt: DateTimeOffset.UtcNow.AddDays(-6));
+        SeedPending(savedAt: DateTimeOffset.UtcNow.AddDays(-6), macaroon: PendingRenewalStoreTests.MacaroonWithExpiry(
+            DateTimeOffset.UtcNow.AddHours(23).AddMinutes(30).ToUnixTimeSeconds()));
         SetupRedeem(RedeemProblem(503, "renewal_unavailable", 5));
 
         var result = await Renew();
@@ -1221,6 +1423,93 @@ public class RenewSubscriptionToolTests : IDisposable
         json.GetProperty("retryable").GetBoolean().Should().BeTrue();
         json.GetProperty("credentialExpiresInHours").GetInt32().Should().Be(23);
         json.GetProperty("message").GetString().Should().Contain("about 23 hours").And.Contain("own risk");
+        VerifyNeverFetched();
+    }
+
+    // ----- The credential's life comes from the credential (its macaroon's expires caveat) -----
+
+    [Fact]
+    public async Task Save_StoresTheExpiryReadFromTheMacaroon()
+    {
+        var expires = DateTimeOffset.UtcNow.AddDays(20);
+        var macaroon = PendingRenewalStoreTests.MacaroonWithExpiry(expires.ToUnixTimeSeconds());
+        SetupFetch(L402FetchResult.Failed(
+            "https://x/api/merchant/subscription/renew", Unavailable503("renewal_unavailable"), 503,
+            paidAmountSats: 25_000, l402Token: $"{macaroon}:{FixturePreimage}", protocol: "L402"));
+
+        var result = await Renew();
+
+        JsonDocument.Parse(result).RootElement.GetProperty("credentialSaved").GetBoolean().Should().BeTrue();
+        var saved = JsonNode.Parse(File.ReadAllText(PendingFiles().Single()))!;
+        saved["expiresAt"]!.GetValue<string>().Should().Be(Iso(DateTimeOffset.FromUnixTimeSeconds(expires.ToUnixTimeSeconds())));
+        result.Should().NotContain(macaroon);
+    }
+
+    [Fact]
+    public async Task Save_MacaroonWithoutExpiry_StoresTheThirtyDayFallback()
+    {
+        SetupPaidRetryable503();
+        var before = DateTimeOffset.UtcNow;
+
+        await Renew();
+
+        var saved = JsonNode.Parse(File.ReadAllText(PendingFiles().Single()))!;
+        var savedAt = DateTimeOffset.Parse(saved["savedAt"]!.GetValue<string>(), CultureInfo.InvariantCulture);
+        var expiresAt = DateTimeOffset.Parse(saved["expiresAt"]!.GetValue<string>(), CultureInfo.InvariantCulture);
+        (expiresAt - savedAt).Should().Be(TimeSpan.FromDays(30));
+        savedAt.Should().BeCloseTo(before, TimeSpan.FromMinutes(1));
+    }
+
+    [Fact]
+    public async Task CredentialWithALongTokenLife_PastSevenDays_IsStillResent()
+    {
+        // The server's token validity is configurable up to 30 days: a 25-day-old credential
+        // whose macaroon is good for 30 must be resent, never moved aside beside a new payment.
+        SeedPending(savedAt: DateTimeOffset.UtcNow.AddDays(-25), macaroon: PendingRenewalStoreTests.MacaroonWithExpiry(
+            DateTimeOffset.UtcNow.AddDays(5).ToUnixTimeSeconds()));
+        SetupRedeem(RedeemOk());
+
+        var json = JsonDocument.Parse(await Renew()).RootElement;
+
+        json.GetProperty("success").GetBoolean().Should().BeTrue();
+        json.GetProperty("resubmitted").GetBoolean().Should().BeTrue();
+        VerifyNeverFetched();
+    }
+
+    [Fact]
+    public async Task OldFormatFile_UnreadableExpiry_FallsBackToThirtyDays_NotSeven()
+    {
+        SeedPending(savedAt: DateTimeOffset.UtcNow.AddDays(-8).AddMinutes(30));
+        SetupRedeem(RedeemProblem(503, "renewal_unavailable", 5));
+
+        var json = JsonDocument.Parse(await Renew()).RootElement;
+
+        json.GetProperty("resubmitted").GetBoolean().Should().BeTrue();
+        json.GetProperty("credentialExpiresInHours").GetInt32().Should().Be(22 * 24);
+        VerifyNeverFetched();
+    }
+
+    [Fact]
+    public async Task OldFormatFile_UnreadableExpiry_PastThirtyDaysAndAnHour_IsExpired()
+    {
+        SeedPending(savedAt: DateTimeOffset.UtcNow.AddDays(-30).AddHours(-2));
+
+        var json = JsonDocument.Parse(await Renew()).RootElement;
+
+        json.GetProperty("credentialExpired").GetBoolean().Should().BeTrue();
+        VerifyNeverFetched();
+    }
+
+    [Fact]
+    public async Task StoredExpiry_IsUsed_WhenPresent()
+    {
+        var expiresAt = DateTimeOffset.UtcNow.AddHours(-2);
+        SeedPending(savedAt: DateTimeOffset.UtcNow.AddDays(-1), expiresAt: expiresAt);
+
+        var json = JsonDocument.Parse(await Renew()).RootElement;
+
+        json.GetProperty("credentialExpired").GetBoolean().Should().BeTrue();
+        json.GetProperty("warning").GetString().Should().Contain(Iso(expiresAt)).And.NotContain("7-day");
         VerifyNeverFetched();
     }
 }

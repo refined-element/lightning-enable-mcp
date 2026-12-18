@@ -755,21 +755,44 @@ class TestRetryableAfterPayment:
         assert len(_pending_files(_isolated_pending_dir)) == 1
 
     @pytest.mark.asyncio
-    async def test_resend_refused_401_clears_the_credential_and_says_contact_support(self, _isolated_pending_dir):
+    async def test_resend_refused_401_invalid_token_keeps_the_credential_not_auto_retryable(
+        self, _isolated_pending_dir
+    ):
+        # 401 invalid_l402_token is not always permanent: the API also answers it when the
+        # price owed rose after the token was paid (a plan change, an operator raising the
+        # fixed price), and the same token is creditable again later. Kept until it expires.
         client = _paid_retryable_client()
         await _renew(l402_client=client)
 
         api = _api_with_redeem(_redeem_problem(401, "invalid_l402_token"))
-        result = json.loads(await _renew(l402_client=client, api_client=api))
+        text = await _renew(l402_client=client, api_client=api)
+        result = json.loads(text)
 
         assert result["success"] is False
         assert result["retryable"] is False
+        assert "retryAfterSeconds" not in result
         assert result["errorCode"] == "invalid_l402_token"
-        assert "support@lightningenable.com" in result["warning"]
-        assert _expected_hash() in result["warning"]
-        assert "new invoice" in result["warning"]
+        assert result["credentialSaved"] is True
+        assert "credentialRemoved" not in result
+        (path,) = _pending_files(_isolated_pending_dir)
+        assert result["credentialFile"] == str(path)
+        assert isinstance(result["credentialExpiresInHours"], int)
+        assert result["activation"] == {"paid": False, "amountSats": 0}
+        message = result["message"]
+        for needle in ("refused", "for now", "expired", "credited already", "price owed", _expected_hash(),
+                       "support@lightningenable.com", str(path), "does not pay a new invoice", "move"):
+            assert needle in message
+        assert "was removed" not in text
+        for secret in (FIXTURE_PREIMAGE, FIXTURE_MACAROON, FIXTURE_KEY):
+            assert secret not in text
+
+        # Calling again resends the same credential; it never pays.
+        again = json.loads(await _renew(l402_client=client, api_client=api))
+        assert again["resubmitted"] is True
+        assert api.redeem_subscription_renewal.await_count == 2
+        api.redeem_subscription_renewal.assert_awaited_with(DEFAULT_RENEW_URL, FIXTURE_MACAROON, FIXTURE_PREIMAGE)
         assert client.fetch.await_count == 1
-        assert _pending_files(_isolated_pending_dir) == []
+        assert len(_pending_files(_isolated_pending_dir)) == 1
 
     @pytest.mark.asyncio
     async def test_pending_credential_of_another_api_key_is_not_resent(self):
@@ -1008,7 +1031,6 @@ class TestResendMapping:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("status,code", [
         (400, "invalid_authorization"),
-        (401, "invalid_l402_token"),
         (409, "business_plan_contact_support"),
         (409, "not_eligible"),
     ])
@@ -1025,10 +1047,66 @@ class TestResendMapping:
         assert "support@lightningenable.com" in result["warning"]
         assert _expected_hash() in result["warning"]
         assert result["credentialFile"] in result["warning"]
+        assert "was removed" in result["warning"]
         assert result["credentialFile"].endswith(".json")
         assert client.fetch.await_count == 1
         assert before == []  # sanity: nothing seeded before the first call
         assert _pending_files(_isolated_pending_dir) == []
+
+    # A failed delete or move is reported as such, never as "removed".
+
+    @pytest.mark.asyncio
+    async def test_terminal_code_delete_fails_says_the_file_is_still_there(self, _isolated_pending_dir, monkeypatch):
+        from lightning_enable_mcp.tools import renew_subscription as mod
+
+        client = _paid_retryable_client()
+        await _renew(l402_client=client)
+        (path,) = _pending_files(_isolated_pending_dir)
+        monkeypatch.setattr(mod, "_delete_pending", lambda p: False)
+
+        api = _api_with_redeem(_redeem_problem(400, "invalid_authorization"))
+        result = json.loads(await _renew(l402_client=client, api_client=api))
+
+        assert result["retryable"] is False
+        assert result["credentialRemoved"] is False
+        assert result["credentialFile"] == str(path)
+        warning = result["warning"]
+        for needle in ("could not be removed", "still", str(path), "resends", "does not pay", _expected_hash(),
+                       "support@lightningenable.com"):
+            assert needle in warning
+        assert "was removed" not in warning
+        assert path.exists()
+
+    @pytest.mark.asyncio
+    async def test_credited_but_delete_fails_says_it_was_credited_and_to_remove_by_hand(
+        self, _isolated_pending_dir, monkeypatch
+    ):
+        from lightning_enable_mcp.tools import renew_subscription as mod
+
+        client = _paid_retryable_client()
+        await _renew(l402_client=client)
+        (path,) = _pending_files(_isolated_pending_dir)
+        monkeypatch.setattr(mod, "_delete_pending", lambda p: False)
+
+        result = json.loads(await _renew(l402_client=client, api_client=_api_with_redeem(_redeem_ok())))
+
+        assert result["success"] is True
+        assert result["currentPeriodEnd"] == "2026-11-10T00:00:00Z"
+        assert result["credentialRemoved"] is False
+        assert result["credentialFile"] == str(path)
+        assert "WAS credited" in result["warning"]
+        assert str(path) in result["warning"]
+        assert "by hand" in result["warning"]
+
+    @pytest.mark.asyncio
+    async def test_credited_and_deleted_reports_removed_without_a_warning(self, _isolated_pending_dir):
+        client = _paid_retryable_client()
+        await _renew(l402_client=client)
+
+        result = json.loads(await _renew(l402_client=client, api_client=_api_with_redeem(_redeem_ok())))
+
+        assert result["credentialRemoved"] is True
+        assert "warning" not in result
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("status,code", [
@@ -1126,21 +1204,63 @@ def _seed_pending(
     preimage: str = FIXTURE_PREIMAGE,
     path=None,
     url: str = DEFAULT_RENEW_URL,
+    macaroon: str = FIXTURE_MACAROON,
+    expires_at: "str | None" = None,
 ):
+    """No ``expires_at`` = a file in the previous format (the expiry is derived on load)."""
     from datetime import datetime, timezone
 
     path = path or _pending_path_for(url=url)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({
+    data = {
         "version": 1,
         "renewUrl": url,
-        "macaroon": FIXTURE_MACAROON,
+        "macaroon": macaroon,
         "preimage": preimage,
         "paymentHash": hashlib.sha256(bytes.fromhex(preimage)).hexdigest(),
         "paidSats": 25000,
         "savedAt": saved_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }))
+    }
+    if expires_at is not None:
+        data["expiresAt"] = expires_at
+    path.write_text(json.dumps(data))
     return path
+
+
+def _build_macaroon(extra_caveats: "list[str]", url_safe: bool = True) -> str:
+    """A V1 macaroon in the layout the API's Macaroons.Net library serializes: packets of a
+    4-hex-digit length, "key value", and a newline, base64url without padding. Built at run
+    time from fixture values (0x0a bytes inside the identifier prove the parser goes by
+    length, not by newline). Same builder as the .NET PendingRenewalStoreTests.BuildMacaroon."""
+    import base64
+
+    out = bytearray()
+
+    def packet(key: str, value: bytes) -> None:
+        length = 4 + len(key) + 1 + len(value) + 1
+        out.extend(f"{length:04x}{key} ".encode("ascii"))
+        out.extend(value)
+        out.extend(b"\n")
+
+    packet("location", b"https://api.example.test")
+    packet("identifier", bytes([0, 0, 0x0A, 1, 2, 3, 0x0A, 4, 5, 6, 7, 8]))
+    packet("cid", b"services = fixture:0")
+    for caveat in extra_caveats:
+        packet("cid", caveat.encode("utf-8"))
+    packet("signature", bytes(32))
+    if url_safe:
+        return base64.urlsafe_b64encode(bytes(out)).decode("ascii").rstrip("=")
+    return base64.b64encode(bytes(out)).decode("ascii")
+
+
+def _macaroon_with_expiry(*expires: int) -> str:
+    return _build_macaroon([f"expires = {e}" for e in expires])
+
+
+def _unix_in(**delta) -> int:
+    from datetime import datetime, timedelta, timezone
+
+    return int((datetime.now(timezone.utc) + timedelta(**delta)).timestamp())
 
 
 class TestUnusablePendingFile:
@@ -1275,7 +1395,7 @@ def _iso_ago(**delta) -> str:
 class TestExpiredCredential:
     @pytest.mark.asyncio
     async def test_expired_credential_is_moved_aside_not_resent_and_nothing_is_paid(self, _isolated_pending_dir):
-        path = _seed_pending(saved_at=_iso_ago(days=8))
+        path = _seed_pending(saved_at=_iso_ago(days=8), macaroon=_macaroon_with_expiry(_unix_in(hours=-2)))
         client = _paid_client()
         api = _api_with_redeem(_redeem_ok())
 
@@ -1306,7 +1426,7 @@ class TestExpiredCredential:
 
     @pytest.mark.asyncio
     async def test_a_credential_inside_its_life_is_still_resent_with_time_left(self, _isolated_pending_dir):
-        _seed_pending(saved_at=_iso_ago(days=6))
+        _seed_pending(saved_at=_iso_ago(days=6), macaroon=_macaroon_with_expiry(_unix_in(hours=23, minutes=30)))
         api = _api_with_redeem(_redeem_problem(503, "renewal_unavailable", 5))
 
         result = json.loads(await _renew(l402_client=_paid_client(), api_client=api))
@@ -1316,3 +1436,249 @@ class TestExpiredCredential:
         assert result["credentialExpiresInHours"] == 23
         assert "about 23 hours" in result["message"]
         assert "own risk" in result["message"]
+
+    @pytest.mark.asyncio
+    async def test_move_aside_fails_says_the_file_is_still_there(self, _isolated_pending_dir, monkeypatch):
+        from lightning_enable_mcp.tools import renew_subscription as mod
+
+        path = _seed_pending(macaroon=_macaroon_with_expiry(_unix_in(days=-2)))
+        monkeypatch.setattr(mod, "_expire_pending", lambda p: None)
+        client = _paid_client()
+
+        result = json.loads(await _renew(l402_client=client))
+
+        assert result["credentialExpired"] is True
+        assert result["credentialFile"] == str(path)
+        assert "could not be moved aside" in result["error"]
+        assert f"still at {path}" in result["error"]
+        assert "pays nothing" in result["error"]
+        assert path.exists()
+        client.fetch.assert_not_called()
+
+
+# ── The credential's life comes from the credential (its macaroon's expires caveat) ─
+
+
+class TestMacaroonExpiry:
+    def test_reads_the_expires_caveat_base64url(self):
+        from lightning_enable_mcp.tools import renew_subscription as mod
+
+        assert mod._macaroon_expiry(_macaroon_with_expiry(1_800_000_000)) == _utc(1_800_000_000)
+
+    def test_reads_the_expires_caveat_standard_base64_with_padding(self):
+        from lightning_enable_mcp.tools import renew_subscription as mod
+
+        assert mod._macaroon_expiry(_build_macaroon(["expires = 1800000000"], url_safe=False)) == _utc(1_800_000_000)
+
+    def test_several_expires_caveats_the_earliest_wins(self):
+        from lightning_enable_mcp.tools import renew_subscription as mod
+
+        assert mod._macaroon_expiry(_macaroon_with_expiry(1_900_000_000, 1_800_000_000)) == _utc(1_800_000_000)
+
+    @pytest.mark.parametrize("macaroon", ["fixture-string-macaroon", "", "!!!not-base64!!!"])
+    def test_not_a_macaroon_is_none(self, macaroon):
+        from lightning_enable_mcp.tools import renew_subscription as mod
+
+        assert mod._macaroon_expiry(macaroon) is None
+
+    @pytest.mark.parametrize("caveat", ["expires = soon", "expires = -5", "expires = 99999999999999999999"])
+    def test_malformed_expires_value_is_none(self, caveat):
+        from lightning_enable_mcp.tools import renew_subscription as mod
+
+        assert mod._macaroon_expiry(_build_macaroon([caveat])) is None
+
+    def test_no_expires_caveat_is_none(self):
+        from lightning_enable_mcp.tools import renew_subscription as mod
+
+        assert mod._macaroon_expiry(_macaroon_with_expiry()) is None
+
+    def test_no_readable_expiry_falls_back_to_thirty_days_after_saving(self):
+        from datetime import datetime, timedelta, timezone
+
+        from lightning_enable_mcp.tools import renew_subscription as mod
+
+        saved_at = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        assert mod._derive_expiry("fixture-string-macaroon", saved_at) == saved_at + timedelta(days=30)
+        assert mod._derive_expiry(_macaroon_with_expiry(1_800_000_000), saved_at) == _utc(1_800_000_000)
+
+    def test_expired_only_after_the_expiry_plus_an_hour(self):
+        from datetime import datetime, timedelta, timezone
+
+        from lightning_enable_mcp.tools import renew_subscription as mod
+
+        expires_at = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        assert mod._is_expired(expires_at, now=expires_at + timedelta(minutes=59)) is False
+        assert mod._is_expired(expires_at, now=expires_at + timedelta(minutes=61)) is True
+
+
+def _utc(unix: int):
+    from datetime import datetime, timezone
+
+    return datetime.fromtimestamp(unix, tz=timezone.utc)
+
+
+class TestCredentialLife:
+    @pytest.mark.asyncio
+    async def test_save_stores_the_expiry_read_from_the_macaroon(self, _isolated_pending_dir):
+        expires = _unix_in(days=20)
+        macaroon = _macaroon_with_expiry(expires)
+        client = _raising_client(_paid_error(_unavailable_503(), token=f"{macaroon}:{FIXTURE_PREIMAGE}"))
+
+        text = await _renew(l402_client=client)
+
+        assert json.loads(text)["credentialSaved"] is True
+        (path,) = _pending_files(_isolated_pending_dir)
+        assert json.loads(path.read_text())["expiresAt"] == _utc(expires).strftime("%Y-%m-%dT%H:%M:%SZ")
+        assert macaroon not in text
+
+    @pytest.mark.asyncio
+    async def test_save_without_an_expiry_stores_the_thirty_day_fallback(self, _isolated_pending_dir):
+        from datetime import datetime, timedelta
+
+        await _renew(l402_client=_paid_retryable_client())
+
+        (path,) = _pending_files(_isolated_pending_dir)
+        saved = json.loads(path.read_text())
+        saved_at = datetime.strptime(saved["savedAt"], "%Y-%m-%dT%H:%M:%SZ")
+        expires_at = datetime.strptime(saved["expiresAt"], "%Y-%m-%dT%H:%M:%SZ")
+        assert expires_at - saved_at == timedelta(days=30)
+
+    @pytest.mark.asyncio
+    async def test_a_long_token_life_past_seven_days_is_still_resent(self, _isolated_pending_dir):
+        # The server's token validity is configurable up to 30 days: a 25-day-old credential
+        # whose macaroon is good for 30 must be resent, never moved aside beside a new payment.
+        _seed_pending(saved_at=_iso_ago(days=25), macaroon=_macaroon_with_expiry(_unix_in(days=5)))
+        api = _api_with_redeem(_redeem_ok())
+        client = _paid_client()
+
+        result = json.loads(await _renew(l402_client=client, api_client=api))
+
+        assert result["success"] is True
+        assert result["resubmitted"] is True
+        client.fetch.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_old_format_unreadable_expiry_falls_back_to_thirty_days_not_seven(self, _isolated_pending_dir):
+        _seed_pending(saved_at=_iso_ago(days=8, minutes=-30))
+        api = _api_with_redeem(_redeem_problem(503, "renewal_unavailable", 5))
+
+        result = json.loads(await _renew(l402_client=_paid_client(), api_client=api))
+
+        assert result["resubmitted"] is True
+        assert result["credentialExpiresInHours"] == 22 * 24
+
+    @pytest.mark.asyncio
+    async def test_old_format_unreadable_expiry_past_thirty_days_and_an_hour_is_expired(self, _isolated_pending_dir):
+        _seed_pending(saved_at=_iso_ago(days=30, hours=2))
+        client = _paid_client()
+
+        result = json.loads(await _renew(l402_client=client))
+
+        assert result["credentialExpired"] is True
+        client.fetch.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_stored_expiry_is_used_when_present(self, _isolated_pending_dir):
+        expires_at = _iso_ago(hours=2)
+        _seed_pending(saved_at=_iso_ago(days=1), expires_at=expires_at)
+        client = _paid_client()
+
+        result = json.loads(await _renew(l402_client=client))
+
+        assert result["credentialExpired"] is True
+        assert expires_at in result["warning"]
+        assert "7-day" not in result["warning"]
+        client.fetch.assert_not_called()
+
+
+# ── A renewal directory that cannot be read is never "absent" ───────────────────
+
+
+class TestUnreadableDirectory:
+    def test_listing_denied_is_unusable_and_names_the_directory(self, _isolated_pending_dir, monkeypatch):
+        from lightning_enable_mcp.tools import renew_subscription as mod
+
+        def denied(directory):
+            raise PermissionError("fixture denied")
+
+        monkeypatch.setattr(mod, "_list_dir", denied)
+        state, detail = mod._load_pending(FIXTURE_KEY, DEFAULT_RENEW_URL)
+
+        assert state == "unreadable_dir"
+        assert detail[0] == _isolated_pending_dir
+        assert "permission" in detail[1]
+
+    def test_listing_fails_with_an_os_error_is_unusable(self, _isolated_pending_dir, monkeypatch):
+        from lightning_enable_mcp.tools import renew_subscription as mod
+
+        def broken(directory):
+            raise OSError("fixture io failure")
+
+        monkeypatch.setattr(mod, "_list_dir", broken)
+        state, detail = mod._load_pending(FIXTURE_KEY, DEFAULT_RENEW_URL)
+
+        assert state == "unreadable_dir"
+        assert detail[0] == _isolated_pending_dir
+
+    def test_a_directory_that_does_not_exist_is_absent(self, _isolated_pending_dir, monkeypatch):
+        from lightning_enable_mcp.tools import renew_subscription as mod
+
+        assert mod._load_pending(FIXTURE_KEY, DEFAULT_RENEW_URL) == ("absent", None)
+
+        def missing(directory):
+            raise FileNotFoundError("fixture missing")
+
+        monkeypatch.setattr(mod, "_list_dir", missing)
+        assert mod._load_pending(FIXTURE_KEY, DEFAULT_RENEW_URL) == ("absent", None)
+
+    def test_a_readable_directory_with_no_matching_files_is_absent(self, _isolated_pending_dir):
+        from lightning_enable_mcp.tools import renew_subscription as mod
+
+        _isolated_pending_dir.mkdir(parents=True)
+        (_isolated_pending_dir / "renew-0000000000000000.json").write_text("fixture-string-other-key-file")
+
+        assert mod._load_pending(FIXTURE_KEY, DEFAULT_RENEW_URL) == ("absent", None)
+
+    @pytest.mark.asyncio
+    async def test_tool_refuses_to_pay_and_names_the_directory(self, _isolated_pending_dir, monkeypatch):
+        from lightning_enable_mcp.tools import renew_subscription as mod
+
+        def denied(directory):
+            raise PermissionError("fixture denied")
+
+        monkeypatch.setattr(mod, "_list_dir", denied)
+        client = _paid_client()
+        budget = _budget_with(ApprovalLevel.AUTO_APPROVE)
+
+        result = json.loads(await _renew(l402_client=client, budget_service=budget))
+
+        assert result["success"] is False
+        assert result["retryable"] is False
+        assert result["activation"] == {"paid": False, "amountSats": 0}
+        assert result["credentialDirectory"] == str(_isolated_pending_dir)
+        assert str(_isolated_pending_dir) in result["error"]
+        assert "cannot be read" in result["error"]
+        assert "did not pay" in result["error"]
+        client.fetch.assert_not_called()
+        budget.check_approval_level.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_directory_with_no_permissions_refuses_to_pay_on_posix(self, _isolated_pending_dir):
+        import os
+        import sys
+
+        if sys.platform == "win32":
+            pytest.skip("POSIX permissions; the injected-failure tests above cover Windows")
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            pytest.skip("root ignores directory modes")
+        _isolated_pending_dir.mkdir(parents=True)
+        os.chmod(_isolated_pending_dir, 0o000)
+        try:
+            client = _paid_client()
+            result = json.loads(await _renew(l402_client=client))
+
+            assert result["success"] is False
+            assert result["credentialDirectory"] == str(_isolated_pending_dir)
+            client.fetch.assert_not_called()
+        finally:
+            os.chmod(_isolated_pending_dir, 0o700)

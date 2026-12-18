@@ -5,6 +5,8 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
 
 ## [Unreleased]
 
+## [2.6.1] - 2026-12-17
+
 ### Fixed
 
 - **`renew_lightning_enable_subscription` keeps a paid credential through a temporary 503 (.NET and

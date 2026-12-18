@@ -107,6 +107,20 @@ public interface ILightningEnableApiService
     /// runs past the server's bound answers <c>pending: true</c> with <c>retryAfterSeconds</c>.
     /// </summary>
     Task<ApiCallResult> VerifyProxyOwnershipAsync(string proxyId, CancellationToken ct);
+
+    // ── Subscription renewal (SubscriptionRenewalController) ────────────────
+
+    /// <summary>
+    /// <c>POST {renewUrl}</c> with <c>Authorization: L402 mac:preimage</c>: resends an
+    /// ALREADY-PAID renewal credential to <paramref name="renewUrl"/>, the exact URL it was paid at
+    /// and saved for (the tool normalizes it once, so a resend never drifts to another base).
+    /// Never pays anything: this client has no wallet, and a 402 here is just a failure.
+    /// Redirects are NOT followed (a 3xx comes back as a failure with its status), so the
+    /// credential never leaves that URL and a redirect can never turn into a mint. The server
+    /// credits each payment at most once, so a resend after a temporary 503 is safe. The
+    /// credential is sent, never returned, never logged, and never placed in an error message.
+    /// </summary>
+    Task<ApiCallResult> RedeemSubscriptionRenewalAsync(string renewUrl, string macaroon, string preimage, CancellationToken ct);
 }
 
 /// <summary>
@@ -203,24 +217,58 @@ public class LightningEnableApiService : ILightningEnableApiService
         PropertyNameCaseInsensitive = true
     };
 
+    private const string RenewPath = "/api/merchant/subscription/renew";
+
+    // The renewal resend's own client: redirects are NOT followed. HttpClient's redirect handler
+    // would replay the POST to the target and drop Authorization, so the server would see a
+    // challenge request (a mint) instead of the paid credential. Kept apart from the shared
+    // typed client so no other call changes behaviour. One per process, like a handler from
+    // IHttpClientFactory, with a bounded connection lifetime so DNS changes are picked up.
+    private static readonly Lazy<HttpClient> SharedRedeemClient = new(() =>
+    {
+        var client = new HttpClient(CreateRedeemHandler()) { Timeout = TimeSpan.FromSeconds(30) };
+        client.DefaultRequestHeaders.Add("User-Agent", UserAgent.Value);
+        return client;
+    });
+
+    internal static SocketsHttpHandler CreateRedeemHandler() => new()
+    {
+        AllowAutoRedirect = false,
+        PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+    };
+
     private readonly HttpClient _httpClient;
+    private readonly HttpClient _redeemClient;
     private readonly string? _apiKey;
     private readonly string _baseUrl;
 
     public LightningEnableApiService(HttpClient httpClient, IBudgetConfigurationService configService)
+        : this(httpClient, configService, SharedRedeemClient.Value)
+    {
+    }
+
+    /// <summary>
+    /// Test seam: <paramref name="redeemClient"/> stands in for the no-redirect resend client (null =
+    /// the production one); <paramref name="apiKey"/> and <paramref name="apiUrl"/>, when given,
+    /// stand in for the raw <c>LIGHTNING_ENABLE_API_KEY</c> / <c>LIGHTNING_ENABLE_API_URL</c> values,
+    /// so a test never has to set process environment variables.
+    /// </summary>
+    internal LightningEnableApiService(HttpClient httpClient, IBudgetConfigurationService configService, HttpClient? redeemClient,
+        string? apiKey = null, string? apiUrl = null)
     {
         _httpClient = httpClient;
+        _redeemClient = redeemClient ?? SharedRedeemClient.Value;
         _httpClient.Timeout = TimeSpan.FromSeconds(30);
         _httpClient.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         _httpClient.DefaultRequestHeaders.Add("User-Agent", UserAgent.Value);
 
         // Read API key: env var → config file
-        _apiKey = Environment.GetEnvironmentVariable("LIGHTNING_ENABLE_API_KEY");
+        _apiKey = apiKey ?? Environment.GetEnvironmentVariable("LIGHTNING_ENABLE_API_KEY");
         if (string.IsNullOrEmpty(_apiKey) || _apiKey.StartsWith("${"))
             _apiKey = configService.Configuration?.LightningEnableApiKey;
 
         // Read API URL: env var → default
-        _baseUrl = Environment.GetEnvironmentVariable("LIGHTNING_ENABLE_API_URL")?.TrimEnd('/')
+        _baseUrl = (apiUrl ?? Environment.GetEnvironmentVariable("LIGHTNING_ENABLE_API_URL"))?.TrimEnd('/')
             ?? "https://api.lightningenable.com";
 
         if (!string.IsNullOrEmpty(_apiKey))
@@ -467,30 +515,59 @@ public class LightningEnableApiService : ILightningEnableApiService
     public Task<ApiCallResult> VerifyProxyOwnershipAsync(string proxyId, CancellationToken ct)
         => SendAsync(HttpMethod.Post, $"/api/proxy/{Uri.EscapeDataString(proxyId)}/verify", null, ct);
 
+    /// <inheritdoc />
+    public Task<ApiCallResult> RedeemSubscriptionRenewalAsync(string renewUrl, string macaroon, string preimage, CancellationToken ct)
+    {
+        if (!Uri.TryCreate(renewUrl, UriKind.Absolute, out var uri)
+            || (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp))
+        {
+            return Task.FromResult(ApiCallResult.Failed("The renew URL is not an absolute http(s) URL."));
+        }
+
+        return SendCoreAsync(_redeemClient, HttpMethod.Post, renewUrl, RenewPath, new { }, ct, request =>
+        {
+            // Per request, never a default header: the resend client is shared across services
+            // and carries only the User-Agent.
+            request.Headers.TryAddWithoutValidation("Authorization", $"L402 {macaroon}:{preimage}");
+            request.Headers.TryAddWithoutValidation("X-Api-Key", _apiKey);
+            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        });
+    }
+
     /// <summary>
     /// One producer-setup API call. Never throws at the caller and never carries the API
     /// key: the key rides in a default request header set once in the constructor.
     /// </summary>
-    private async Task<ApiCallResult> SendAsync(
-        HttpMethod method, string path, object? body, CancellationToken ct)
+    private Task<ApiCallResult> SendAsync(HttpMethod method, string path, object? body, CancellationToken ct)
+        => SendCoreAsync(_httpClient, method, $"{_baseUrl}{path}", path, body, ct, configure: null);
+
+    /// <summary>
+    /// Sends one request on <paramref name="client"/> to <paramref name="url"/>; error text names
+    /// only <paramref name="path"/>. A 2xx is a success; anything else (a 3xx included, which the
+    /// resend client does not follow) is a failure carrying the API's own error members.
+    /// </summary>
+    private async Task<ApiCallResult> SendCoreAsync(
+        HttpClient client, HttpMethod method, string url, string path, object? body, CancellationToken ct,
+        Action<HttpRequestMessage>? configure)
     {
         if (!IsConfigured)
         {
             return ApiCallResult.Failed(ProducerApiKeyRequired);
         }
 
-        using var request = new HttpRequestMessage(method, $"{_baseUrl}{path}");
+        using var request = new HttpRequestMessage(method, url);
         if (body is not null)
         {
             request.Content = new StringContent(
                 JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
         }
+        configure?.Invoke(request);
 
         HttpResponseMessage response;
         string responseBody;
         try
         {
-            response = await _httpClient.SendAsync(request, ct);
+            response = await client.SendAsync(request, ct);
             responseBody = await response.Content.ReadAsStringAsync(ct);
         }
         catch (TaskCanceledException) when (!ct.IsCancellationRequested)

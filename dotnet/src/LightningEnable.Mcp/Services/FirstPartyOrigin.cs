@@ -11,9 +11,18 @@ public static class FirstPartyOrigin
     public const string DefaultApiBaseUrl = "https://api.lightningenable.com";
 
     /// <summary>The configured API base URL with no trailing slash.</summary>
-    public static string ResolveApiBaseUrl()
+    public static string ResolveApiBaseUrl() =>
+        NormalizeApiBaseUrl(Environment.GetEnvironmentVariable("LIGHTNING_ENABLE_API_URL"));
+
+    /// <summary>
+    /// The one normalization of a raw <c>LIGHTNING_ENABLE_API_URL</c> value: whitespace trimmed,
+    /// trailing slashes trimmed, and blank or an unexpanded <c>${...}</c> placeholder means the
+    /// production default. The Python port's <c>_renew_url()</c> does the same, so both ports
+    /// compute the same renew URL (and the same pending-renewal file name).
+    /// </summary>
+    public static string NormalizeApiBaseUrl(string? raw)
     {
-        var baseUrl = Environment.GetEnvironmentVariable("LIGHTNING_ENABLE_API_URL")?.Trim().TrimEnd('/');
+        var baseUrl = raw?.Trim().TrimEnd('/');
         if (string.IsNullOrEmpty(baseUrl) || baseUrl.StartsWith("${", StringComparison.Ordinal))
             baseUrl = DefaultApiBaseUrl;
         return baseUrl;

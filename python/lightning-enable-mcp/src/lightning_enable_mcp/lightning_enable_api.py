@@ -908,6 +908,59 @@ class LightningEnableApiClient:
             "POST", f"/api/proxy/{quote(proxy_id, safe='')}/verify"
         )
 
+    async def redeem_subscription_renewal(
+        self, renew_url: str, macaroon: str, preimage: str
+    ) -> dict[str, Any]:
+        """``POST {renew_url}`` with ``Authorization: L402 mac:preimage``.
+
+        Resends an ALREADY-PAID renewal credential to ``renew_url``: the exact URL the
+        credential was paid at and saved for (the tool normalizes it once, so a resend
+        never drifts to a different base than the payment). Never pays anything: this
+        client has no wallet, and a 402 here is just a failure. Redirects are NOT followed
+        (a 3xx comes back as a failure with its status), so the credential never leaves
+        that URL. The server credits each payment at most once, so a resend after a
+        temporary 503 is safe. The credential is sent, never returned, never logged, and
+        never placed in an error message. Parity: the .NET
+        ``ILightningEnableApiService.RedeemSubscriptionRenewalAsync``.
+        """
+        if not self.is_configured:
+            return {"success": False, "error": PRODUCER_API_KEY_REQUIRED}
+        if not isinstance(renew_url, str) or not renew_url.startswith(("https://", "http://")):
+            return {"success": False, "error": "The renew URL is not an absolute http(s) URL."}
+
+        try:
+            response = await self._client.request(
+                "POST",
+                renew_url,
+                json={},
+                headers={"Authorization": f"L402 {macaroon}:{preimage}"},
+                follow_redirects=False,
+            )
+        except httpx.TimeoutException:
+            return {"success": False, "error": "Request timed out calling POST /api/merchant/subscription/renew"}
+        except httpx.HTTPError as e:
+            return {
+                "success": False,
+                "error": f"HTTP error calling POST /api/merchant/subscription/renew: {e}",
+            }
+
+        data = self._safe_json(response)
+        retry_after = self._retry_after_seconds(response)
+        if response.status_code >= 300:
+            failure: dict[str, Any] = {"success": False, **self._problem_error(response, data)}
+            if retry_after is not None:
+                failure["retryAfterSeconds"] = retry_after
+            return failure
+
+        result: dict[str, Any] = {
+            "success": True,
+            "data": data if isinstance(data, dict) else {},
+            "httpStatus": response.status_code,
+        }
+        if retry_after is not None:
+            result["retryAfterSeconds"] = retry_after
+        return result
+
     @staticmethod
     def _problem_error(response: httpx.Response, data: Any) -> dict[str, Any]:
         """The API's own error members, as an agent-readable dict.

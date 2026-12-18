@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -62,6 +63,35 @@ public static class RenewSubscriptionTool
     internal const int DefaultRetryAfterSeconds = 5;
     private const int MaxRetryAfterSeconds = 60;
 
+    private const string SupportEmail = "support@lightningenable.com";
+
+    // How the API answers a RESEND (Authorization: L402 ...) on /api/merchant/subscription/renew,
+    // keyed by (status, error code) exactly as SubscriptionRenewalController and
+    // ApiKeyAuthenticationMiddleware send them. Decided by the code, never the status alone: an
+    // unrecognised 4xx keeps the credential (fail safe). Same tables as the Python port.
+
+    /// <summary>Terminal: this credential can never be credited; the file is removed.</summary>
+    private static readonly IReadOnlySet<(int Status, string Code)> ResendTerminal = new HashSet<(int, string)>
+    {
+        (400, "invalid_authorization"),
+        (401, "invalid_l402_token"),
+        (409, "business_plan_contact_support"),
+        (409, "not_eligible"),
+    };
+
+    /// <summary>Action required: the credential is still good, but a person must fix something first.</summary>
+    private static readonly IReadOnlyDictionary<(int Status, string Code), string> ResendActionRequired =
+        new Dictionary<(int, string), string>
+        {
+            [(409, "stripe_subscription_active")] = "cancel_card_subscription",
+            [(403, "account_disabled")] = "contact_support",
+            [(401, "Invalid API key")] = "check_api_key",
+            [(401, "API key required")] = "check_api_key",
+            [(401, "Authentication required")] = "check_api_key",
+        };
+
+    private enum ResendOutcome { Retryable, ActionRequired, Terminal, Unexpected402, Unrecognized }
+
     /// <summary>
     /// Pays the subscription renewal challenge for the configured API key's account.
     /// </summary>
@@ -92,7 +122,8 @@ public static class RenewSubscriptionTool
         IBudgetService? budgetService,
         ILightningEnableApiService? apiService,
         string? pendingDirectory,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? apiUrlOverride = null)
     {
         // Captured once, before anything can fail, so every error path below — including the
         // catch — can redact it. Never logged, never serialized.
@@ -114,15 +145,25 @@ public static class RenewSubscriptionTool
                 });
             }
 
-            var renewUrl = BuildRenewUrl();
+            var renewUrl = BuildRenewUrl(apiUrlOverride);
             var pendingDir = pendingDirectory ?? PendingRenewalStore.DefaultDirectory();
 
             // A paid credential the server could not credit yet (temporary 503): resend THAT,
             // never a new invoice. No wallet is involved, so no budget gate or confirmation.
-            var pending = PendingRenewalStore.Load(pendingDir, apiKey, renewUrl);
-            if (pending != null)
+            // A file that is there but unusable stops the call: it may hold an uncredited
+            // payment. An expired one is moved aside; the NEXT call renews (never this one).
+            var load = PendingRenewalStore.Load(pendingDir, apiKey, renewUrl);
+            if (load.State == PendingLoadState.Unusable)
             {
-                return await ResubmitAsync(pending, apiService, apiKey, pendingDir, renewUrl, cancellationToken);
+                return UnusableResult(load.UnusablePath!, load.UnusableReason!);
+            }
+            if (load.Pending is { } pending)
+            {
+                if (PendingRenewalStore.IsExpired(pending.SavedAt, DateTimeOffset.UtcNow))
+                {
+                    return ExpiredResult(pending);
+                }
+                return await ResubmitAsync(pending, apiService, apiKey, renewUrl, cancellationToken);
             }
 
             if (l402Client == null)
@@ -150,12 +191,12 @@ public static class RenewSubscriptionTool
                     ConfirmationTitle = "SUBSCRIPTION RENEWAL CONFIRMATION REQUIRED",
                     ConfirmationDescription = "Lightning Enable subscription renewal",
                     ConfirmationSummary = approval =>
-                        $"{ToolName} — up to {approval.AmountUsd:C} ({maxSats:N0} sats)",
+                        $"{ToolName} — up to {Usd(approval.AmountUsd)} ({Sats(maxSats)} sats)",
                     HowToConfirm = "Ask the human operator for the confirmation code, then call " +
                                    $"{ToolName}(confirmationNonce=\"<code-from-human>\") with the same maxSats.",
                     ElicitationMessage = approval =>
                         "Lightning Enable Subscription Renewal\n\n" +
-                        $"Price: up to {approval.AmountUsd:C} ({approval.AmountSats:N0} sats)\n\n" +
+                        $"Price: up to {Usd(approval.AmountUsd)} ({Sats(approval.AmountSats)} sats)\n\n" +
                         "Authorize this renewal payment?"
                 },
                 confirmationNonce, server, budgetService, cancellationToken);
@@ -201,11 +242,12 @@ public static class RenewSubscriptionTool
                     if (!paidRedirect && fetch.StatusCode == 503 && errorCode != null
                         && RetryableAfterPayment.Contains(errorCode))
                     {
-                        credentialSaved = TrySavePending(pendingDir, apiKey, renewUrl, fetch.L402Token, fetch.PaidAmountSats);
-                        if (credentialSaved == true)
+                        var saved = TrySavePending(pendingDir, apiKey, renewUrl, fetch.L402Token, fetch.PaidAmountSats);
+                        credentialSaved = saved != null;
+                        if (saved != null)
                         {
                             return PaidRetryableResult(scrubbedError, errorCode, fetch.PaidAmountSats,
-                                receiptScope.ReceiptWritten ?? false, paymentHash);
+                                receiptScope.ReceiptWritten ?? false, paymentHash, saved);
                         }
                     }
 
@@ -374,52 +416,179 @@ public static class RenewSubscriptionTool
         }
     }
 
-    /// <summary>Saves an L402 <c>macaroon:preimage</c> credential; false when it is not one or cannot be saved.</summary>
-    private static bool TrySavePending(string directory, string apiKey, string renewUrl, string? token, long paidSats)
+    /// <summary>Saves an L402 <c>macaroon:preimage</c> credential; null when it is not one or cannot be saved.</summary>
+    private static PendingSave? TrySavePending(string directory, string apiKey, string renewUrl, string? token, long paidSats)
     {
-        if (string.IsNullOrEmpty(token)) return false;
+        if (string.IsNullOrEmpty(token)) return null;
         var split = token.LastIndexOf(':');
-        if (split <= 0) return false;
+        if (split <= 0) return null;
         return PendingRenewalStore.TrySave(directory, apiKey, renewUrl, token[..split], token[(split + 1)..], paidSats);
     }
 
+    // Culture-invariant number text, so both ports (and every machine) produce the same message.
+    private static string Sats(long n) => n.ToString("N0", CultureInfo.InvariantCulture);
+    private static string Usd(decimal amount) => "$" + amount.ToString("0.00", CultureInfo.InvariantCulture);
+
+    private static string SatsPhrase(long paidSats) => paidSats > 0 ? $"{Sats(paidSats)} sats, " : "";
+
+    private static string ExpiryPhrase(int hours) =>
+        hours < 1 ? "less than an hour" : hours == 1 ? "about 1 hour" : $"about {hours.ToString(CultureInfo.InvariantCulture)} hours";
+
+    private static string SavedSentence(PendingRenewal p) =>
+        $"Your renewal payment ({SatsPhrase(p.PaidSats)}payment hash {p.PaymentHash}) is saved at {p.FilePath}.";
+
+    private static string WayOutSentence(PendingRenewal p, int hours) =>
+        $"The saved credential stays usable for {ExpiryPhrase(hours)}. If you would rather start over, you can move " +
+        $"{p.FilePath} aside and call {ToolName} again to pay for a new renewal, at your own risk: that pays a new " +
+        "invoice while this payment may still be uncredited.";
+
     private static string PaidRetryableResult(
-        string error, string errorCode, long paidSats, bool receiptWritten, string? paymentHash) =>
+        string error, string errorCode, long paidSats, bool receiptWritten, string? paymentHash, PendingSave saved)
+    {
+        var message =
+            (paidSats > 0 ? $"The renewal payment of {Sats(paidSats)} sats went through" : "The renewal payment went through") +
+            ", but Lightning Enable could not credit it right now. This is temporary: nothing was credited yet " +
+            $"and your payment is safe. Call {ToolName} again in about {DefaultRetryAfterSeconds} seconds: it " +
+            "resends this same paid credential and does not pay a new invoice. The server credits a payment at most once. " +
+            $"The paid credential is saved at {saved.FilePath}.";
+        if (saved.OtherFilePath != null)
+        {
+            message += $" Another saved renewal credential already exists at {saved.OtherFilePath}; it was kept, not " +
+                       "overwritten, and each saved credential is resent in turn.";
+        }
+
+        var result = new JsonObject
+        {
+            ["success"] = false,
+            ["error"] = error,
+            ["errorCode"] = errorCode,
+            ["statusCode"] = 503,
+            ["retryable"] = true,
+            ["retryAfterSeconds"] = DefaultRetryAfterSeconds,
+            ["credentialSaved"] = true,
+            ["credentialFile"] = saved.FilePath,
+            ["receipt_written"] = receiptWritten,
+            ["paymentHash"] = paymentHash,
+            ["activation"] = JsonSerializer.SerializeToNode(PaidActivation(paidSats)),
+            ["message"] = message,
+            ["hint"] = "Temporary server condition after payment. Wait retryAfterSeconds, then call this tool once more; it " +
+                       "resends the saved credential and does not pay again.",
+        };
+        if (saved.OtherFilePath != null)
+        {
+            result["otherCredentialFile"] = saved.OtherFilePath;
+        }
+        return result.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+    }
+
+    private static object NoPaymentThisCall() => new { paid = false, amountSats = 0 };
+
+    /// <summary>A pending-credential file exists but cannot be used: refuse to pay.</summary>
+    private static string UnusableResult(string path, string reason) =>
         JsonSerializer.Serialize(new
         {
             success = false,
-            error,
-            errorCode,
-            statusCode = 503,
-            retryable = true,
-            retryAfterSeconds = DefaultRetryAfterSeconds,
-            credentialSaved = true,
-            receipt_written = receiptWritten,
-            paymentHash,
-            activation = PaidActivation(paidSats),
-            message =
-                (paidSats > 0 ? $"The renewal payment of {paidSats:N0} sats went through" : "The renewal payment went through") +
-                ", but Lightning Enable could not credit it right now. This is temporary: nothing was credited yet " +
-                $"and your payment is safe. Call {ToolName} again in about {DefaultRetryAfterSeconds} seconds: it " +
-                "resends this same paid credential and does not pay a new invoice. The server credits a payment at most once.",
-            hint = "Temporary server condition after payment. Wait retryAfterSeconds, then call this tool once more; it " +
-                   "resends the saved credential and does not pay again."
+            retryable = false,
+            credentialFile = path,
+            activation = NoPaymentThisCall(),
+            error = $"A saved renewal credential file exists at {path} but {reason}. This call did not pay anything and " +
+                    "did not start a new renewal, because the file may hold a payment that has not been credited yet. " +
+                    $"Inspect the file, or contact {SupportEmail}. If you are sure no payment is pending, move the file " +
+                    $"aside, then call {ToolName} again to renew."
         }, new JsonSerializerOptions { WriteIndented = true });
 
     /// <summary>
-    /// Resends a saved paid credential. Never pays: <see cref="ILightningEnableApiService"/>
-    /// has no wallet. Credited → the credential is removed. A definitive refusal (4xx) → it is
-    /// removed and the agent is told a new call would be a new payment. Anything else (5xx,
-    /// transport, an unconfirmed 2xx) → it is kept and the result stays retryable.
+    /// A saved credential outlived its macaroon: move it aside, never resend it, never pay in
+    /// this call. The NEXT call renews normally.
+    /// </summary>
+    private static string ExpiredResult(PendingRenewal p)
+    {
+        var moved = PendingRenewalStore.MoveAsideExpired(p.FilePath);
+        var head = $"A renewal payment saved on this machine ({SatsPhrase(p.PaidSats)}payment hash {p.PaymentHash}) was " +
+                   "never credited, and its credential is now older than its 7-day life, so this tool no longer resends it.";
+        if (moved == null)
+        {
+            return JsonSerializer.Serialize(new
+            {
+                success = false,
+                retryable = false,
+                credentialExpired = true,
+                credentialFile = p.FilePath,
+                paymentHash = p.PaymentHash,
+                activation = NoPaymentThisCall(),
+                error = $"{head} It could not be moved aside from {p.FilePath}. This call paid nothing. Move the file aside " +
+                        $"yourself, then call {ToolName} again to renew. Contact {SupportEmail} with the payment hash to " +
+                        "have the payment looked at."
+            }, new JsonSerializerOptions { WriteIndented = true });
+        }
+
+        return JsonSerializer.Serialize(new
+        {
+            success = false,
+            retryable = false,
+            credentialExpired = true,
+            credentialFile = moved,
+            paymentHash = p.PaymentHash,
+            activation = NoPaymentThisCall(),
+            previousPayment = new { paid = true, amountSats = p.PaidSats, paymentHash = p.PaymentHash },
+            warning = $"{head} It was moved to {moved}. This call paid nothing. Contact {SupportEmail} with the payment " +
+                      $"hash to have the payment looked at. The next call to {ToolName} starts a new renewal and pays a new invoice."
+        }, new JsonSerializerOptions { WriteIndented = true });
+    }
+
+    private static ResendOutcome ClassifyResend(int status, string? code)
+    {
+        if (status == 402) return ResendOutcome.Unexpected402;
+        if (status is >= 400 and < 500)
+        {
+            // Request timeout, too early, and the three rate limiters on this path.
+            if (status is 408 or 425 or 429) return ResendOutcome.Retryable;
+            if (code != null && ResendTerminal.Contains((status, code))) return ResendOutcome.Terminal;
+            if (code != null && ResendActionRequired.ContainsKey((status, code))) return ResendOutcome.ActionRequired;
+            return ResendOutcome.Unrecognized;
+        }
+        // No answer (transport), an unconfirmed 2xx, a 3xx (never followed), or any 5xx.
+        return ResendOutcome.Retryable;
+    }
+
+    private static string ActionMessage(string action, PendingRenewal p, int hours)
+    {
+        var saved = SavedSentence(p);
+        var wayOut = WayOutSentence(p, hours);
+        var resend = $"call {ToolName} again: it resends the same paid credential and does not pay a new invoice.";
+        return action switch
+        {
+            "cancel_card_subscription" =>
+                "Lightning Enable did not credit the renewal payment you already made because this account still has a " +
+                $"card subscription that is not canceled. This call paid nothing. {saved} Cancel the card subscription " +
+                $"in the billing portal, then {resend} {wayOut} Contact {SupportEmail} with the payment hash if you need help.",
+            "contact_support" =>
+                "Lightning Enable did not credit the renewal payment you already made because this account is disabled. " +
+                $"This call paid nothing. {saved} Contact {SupportEmail} with the payment hash; once the account is " +
+                $"enabled again, {resend} {wayOut}",
+            _ =>
+                "Lightning Enable did not accept the configured API key on the resend (HTTP 401), so the renewal payment " +
+                $"you already made was not credited yet. This call paid nothing. {saved} Check that " +
+                "LIGHTNING_ENABLE_API_KEY (or lightningEnableApiKey in ~/.lightning-enable/config.json) is the key of the " +
+                $"account that paid and that the account is active, then {resend} The saved credential is found by the " +
+                $"API key it was paid with, so if the key has changed, contact {SupportEmail} with the payment hash. {wayOut}"
+        };
+    }
+
+    /// <summary>
+    /// Resends a saved paid credential to <paramref name="renewUrl"/> (the URL it was saved for).
+    /// Never pays: <see cref="ILightningEnableApiService"/> has no wallet. Credited → the file is
+    /// removed. Only a recognised terminal error code removes it otherwise; every other answer
+    /// keeps it (see <see cref="ClassifyResend"/>).
     /// </summary>
     private static async Task<string> ResubmitAsync(
         PendingRenewal pending, ILightningEnableApiService apiService, string apiKey,
-        string pendingDir, string renewUrl, CancellationToken cancellationToken)
+        string renewUrl, CancellationToken cancellationToken)
     {
         ApiCallResult? r;
         try
         {
-            r = await apiService.RedeemSubscriptionRenewalAsync(pending.Macaroon, pending.Preimage, cancellationToken);
+            r = await apiService.RedeemSubscriptionRenewalAsync(renewUrl, pending.Macaroon, pending.Preimage, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -432,12 +601,12 @@ public static class RenewSubscriptionTool
 
         var status = r?.HttpStatus ?? 0;
         var previousPayment = new { paid = true, amountSats = pending.PaidSats, paymentHash = pending.PaymentHash };
-        var noPaymentThisCall = new { paid = false, amountSats = 0 };
         var currentPeriodEnd = NodeString(r?.Data, "currentPeriodEnd");
+        var indented = new JsonSerializerOptions { WriteIndented = true };
 
         if (r is { Success: true } && !string.IsNullOrEmpty(currentPeriodEnd))
         {
-            PendingRenewalStore.Delete(pendingDir, apiKey, renewUrl);
+            PendingRenewalStore.Delete(pending.FilePath);
             var alreadyCredited = r.Data?["alreadyCredited"] is JsonValue ac && ac.TryGetValue<bool>(out var b) && b;
             long? serverPaid = r.Data?["paidSats"] is JsonValue ps && ps.TryGetValue<long>(out var n) ? n : null;
             return JsonSerializer.Serialize(new
@@ -450,57 +619,98 @@ public static class RenewSubscriptionTool
                 paymentHash = NodeString(r.Data, "paymentHash") ?? pending.PaymentHash,
                 alreadyCredited,
                 planTier = NodeString(r.Data, "planTier"),
-                activation = noPaymentThisCall,
+                activation = NoPaymentThisCall(),
                 previousPayment,
                 message = $"Your earlier renewal payment was credited; the Lightning Enable subscription is paid through " +
                           $"{currentPeriodEnd}. This call resent that payment's credential and paid nothing."
-            }, new JsonSerializerOptions { WriteIndented = true });
+            }, indented);
         }
 
         var error = CreateAccountTool.Scrub(RedactKey(r?.ErrorMessage ?? $"The renew endpoint answered HTTP {status}.", apiKey));
-        var errorCode = r?.ErrorCode is { } code && ErrorCodeShape.IsMatch(code) ? code : null;
+        var rawCode = r?.ErrorCode;
+        var errorCode = rawCode != null && ErrorCodeShape.IsMatch(rawCode) ? rawCode : null;
+        var codePart = errorCode != null ? $" ({errorCode})" : "";
+        var outcome = ClassifyResend(status, rawCode);
+        var hours = PendingRenewalStore.RemainingHours(pending.SavedAt, DateTimeOffset.UtcNow);
 
-        if (status is >= 400 and < 500)
+        if (outcome == ResendOutcome.Terminal)
         {
-            PendingRenewalStore.Delete(pendingDir, apiKey, renewUrl);
+            var removed = PendingRenewalStore.Delete(pending.FilePath);
             return JsonSerializer.Serialize(new
             {
                 success = false,
                 resubmitted = true,
-                retryable = false,
                 error,
                 errorCode,
                 statusCode = status,
-                activation = noPaymentThisCall,
+                activation = NoPaymentThisCall(),
                 previousPayment,
-                warning = $"The renewal payment you already made ({pending.PaidSats:N0} sats, payment hash " +
-                          $"{pending.PaymentHash}) could not be credited: the server answered HTTP {status}. The saved " +
-                          "credential was cleared, so calling this tool again would pay a new invoice. Do not re-run it " +
-                          "for this payment; contact support@lightningenable.com with the payment hash."
-            }, new JsonSerializerOptions { WriteIndented = true });
+                retryable = false,
+                credentialRemoved = removed,
+                credentialFile = pending.FilePath,
+                warning = $"The renewal payment you already made ({SatsPhrase(pending.PaidSats)}payment hash " +
+                          $"{pending.PaymentHash}) could not be credited: the server answered HTTP {status}{codePart}. The " +
+                          $"saved credential at {pending.FilePath} was removed, so calling this tool again would pay a new " +
+                          $"invoice. Do not re-run it for this payment; contact {SupportEmail} with the payment hash."
+            }, indented);
         }
 
-        var wait = Math.Clamp(r?.RetryAfterSeconds ?? DefaultRetryAfterSeconds, 1, MaxRetryAfterSeconds);
-        return JsonSerializer.Serialize(new
+        var saved = SavedSentence(pending);
+        var wayOut = WayOutSentence(pending, hours);
+        var again = $"You can call {ToolName} again to resend the same credential; it does not pay a new invoice.";
+
+        string message;
+        bool retryable = false;
+        int? wait = null;
+        string? actionRequired = null;
+        switch (outcome)
         {
-            success = false,
-            resubmitted = true,
-            retryable = true,
-            retryAfterSeconds = wait,
-            credentialSaved = true,
-            error,
-            errorCode,
-            statusCode = status,
-            activation = noPaymentThisCall,
-            previousPayment,
-            message = $"Resent the renewal payment you already made (payment hash {pending.PaymentHash}); Lightning " +
-                      "Enable could not credit it yet. This is temporary and this call paid nothing. The paid credential " +
-                      $"is kept: call {ToolName} again in about {wait} seconds and it is resent again, without a new " +
-                      "invoice. If this keeps happening, contact support@lightningenable.com with the payment hash."
-        }, new JsonSerializerOptions { WriteIndented = true });
+            case ResendOutcome.ActionRequired:
+                actionRequired = ResendActionRequired[(status, rawCode!)];
+                message = ActionMessage(actionRequired, pending, hours);
+                break;
+            case ResendOutcome.Unexpected402:
+                message = "Lightning Enable answered the resend with HTTP 402 (payment required), which is unexpected for a " +
+                          $"paid credential. Nothing was paid: this tool does not pay on a resend. {saved} Contact " +
+                          $"{SupportEmail} with the payment hash. {again} {wayOut}";
+                break;
+            case ResendOutcome.Unrecognized:
+                message = $"Lightning Enable refused the resend with HTTP {status}{codePart}, an answer this tool does not " +
+                          "recognize (unrecognized), so it kept the paid credential rather than discard a payment that may " +
+                          $"still be creditable. This call paid nothing. {saved} Contact {SupportEmail} with the payment " +
+                          $"hash. {again} {wayOut}";
+                break;
+            default:
+                retryable = true;
+                wait = Math.Clamp(r?.RetryAfterSeconds ?? DefaultRetryAfterSeconds, 1, MaxRetryAfterSeconds);
+                message = "Resent the renewal payment you already made; Lightning Enable could not credit it yet " +
+                          $"(HTTP {status}). This is temporary and this call paid nothing. {saved} Call {ToolName} again " +
+                          $"in about {wait} seconds: it resends the same paid credential and does not pay a new invoice. " +
+                          $"{wayOut} If this keeps happening, contact {SupportEmail} with the payment hash.";
+                break;
+        }
+
+        var kept = new JsonObject
+        {
+            ["success"] = false,
+            ["resubmitted"] = true,
+            ["error"] = error,
+            ["errorCode"] = errorCode,
+            ["statusCode"] = status,
+            ["activation"] = JsonSerializer.SerializeToNode(NoPaymentThisCall()),
+            ["previousPayment"] = JsonSerializer.SerializeToNode(previousPayment),
+            ["credentialSaved"] = true,
+            ["credentialFile"] = pending.FilePath,
+            ["credentialExpiresInHours"] = hours,
+            ["retryable"] = retryable,
+        };
+        if (wait != null) kept["retryAfterSeconds"] = wait.Value;
+        if (actionRequired != null) kept["actionRequired"] = actionRequired;
+        kept["message"] = message;
+        return kept.ToJsonString(indented);
     }
 
-    private static string? NodeString(System.Text.Json.Nodes.JsonObject? o, string property) =>
+    private static string? NodeString(JsonObject? o, string property) =>
         o?[property] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
 
     // Amount unknown (0) when only the receipt seam saw the payment — then no amount is claimed.
@@ -509,7 +719,7 @@ public static class RenewSubscriptionTool
 
     private static string PaidButFailedWarning(long paidSats, string? paymentHash) =>
         (paidSats > 0
-            ? $"A payment of {paidSats:N0} sats was taken from your wallet"
+            ? $"A payment of {Sats(paidSats)} sats was taken from your wallet"
             : "A payment may have been taken from your wallet") +
         " but the renewal did not complete. Do NOT re-run " +
         "this tool or you may pay again — the server credits each payment once, and this tool cannot resend the same " +
@@ -517,7 +727,10 @@ public static class RenewSubscriptionTool
         (paymentHash != null ? $" ({paymentHash})." : " from your wallet's payment record.");
 
     // Same operator-configured origin the client's first-party POST path validates against.
-    private static string BuildRenewUrl() => $"{FirstPartyOrigin.ResolveApiBaseUrl()}{RenewPath}";
+    // apiUrlOverride is a test seam standing in for the raw LIGHTNING_ENABLE_API_URL value,
+    // normalized exactly as the environment value is (no process-wide env mutation in tests).
+    internal static string BuildRenewUrl(string? apiUrlOverride = null) =>
+        $"{(apiUrlOverride != null ? FirstPartyOrigin.NormalizeApiBaseUrl(apiUrlOverride) : FirstPartyOrigin.ResolveApiBaseUrl())}{RenewPath}";
 
     /// <summary>Removes every occurrence of the configured API key from a model-visible string.</summary>
     private static string RedactKey(string message, string? apiKey) =>

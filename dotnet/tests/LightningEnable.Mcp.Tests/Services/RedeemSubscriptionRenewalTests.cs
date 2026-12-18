@@ -17,6 +17,7 @@ namespace LightningEnable.Mcp.Tests.Services;
 public class RedeemSubscriptionRenewalTests
 {
     private const string ApiBase = "https://api.example.test";
+    private const string RenewUrl = ApiBase + "/api/merchant/subscription/renew";
     private const string FixtureApiKey = "fixture-string-redeem-key";
     private const string FixtureMacaroon = "fixture-string-macaroon";
     private const string FixturePreimage = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
@@ -44,15 +45,16 @@ public class RedeemSubscriptionRenewalTests
         public void Reload() { }
     }
 
-    private static LightningEnableApiService Make(Stub stub)
+    private static LightningEnableApiService Make(Stub stub, string apiUrl = ApiBase)
     {
         var previousKey = Environment.GetEnvironmentVariable("LIGHTNING_ENABLE_API_KEY");
         var previousUrl = Environment.GetEnvironmentVariable("LIGHTNING_ENABLE_API_URL");
         try
         {
             Environment.SetEnvironmentVariable("LIGHTNING_ENABLE_API_KEY", FixtureApiKey);
-            Environment.SetEnvironmentVariable("LIGHTNING_ENABLE_API_URL", ApiBase);
-            return new LightningEnableApiService(new HttpClient(stub), new StubConfig());
+            Environment.SetEnvironmentVariable("LIGHTNING_ENABLE_API_URL", apiUrl);
+            // The stub stands in for the dedicated no-redirect resend client too.
+            return new LightningEnableApiService(new HttpClient(stub), new StubConfig(), new HttpClient(stub));
         }
         finally
         {
@@ -66,7 +68,7 @@ public class RedeemSubscriptionRenewalTests
     {
         var stub = new Stub(HttpStatusCode.OK, "{\"success\":true,\"currentPeriodEnd\":\"2026-11-10T00:00:00Z\"}");
 
-        var result = await Make(stub).RedeemSubscriptionRenewalAsync(FixtureMacaroon, FixturePreimage, CancellationToken.None);
+        var result = await Make(stub).RedeemSubscriptionRenewalAsync(RenewUrl, FixtureMacaroon, FixturePreimage, CancellationToken.None);
 
         result.Success.Should().BeTrue();
         result.Data!["currentPeriodEnd"]!.GetValue<string>().Should().Be("2026-11-10T00:00:00Z");
@@ -74,7 +76,78 @@ public class RedeemSubscriptionRenewalTests
         request.Method.Should().Be(HttpMethod.Post);
         request.RequestUri!.ToString().Should().Be($"{ApiBase}/api/merchant/subscription/renew");
         request.Headers.GetValues("Authorization").Single().Should().Be($"L402 {FixtureMacaroon}:{FixturePreimage}");
+        request.Headers.GetValues("X-Api-Key").Single().Should().Be(FixtureApiKey);
         stub.Bodies.Single().Should().Be("{}");
+    }
+
+    [Fact]
+    public async Task Redeem_PostsToTheGivenRenewUrl_NotTheServicesOwnBase()
+    {
+        // The service's own base is a literal unexpanded placeholder; the resend must still go
+        // to the URL the credential was saved for (review S1).
+        var stub = new Stub(HttpStatusCode.OK, "{\"success\":true,\"currentPeriodEnd\":\"2026-11-10T00:00:00Z\"}");
+        const string productionRenewUrl = "https://api.lightningenable.com/api/merchant/subscription/renew";
+
+        var result = await Make(stub, apiUrl: "${LIGHTNING_ENABLE_API_URL}")
+            .RedeemSubscriptionRenewalAsync(productionRenewUrl, FixtureMacaroon, FixturePreimage, CancellationToken.None);
+
+        result.Success.Should().BeTrue();
+        stub.Requests.Single().RequestUri!.ToString().Should().Be(productionRenewUrl);
+    }
+
+    [Fact]
+    public async Task Redeem_ProductionClient_DoesNotFollowARedirect()
+    {
+        // A real listener answering 307: HttpClient's redirect handler would replay the POST to
+        // the target WITHOUT Authorization, and the server would mint instead of credit. The
+        // resend client must not follow it (review M5); the 3xx comes back as a failure.
+        using var listener = new System.Net.HttpListener();
+        var port = FreePort();
+        var prefix = $"http://127.0.0.1:{port}/";
+        listener.Prefixes.Add(prefix);
+        listener.Start();
+        var hits = new List<string>();
+        var serve = Task.Run(async () =>
+        {
+            while (listener.IsListening)
+            {
+                System.Net.HttpListenerContext ctx;
+                try { ctx = await listener.GetContextAsync(); } catch { return; }
+                lock (hits) hits.Add(ctx.Request.Url!.AbsolutePath);
+                ctx.Response.StatusCode = 307;
+                ctx.Response.RedirectLocation = prefix + "elsewhere";
+                ctx.Response.Close();
+            }
+        });
+
+        LightningEnableApiService service;
+        var previousKey = Environment.GetEnvironmentVariable("LIGHTNING_ENABLE_API_KEY");
+        try
+        {
+            Environment.SetEnvironmentVariable("LIGHTNING_ENABLE_API_KEY", FixtureApiKey);
+            service = new LightningEnableApiService(new HttpClient(), new StubConfig());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LIGHTNING_ENABLE_API_KEY", previousKey);
+        }
+
+        var result = await service.RedeemSubscriptionRenewalAsync(
+            prefix + "api/merchant/subscription/renew", FixtureMacaroon, FixturePreimage, CancellationToken.None);
+
+        listener.Stop();
+        result.Success.Should().BeFalse();
+        result.HttpStatus.Should().Be(307);
+        lock (hits) hits.Should().Equal("/api/merchant/subscription/renew");
+    }
+
+    private static int FreePort()
+    {
+        var l = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        l.Start();
+        var port = ((IPEndPoint)l.LocalEndpoint).Port;
+        l.Stop();
+        return port;
     }
 
     [Fact]
@@ -84,7 +157,7 @@ public class RedeemSubscriptionRenewalTests
             "{\"error\":\"renewal_unavailable\",\"message\":\"Could not check this renewal right now; nothing was credited.\"}",
             retryAfter: 5);
 
-        var result = await Make(stub).RedeemSubscriptionRenewalAsync(FixtureMacaroon, FixturePreimage, CancellationToken.None);
+        var result = await Make(stub).RedeemSubscriptionRenewalAsync(RenewUrl, FixtureMacaroon, FixturePreimage, CancellationToken.None);
 
         result.Success.Should().BeFalse();
         result.HttpStatus.Should().Be(503);
@@ -99,7 +172,7 @@ public class RedeemSubscriptionRenewalTests
     {
         var stub = new Stub(HttpStatusCode.PaymentRequired, "{\"invoice\":\"lnbc1fixture\",\"macaroon\":\"fixture-string-other\"}");
 
-        var result = await Make(stub).RedeemSubscriptionRenewalAsync(FixtureMacaroon, FixturePreimage, CancellationToken.None);
+        var result = await Make(stub).RedeemSubscriptionRenewalAsync(RenewUrl, FixtureMacaroon, FixturePreimage, CancellationToken.None);
 
         result.Success.Should().BeFalse();
         result.HttpStatus.Should().Be(402);

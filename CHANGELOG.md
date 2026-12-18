@@ -13,10 +13,28 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
   credited at most once on a retry. The tool used to report this as paid-but-failed ("do not re-run,
   contact support"), which left the payment uncredited until support stepped in. It now says
   `retryable: true` with `retryAfterSeconds`, saves the credential owner-only under
-  `~/.lightning-enable/renewal/`, and the next call resends that credential (no wallet involved, no
-  new invoice, no budget gate) instead of paying again. The credential is removed once the server
-  credits it or refuses it with a 4xx; a 5xx or transport failure keeps it. If it cannot be saved,
-  the old do-not-re-run result is returned. There is still no automatic retry inside a call.
+  `~/.lightning-enable/renewal/` (named in `credentialFile`), and the next call resends that
+  credential to the same URL (no wallet involved, no new invoice, no budget gate) instead of paying
+  again. There is still no automatic retry inside a call.
+  - On the resend, the credential is removed only when the server credits it or answers an error code
+    that means it can never be credited (400 `invalid_authorization`, 401 `invalid_l402_token`, 409
+    `business_plan_contact_support`, 409 `not_eligible`). A 408, 425, 429, 3xx (never followed),
+    5xx, unconfirmed 2xx, or transport failure keeps it and stays retryable, honouring `Retry-After`
+    (clamped to 1-60 seconds). 409 `stripe_subscription_active`, 403 `account_disabled`, and a
+    rejected API key keep it and say what to fix first. A 402 or any other 4xx keeps it and says the
+    answer was unexpected or unrecognized.
+  - While a saved credential exists the tool never pays: a file that exists but cannot be read or
+    parsed stops the call and names the file, and a save never overwrites a file holding a different
+    payment (the new one is written beside it, named by its payment hash, and resent in turn).
+  - A saved credential older than the macaroon's 7-day life is moved aside to `*.expired` (with the
+    payment hash for support) instead of being resent; the next call renews normally. Messages about
+    a kept credential say how long it stays usable and how to start over.
+  - The credential file is created owner-only from the start (0600, directory tightened to 0700 on
+    POSIX), through a unique temp file per write; if the restriction cannot be applied, the save
+    fails and the old do-not-re-run result is returned.
+  - Both ports normalize `LIGHTNING_ENABLE_API_URL` the same way (whitespace and trailing slashes
+    trimmed; an unexpanded `${...}` placeholder means production) and compute the same file name.
+    Numbers in .NET messages no longer depend on the machine's culture.
   Unpaid 503s that mean "try again shortly" (`renewal_unavailable`, `renewal_contended`,
   `challenge_persist_failed`, `upstream_unavailable`) now also say `retryable: true` and that nothing
   was charged.

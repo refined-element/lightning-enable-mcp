@@ -40,7 +40,8 @@ import json
 import logging
 import os
 import re
-from datetime import datetime, timezone
+import secrets
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -77,6 +78,8 @@ _PREIMAGE_SHAPE = re.compile(r"^[0-9a-fA-F]{64}$")
 # Test seam: where pending paid credentials are kept (None = ~/.lightning-enable/renewal).
 _PENDING_DIR_OVERRIDE: "Path | None" = None
 
+SUPPORT_EMAIL = "support@lightningenable.com"
+
 # 503 codes the API answers AFTER verifying a paid token, where nothing was credited and
 # the same Authorization header is credited at most once on a retry.
 RETRYABLE_AFTER_PAYMENT = frozenset({"renewal_unavailable", "renewal_contended"})
@@ -88,14 +91,43 @@ TRANSIENT_BEFORE_PAYMENT = frozenset({
 DEFAULT_RETRY_AFTER_SECONDS = 5
 _MAX_RETRY_AFTER_SECONDS = 60
 
+# A renewal macaroon lives 7 days. A saved credential older than that (plus a margin, so a
+# credential is never given up early: a late resend only gets a definitive 401) is expired.
+CREDENTIAL_LIFETIME = timedelta(days=7)
+_EXPIRY_MARGIN = timedelta(hours=1)
+
+# How the API answers a RESEND (Authorization: L402 ...) on /api/merchant/subscription/renew,
+# keyed by (status, error code) exactly as SubscriptionRenewalController and
+# ApiKeyAuthenticationMiddleware send them. Decided by the code, never the status alone:
+# an unrecognised 4xx keeps the credential (fail safe).
+#   Terminal: this credential can never be credited; the file is removed.
+_RESEND_TERMINAL = frozenset({
+    (400, "invalid_authorization"),
+    (401, "invalid_l402_token"),
+    (409, "business_plan_contact_support"),
+    (409, "not_eligible"),
+})
+#   Action required: the credential is still good, but a person must fix something first.
+_RESEND_ACTION_REQUIRED = {
+    (409, "stripe_subscription_active"): "cancel_card_subscription",
+    (403, "account_disabled"): "contact_support",
+    (401, "Invalid API key"): "check_api_key",
+    (401, "API key required"): "check_api_key",
+    (401, "Authentication required"): "check_api_key",
+}
+#   Transient 4xx: request timeout, too early, and the three rate limiters on this path.
+_RESEND_TRANSIENT_4XX = frozenset({408, 425, 429})
+
 
 # ── Pending paid credential ─────────────────────────────────────────────────────
 #
 # After a temporary 503 on a PAID credential, the credential is kept on disk so the next
 # call resends it instead of paying a new invoice. One file per (API key, renew URL):
 # ~/.lightning-enable/renewal/renew-<sha256[:16]>.json, 0600, directory 0700. The key
-# itself is never written, only hashed into the name. Same layout and field names as the
-# .NET PendingRenewalStore.
+# itself is never written, only hashed into the name. A file holding a DIFFERENT payment is
+# never overwritten: the new one goes beside it as renew-<sha256[:16]>-<payment hash[:16]>.json
+# and is resent once the first is gone. Same layout and field names as the .NET
+# PendingRenewalStore.
 
 
 def _pending_dir() -> Path:
@@ -104,89 +136,190 @@ def _pending_dir() -> Path:
     return Path.home() / ".lightning-enable" / "renewal"
 
 
-def _pending_path(api_key: str, renew_url: str) -> Path:
+def _pending_stem(api_key: str, renew_url: str) -> str:
     digest = hashlib.sha256(f"{api_key}\n{renew_url}".encode()).hexdigest()
-    return _pending_dir() / f"renew-{digest[:16]}.json"
+    return f"renew-{digest[:16]}"
 
 
-def _load_pending(api_key: str, renew_url: str) -> dict | None:
-    """The saved credential for this key and URL, or None (none, unreadable, malformed)."""
+def _pending_path(api_key: str, renew_url: str) -> Path:
+    return _pending_dir() / f"{_pending_stem(api_key, renew_url)}.json"
+
+
+def _pending_candidates(api_key: str, renew_url: str) -> list[Path]:
+    """The primary file, then any credential saved beside a different one, in name order."""
+    primary = _pending_path(api_key, renew_url)
+    candidates = [primary]
     try:
-        path = _pending_path(api_key, renew_url)
-        if not path.is_file():
-            return None
-        data = json.loads(path.read_text(encoding="utf-8"))
+        candidates += sorted(
+            p for p in _pending_dir().glob(f"{_pending_stem(api_key, renew_url)}-*.json") if p != primary
+        )
+    except OSError:
+        pass
+    return candidates
+
+
+def _parse_saved_at(value: Any) -> "datetime | None":
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    # .NET writes up to 7 fractional digits; fromisoformat takes at most 6 on 3.10.
+    text = re.sub(r"(\.\d{6})\d+", r"\1", text)
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _load_pending(api_key: str, renew_url: str) -> "tuple[str, Any]":
+    """``("absent", None)``, ``("unusable", (path, reason))`` or ``("found", pending)``.
+
+    A file that exists but cannot be read or does not hold a usable credential is NOT
+    treated as absent: the caller must refuse to pay, because it may hold a payment that
+    has not been credited yet."""
+    for path in _pending_candidates(api_key, renew_url):
+        if not os.path.lexists(path):
+            continue
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except Exception:
+            return "unusable", (path, "could not be read")
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return "unusable", (path, "is not valid JSON")
         if not isinstance(data, dict):
-            return None
+            return "unusable", (path, "does not hold a usable credential")
         macaroon = data.get("macaroon")
         preimage = data.get("preimage")
-        # Same file name for a different URL would be a hash collision; refuse it.
         if (
-            data.get("renewUrl") != renew_url
-            or not isinstance(macaroon, str) or not macaroon or ":" in macaroon
+            not isinstance(macaroon, str) or not macaroon or ":" in macaroon
             or not isinstance(preimage, str) or not _PREIMAGE_SHAPE.match(preimage)
         ):
-            return None
-        paid_sats = _int_or_none(data.get("paidSats")) or 0
-        return {
+            return "unusable", (path, "does not hold a usable credential")
+        # Same file name for a different URL would be a hash collision or a hand edit.
+        if data.get("renewUrl") != renew_url:
+            return "unusable", (path, "was saved for a different Lightning Enable URL")
+        saved_at = _parse_saved_at(data.get("savedAt"))
+        if saved_at is None:
+            try:
+                saved_at = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+            except OSError:
+                return "unusable", (path, "could not be read")
+        return "found", {
+            "path": path,
             "macaroon": macaroon,
             "preimage": preimage,
-            "paymentHash": _str_or_none(data.get("paymentHash")) or _derive_payment_hash(preimage),
-            "paidSats": paid_sats,
+            "paymentHash": hashlib.sha256(bytes.fromhex(preimage)).hexdigest(),
+            "paidSats": _int_or_none(data.get("paidSats")) or 0,
+            "savedAt": saved_at,
         }
+    return "absent", None
+
+
+def _existing_payment_hash(path: Path) -> "str | None":
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        preimage = data.get("preimage") if isinstance(data, dict) else None
+        if isinstance(preimage, str) and _PREIMAGE_SHAPE.match(preimage):
+            return hashlib.sha256(bytes.fromhex(preimage)).hexdigest()
     except Exception:
-        return None
+        pass
+    return None
 
 
-def _save_pending(api_key: str, renew_url: str, token: str | None, paid_sats: int) -> bool:
-    """Save an L402 ``macaroon:preimage`` credential. False on ANY failure: the caller must
-    then treat the credential as lost to this tool (a re-run would pay again)."""
+def _save_pending(api_key: str, renew_url: str, token: "str | None", paid_sats: int) -> "dict | None":
+    """Save an L402 ``macaroon:preimage`` credential. Returns ``{"path", "other"}`` (``other``
+    is a different credential's file that was kept, or None), or None on ANY failure: the
+    caller must then treat the credential as lost to this tool (a re-run would pay again)."""
+    tmp: Path | None = None
     try:
         if not token or not isinstance(token, str) or ":" not in token:
-            return False
+            return None
         macaroon, preimage = token.rsplit(":", 1)
         if not macaroon or ":" in macaroon or not _PREIMAGE_SHAPE.match(preimage):
-            return False
+            return None
+        payment_hash = hashlib.sha256(bytes.fromhex(preimage)).hexdigest()
         directory = _pending_dir()
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        path = _pending_path(api_key, renew_url)
-        tmp = path.with_name(path.name + ".tmp")
+        if os.name != "nt":
+            os.chmod(directory, 0o700)  # tighten a directory that already existed
+
+        target = _pending_path(api_key, renew_url)
+        other: Path | None = None
+        if os.path.lexists(target) and _existing_payment_hash(target) != payment_hash:
+            # Never replace a file holding a different (or unreadable) payment.
+            other = target
+            target = directory / f"{_pending_stem(api_key, renew_url)}-{payment_hash[:16]}.json"
+
         payload = json.dumps({
             "version": 1,
             "renewUrl": renew_url,
             "macaroon": macaroon,
             "preimage": preimage,
-            "paymentHash": _derive_payment_hash(preimage),
+            "paymentHash": payment_hash,
             "paidSats": paid_sats,
-            "savedAt": datetime.now(timezone.utc).isoformat(),
+            "savedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         })
-        # Created 0600 BEFORE the credential goes in; write-then-rename so a crash never
-        # leaves a torn file.
-        if tmp.exists():
-            tmp.unlink()
+        # A unique temp name per write, created 0600 BEFORE the credential goes in, then
+        # renamed into place so a crash never leaves a torn file.
+        tmp = target.with_name(f"{target.name}.{secrets.token_hex(8)}.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(payload)
-        os.replace(tmp, path)
+        os.replace(tmp, target)
+        tmp = None
+        return {"path": target, "other": other}
+    except Exception:
+        return None
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+def _delete_pending(path: Path) -> bool:
+    try:
+        path.unlink(missing_ok=True)
         return True
     except Exception:
         return False
 
 
-def _delete_pending(api_key: str, renew_url: str) -> None:
+def _expire_pending(path: Path) -> "Path | None":
+    """Move an expired credential aside (``*.expired``), never delete it silently."""
     try:
-        _pending_path(api_key, renew_url).unlink(missing_ok=True)
+        target = path.with_name(path.name + ".expired")
+        if os.path.lexists(target):
+            target = path.with_name(f"{path.name}.{int(datetime.now(timezone.utc).timestamp())}.expired")
+        os.replace(path, target)
+        return target
     except Exception:
-        pass
+        return None
+
+
+def _remaining_hours(saved_at: datetime) -> int:
+    remaining = saved_at + CREDENTIAL_LIFETIME - datetime.now(timezone.utc)
+    return max(0, int(remaining.total_seconds() // 3600))
+
+
+def _is_expired(saved_at: datetime) -> bool:
+    return datetime.now(timezone.utc) - saved_at > CREDENTIAL_LIFETIME + _EXPIRY_MARGIN
 
 
 def _renew_url() -> str:
-    """Renew endpoint URL. Base is overridable via LIGHTNING_ENABLE_API_URL (same env
-    var, same fallback as the signup tool and the producer API client)."""
-    base = os.getenv("LIGHTNING_ENABLE_API_URL")
+    """Renew endpoint URL. Base is overridable via LIGHTNING_ENABLE_API_URL. Normalized
+    exactly like the .NET FirstPartyOrigin.ResolveApiBaseUrl (trim whitespace, trim
+    trailing slashes, an unexpanded ``${...}`` placeholder means the production default),
+    so both ports compute the same URL and the same pending-file name."""
+    base = (os.getenv("LIGHTNING_ENABLE_API_URL") or "").strip().rstrip("/")
     if not base or base.startswith("${"):
         base = _DEFAULT_BASE_URL
-    return f"{base.rstrip('/')}{_RENEW_PATH}"
+    return f"{base}{_RENEW_PATH}"
 
 
 def _redact_key(message: str, api_key: str | None) -> str:
@@ -252,14 +385,58 @@ def _paid_activation(paid_sats: int) -> dict:
     return {"paid": True, "amountSats": paid_sats} if paid_sats > 0 else {"paid": True}
 
 
+def _sats_phrase(paid_sats: int) -> str:
+    return f"{paid_sats:,} sats, " if paid_sats > 0 else ""
+
+
+def _expiry_phrase(hours: int) -> str:
+    if hours < 1:
+        return "less than an hour"
+    return "about 1 hour" if hours == 1 else f"about {hours} hours"
+
+
+def _saved_sentence(pending: dict) -> str:
+    return (
+        f"Your renewal payment ({_sats_phrase(pending['paidSats'])}payment hash "
+        f"{pending['paymentHash']}) is saved at {pending['path']}."
+    )
+
+
+def _way_out_sentence(pending: dict, hours: int) -> str:
+    return (
+        f"The saved credential stays usable for {_expiry_phrase(hours)}. If you would rather "
+        f"start over, you can move {pending['path']} aside and call {TOOL_NAME} again to pay "
+        "for a new renewal, at your own risk: that pays a new invoice while this payment may "
+        "still be uncredited."
+    )
+
+
 def _paid_retryable_result(
-    error: str, error_code: str, paid_sats: int, receipt_written: bool, payment_hash: str | None
+    error: str,
+    error_code: str,
+    paid_sats: int,
+    receipt_written: bool,
+    payment_hash: str | None,
+    saved: dict,
 ) -> str:
     went_through = (
         f"The renewal payment of {paid_sats:,} sats went through" if paid_sats > 0
         else "The renewal payment went through"
     )
-    return json.dumps({
+    other = saved.get("other")
+    message = (
+        f"{went_through}, but Lightning Enable could not credit it right now. This is "
+        "temporary: nothing was credited yet and your payment is safe. Call "
+        f"{TOOL_NAME} again in about {DEFAULT_RETRY_AFTER_SECONDS} seconds: it resends this "
+        "same paid credential and does not pay a new invoice. The server credits a payment "
+        f"at most once. The paid credential is saved at {saved['path']}."
+    )
+    if other is not None:
+        message += (
+            f" Another saved renewal credential already exists at {other}; it was kept, not "
+            "overwritten, and each saved credential is resent in turn."
+        )
+    result = {
         "success": False,
         "error": error,
         "errorCode": error_code,
@@ -267,21 +444,124 @@ def _paid_retryable_result(
         "retryable": True,
         "retryAfterSeconds": DEFAULT_RETRY_AFTER_SECONDS,
         "credentialSaved": True,
+        "credentialFile": str(saved["path"]),
         "receipt_written": receipt_written,
         "paymentHash": payment_hash,
         "activation": _paid_activation(paid_sats),
-        "message": (
-            f"{went_through}, but Lightning Enable could not credit it right now. This is "
-            "temporary: nothing was credited yet and your payment is safe. Call "
-            f"{TOOL_NAME} again in about {DEFAULT_RETRY_AFTER_SECONDS} seconds: it resends this "
-            "same paid credential and does not pay a new invoice. The server credits a payment "
-            "at most once."
-        ),
+        "message": message,
         "hint": (
             "Temporary server condition after payment. Wait retryAfterSeconds, then call this "
             "tool once more; it resends the saved credential and does not pay again."
         ),
+    }
+    if other is not None:
+        result["otherCredentialFile"] = str(other)
+    return json.dumps(result, indent=2)
+
+
+_NO_PAYMENT_THIS_CALL = {"paid": False, "amountSats": 0}
+
+
+def _unusable_result(path: Path, reason: str) -> str:
+    """A pending-credential file exists but cannot be used: refuse to pay."""
+    return json.dumps({
+        "success": False,
+        "retryable": False,
+        "credentialFile": str(path),
+        "activation": dict(_NO_PAYMENT_THIS_CALL),
+        "error": (
+            f"A saved renewal credential file exists at {path} but {reason}. This call did not "
+            "pay anything and did not start a new renewal, because the file may hold a payment "
+            f"that has not been credited yet. Inspect the file, or contact {SUPPORT_EMAIL}. If "
+            f"you are sure no payment is pending, move the file aside, then call {TOOL_NAME} "
+            "again to renew."
+        ),
     }, indent=2)
+
+
+def _expired_result(pending: dict) -> str:
+    """A saved credential outlived its macaroon: move it aside, never resend it, never pay
+    in this call. The NEXT call renews normally."""
+    moved = _expire_pending(pending["path"])
+    head = (
+        f"A renewal payment saved on this machine ({_sats_phrase(pending['paidSats'])}payment "
+        f"hash {pending['paymentHash']}) was never credited, and its credential is now older "
+        "than its 7-day life, so this tool no longer resends it."
+    )
+    if moved is None:
+        return json.dumps({
+            "success": False,
+            "retryable": False,
+            "credentialExpired": True,
+            "credentialFile": str(pending["path"]),
+            "paymentHash": pending["paymentHash"],
+            "activation": dict(_NO_PAYMENT_THIS_CALL),
+            "error": (
+                f"{head} It could not be moved aside from {pending['path']}. This call paid "
+                f"nothing. Move the file aside yourself, then call {TOOL_NAME} again to renew. "
+                f"Contact {SUPPORT_EMAIL} with the payment hash to have the payment looked at."
+            ),
+        }, indent=2)
+    return json.dumps({
+        "success": False,
+        "retryable": False,
+        "credentialExpired": True,
+        "credentialFile": str(moved),
+        "paymentHash": pending["paymentHash"],
+        "activation": dict(_NO_PAYMENT_THIS_CALL),
+        "previousPayment": {
+            "paid": True, "amountSats": pending["paidSats"], "paymentHash": pending["paymentHash"],
+        },
+        "warning": (
+            f"{head} It was moved to {moved}. This call paid nothing. Contact {SUPPORT_EMAIL} "
+            f"with the payment hash to have the payment looked at. The next call to {TOOL_NAME} "
+            "starts a new renewal and pays a new invoice."
+        ),
+    }, indent=2)
+
+
+def _classify_resend(status: int, code: "str | None") -> str:
+    """retryable | action | terminal | unexpected_402 | unrecognized (see the tables above)."""
+    if status == 402:
+        return "unexpected_402"
+    if 400 <= status < 500:
+        if status in _RESEND_TRANSIENT_4XX:
+            return "retryable"
+        if (status, code) in _RESEND_TERMINAL:
+            return "terminal"
+        if (status, code) in _RESEND_ACTION_REQUIRED:
+            return "action"
+        return "unrecognized"
+    # No answer (transport), an unconfirmed 2xx, a 3xx (never followed), or any 5xx.
+    return "retryable"
+
+
+def _action_message(action: str, pending: dict, hours: int) -> str:
+    saved = _saved_sentence(pending)
+    way_out = _way_out_sentence(pending, hours)
+    resend = f"call {TOOL_NAME} again: it resends the same paid credential and does not pay a new invoice."
+    if action == "cancel_card_subscription":
+        return (
+            "Lightning Enable did not credit the renewal payment you already made because this "
+            "account still has a card subscription that is not canceled. This call paid nothing. "
+            f"{saved} Cancel the card subscription in the billing portal, then {resend} {way_out} "
+            f"Contact {SUPPORT_EMAIL} with the payment hash if you need help."
+        )
+    if action == "contact_support":
+        return (
+            "Lightning Enable did not credit the renewal payment you already made because this "
+            f"account is disabled. This call paid nothing. {saved} Contact {SUPPORT_EMAIL} with "
+            f"the payment hash; once the account is enabled again, {resend} {way_out}"
+        )
+    return (
+        "Lightning Enable did not accept the configured API key on the resend (HTTP 401), so "
+        "the renewal payment you already made was not credited yet. This call paid nothing. "
+        f"{saved} Check that LIGHTNING_ENABLE_API_KEY (or lightningEnableApiKey in "
+        "~/.lightning-enable/config.json) is the key of the account that paid and that the "
+        f"account is active, then {resend} The saved credential is found by the API key it "
+        f"was paid with, so if the key has changed, contact {SUPPORT_EMAIL} with the payment "
+        f"hash. {way_out}"
+    )
 
 
 async def _resubmit(
@@ -290,16 +570,15 @@ async def _resubmit(
     api_key: str,
     renew_url: str,
 ) -> str:
-    """Resend a saved paid credential. Never pays: the API client has no wallet.
-    Credited -> the credential is removed. A definitive refusal (4xx) -> it is removed
-    and the agent is told a new call would be a new payment. Anything else (5xx,
-    transport, an unconfirmed 2xx) -> it is kept and the result stays retryable."""
+    """Resend a saved paid credential to ``renew_url`` (the URL it was saved for). Never
+    pays: the API client has no wallet. Credited -> the file is removed. Only a recognised
+    terminal error code removes it otherwise; every other answer keeps it."""
     redeem = getattr(api_client, "redeem_subscription_renewal", None)
     r: Any = None
     try:
         if redeem is None:
             raise RuntimeError("this API client cannot resend a renewal credential")
-        r = await redeem(pending["macaroon"], pending["preimage"])
+        r = await redeem(renew_url, pending["macaroon"], pending["preimage"])
     except Exception as e:  # noqa: BLE001 — a failed resend keeps the credential
         r = {"success": False, "error": f"The resend did not reach Lightning Enable: {e}"}
     if not isinstance(r, dict):
@@ -307,12 +586,12 @@ async def _resubmit(
 
     status = _int_or_none(r.get("httpStatus")) or 0
     data = r.get("data") if isinstance(r.get("data"), dict) else {}
+    path = str(pending["path"])
     previous_payment = {"paid": True, "amountSats": pending["paidSats"], "paymentHash": pending["paymentHash"]}
-    no_payment_this_call = {"paid": False, "amountSats": 0}
     current_period_end = _str_or_none(data.get("currentPeriodEnd"))
 
     if r.get("success") is True and current_period_end:
-        _delete_pending(api_key, renew_url)
+        _delete_pending(pending["path"])
         server_paid = _int_or_none(data.get("paidSats"))
         return json.dumps({
             "success": True,
@@ -323,7 +602,7 @@ async def _resubmit(
             "paymentHash": _str_or_none(data.get("paymentHash")) or pending["paymentHash"],
             "alreadyCredited": data.get("alreadyCredited") is True,
             "planTier": _str_or_none(data.get("planTier")),
-            "activation": no_payment_this_call,
+            "activation": dict(_NO_PAYMENT_THIS_CALL),
             "previousPayment": previous_payment,
             "message": (
                 "Your earlier renewal payment was credited; the Lightning Enable subscription is "
@@ -333,26 +612,73 @@ async def _resubmit(
         }, indent=2)
 
     error = _safe(str(r.get("error") or f"The renew endpoint answered HTTP {status}."), api_key)
-    code = r.get("errorCode")
-    error_code = code if isinstance(code, str) and _ERROR_CODE_SHAPE.match(code) else None
+    raw_code = r.get("errorCode") if isinstance(r.get("errorCode"), str) else None
+    error_code = raw_code if raw_code and _ERROR_CODE_SHAPE.match(raw_code) else None
+    code_part = f" ({error_code})" if error_code else ""
+    outcome = _classify_resend(status, raw_code)
+    hours = _remaining_hours(pending["savedAt"])
+    base = {
+        "success": False,
+        "resubmitted": True,
+        "error": error,
+        "errorCode": error_code,
+        "statusCode": status,
+        "activation": dict(_NO_PAYMENT_THIS_CALL),
+        "previousPayment": previous_payment,
+    }
 
-    if 400 <= status < 500:
-        _delete_pending(api_key, renew_url)
+    if outcome == "terminal":
+        removed = _delete_pending(pending["path"])
         return json.dumps({
-            "success": False,
-            "resubmitted": True,
+            **base,
             "retryable": False,
-            "error": error,
-            "errorCode": error_code,
-            "statusCode": status,
-            "activation": no_payment_this_call,
-            "previousPayment": previous_payment,
+            "credentialRemoved": removed,
+            "credentialFile": path,
             "warning": (
-                f"The renewal payment you already made ({pending['paidSats']:,} sats, payment hash "
-                f"{pending['paymentHash']}) could not be credited: the server answered HTTP {status}. "
-                "The saved credential was cleared, so calling this tool again would pay a new "
-                "invoice. Do not re-run it for this payment; contact support@lightningenable.com "
-                "with the payment hash."
+                f"The renewal payment you already made ({_sats_phrase(pending['paidSats'])}payment "
+                f"hash {pending['paymentHash']}) could not be credited: the server answered HTTP "
+                f"{status}{code_part}. The saved credential at {path} was removed, so calling this "
+                "tool again would pay a new invoice. Do not re-run it for this payment; contact "
+                f"{SUPPORT_EMAIL} with the payment hash."
+            ),
+        }, indent=2)
+
+    kept = {**base, "credentialSaved": True, "credentialFile": path, "credentialExpiresInHours": hours}
+    saved = _saved_sentence(pending)
+    way_out = _way_out_sentence(pending, hours)
+    again = (
+        f"You can call {TOOL_NAME} again to resend the same credential; it does not pay a new invoice."
+    )
+
+    if outcome == "action":
+        action = _RESEND_ACTION_REQUIRED[(status, raw_code)]
+        return json.dumps({
+            **kept,
+            "retryable": False,
+            "actionRequired": action,
+            "message": _action_message(action, pending, hours),
+        }, indent=2)
+
+    if outcome == "unexpected_402":
+        return json.dumps({
+            **kept,
+            "retryable": False,
+            "message": (
+                "Lightning Enable answered the resend with HTTP 402 (payment required), which is "
+                "unexpected for a paid credential. Nothing was paid: this tool does not pay on a "
+                f"resend. {saved} Contact {SUPPORT_EMAIL} with the payment hash. {again} {way_out}"
+            ),
+        }, indent=2)
+
+    if outcome == "unrecognized":
+        return json.dumps({
+            **kept,
+            "retryable": False,
+            "message": (
+                f"Lightning Enable refused the resend with HTTP {status}{code_part}, an answer this "
+                "tool does not recognize (unrecognized), so it kept the paid credential rather than "
+                f"discard a payment that may still be creditable. This call paid nothing. {saved} "
+                f"Contact {SUPPORT_EMAIL} with the payment hash. {again} {way_out}"
             ),
         }, indent=2)
 
@@ -360,22 +686,15 @@ async def _resubmit(
     wait = min(max(retry_after if retry_after is not None else DEFAULT_RETRY_AFTER_SECONDS, 1),
                _MAX_RETRY_AFTER_SECONDS)
     return json.dumps({
-        "success": False,
-        "resubmitted": True,
+        **kept,
         "retryable": True,
         "retryAfterSeconds": wait,
-        "credentialSaved": True,
-        "error": error,
-        "errorCode": error_code,
-        "statusCode": status,
-        "activation": no_payment_this_call,
-        "previousPayment": previous_payment,
         "message": (
-            f"Resent the renewal payment you already made (payment hash {pending['paymentHash']}); "
-            "Lightning Enable could not credit it yet. This is temporary and this call paid "
-            f"nothing. The paid credential is kept: call {TOOL_NAME} again in about {wait} seconds "
-            "and it is resent again, without a new invoice. If this keeps happening, contact "
-            "support@lightningenable.com with the payment hash."
+            f"Resent the renewal payment you already made; Lightning Enable could not credit it "
+            f"yet (HTTP {status}). This is temporary and this call paid nothing. {saved} Call "
+            f"{TOOL_NAME} again in about {wait} seconds: it resends the same paid credential and "
+            f"does not pay a new invoice. {way_out} If this keeps happening, contact "
+            f"{SUPPORT_EMAIL} with the payment hash."
         ),
     }, indent=2)
 
@@ -529,6 +848,7 @@ async def _renew(
     # Declared outside the try so the except handler can report whether a payment was
     # observed when the client raises AFTER the renewal settled.
     receipt_scope: PaymentReceiptScope | None = None
+    renew_url: str | None = None
     try:
         # The client would happily send a blank X-Api-Key, so the gate lives here,
         # before any invoice is minted.
@@ -539,8 +859,14 @@ async def _renew(
 
         # A paid credential the server could not credit yet (temporary 503): resend THAT,
         # never a new invoice. No wallet is involved, so no budget gate or confirmation.
-        pending = _load_pending(api_key, renew_url)
-        if pending is not None:
+        # A file that is there but unusable stops the call: it may hold an uncredited
+        # payment. An expired one is moved aside; the NEXT call renews (never this one).
+        state, pending = _load_pending(api_key, renew_url)
+        if state == "unusable":
+            return _unusable_result(*pending)
+        if state == "found":
+            if _is_expired(pending["savedAt"]):
+                return _expired_result(pending)
             return await _resubmit(pending, api_client, api_key, renew_url)
 
         if l402_client is None:
@@ -646,37 +972,41 @@ async def _renew(
         # spend is ALREADY recorded inside the client; the job here is the agent-facing
         # signal, or the agent reads a retryable error and pays again.
         amount_paid = getattr(e, "amount_paid", None)
-        if amount_paid:
-            from ..l402_client import L402RedirectError
+        receipt_seen = receipt_scope is not None and receipt_scope.receipt_written is not None
+        from ..l402_client import L402RedirectError
 
-            payment_hash = _derive_payment_hash(getattr(e, "l402_token", None))
-            # A paid redirect: the client's text says "call this tool again with that URL",
-            # and its message carries no "HTTP nnn" — so it would otherwise read as an
-            # in-flight payment. This tool never returns the token, so replace both.
-            paid_redirect = isinstance(e, L402RedirectError)
-            if paid_redirect:
-                status_code = e.status_code
+        paid_redirect = isinstance(e, L402RedirectError)
+        if paid_redirect and amount_paid:
+            status_code = e.status_code
 
-            # Temporary 503 after a VERIFIED paid token: nothing credited, and the same
-            # credential is credited at most once on a retry. Keep it so the next call
-            # resends it; only if it cannot be kept is this the do-not-re-run case.
-            credential_saved: bool | None = None
-            if (
-                not paid_redirect
-                and status_code == 503
-                and error_code in RETRYABLE_AFTER_PAYMENT
-                and api_key
-            ):
-                credential_saved = _save_pending(
-                    api_key, _renew_url(), getattr(e, "l402_token", None), amount_paid
+        # Temporary 503 after a VERIFIED paid token: nothing credited, and the same
+        # credential is credited at most once on a retry. Keep it so the next call resends
+        # it; only if it cannot be kept is this the do-not-re-run case. Saved whenever the
+        # tool knows a payment was made (the client's amount OR the wallet seam's receipt)
+        # and holds the credential — same rule as the .NET port.
+        credential_saved: bool | None = None
+        token = getattr(e, "l402_token", None)
+        if (
+            (amount_paid or receipt_seen)
+            and not paid_redirect
+            and status_code == 503
+            and error_code in RETRYABLE_AFTER_PAYMENT
+            and api_key
+            and renew_url
+            and token
+        ):
+            saved = _save_pending(api_key, renew_url, token, amount_paid or 0)
+            credential_saved = saved is not None
+            if saved is not None:
+                return _paid_retryable_result(
+                    safe_error, error_code, amount_paid or 0,
+                    (receipt_scope.receipt_written if receipt_scope else None) or False,
+                    _derive_payment_hash(token),
+                    saved,
                 )
-                if credential_saved:
-                    return _paid_retryable_result(
-                        safe_error, error_code, amount_paid,
-                        (receipt_scope.receipt_written if receipt_scope else None) or False,
-                        payment_hash,
-                    )
 
+        if amount_paid:
+            payment_hash = _derive_payment_hash(token)
             return json.dumps({
                 "success": False,
                 "retryable": False,
@@ -714,7 +1044,11 @@ async def _renew(
         # amount: still flag it, so the agent does not read a bare error as retryable.
         receipt_written = receipt_scope.receipt_written if receipt_scope else None
         if receipt_written is not None:
+            receipt_only: dict[str, Any] = {}
+            if credential_saved is not None:
+                receipt_only["credentialSaved"] = credential_saved
             return json.dumps({
+                **receipt_only,
                 "success": False,
                 "receipt_written": receipt_written,
                 "error": f"Error renewing Lightning Enable subscription: {safe_error}",

@@ -1,5 +1,8 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using LightningEnable.Mcp.Models;
 using LightningEnable.Mcp.Services;
 using LightningEnable.Mcp.Tools;
@@ -36,6 +39,8 @@ public class RenewSubscriptionToolTests : IDisposable
     private const string FixturePreimage = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
     private const string FixtureMacaroon = "fixture-string-macaroon";
     private const string ServerPaymentHash = "fixture-string-payment-hash";
+    private const string DefaultRenewUrl = "https://api.lightningenable.com/api/merchant/subscription/renew";
+    private const string WireRenewUrl = "https://api.example.test/api/merchant/subscription/renew";
 
     private const string RenewedJson =
         "{\"success\":true,\"alreadyCredited\":false,\"planTier\":\"individual\"," +
@@ -81,7 +86,10 @@ public class RenewSubscriptionToolTests : IDisposable
             RemainingSessionBudgetUsd = 50.00m
         };
 
-    private Task<string> Renew(int maxSats = 50_000, string? confirmationNonce = null, bool withBudget = false) =>
+    // apiUrl stands in for the raw LIGHTNING_ENABLE_API_URL value (default: production), so no
+    // test depends on, or mutates, the process environment.
+    private Task<string> Renew(int maxSats = 50_000, string? confirmationNonce = null, bool withBudget = false,
+        string apiUrl = FirstPartyOrigin.DefaultApiBaseUrl) =>
         RenewSubscriptionTool.RenewCoreAsync(
             maxSats,
             confirmationNonce,
@@ -90,7 +98,8 @@ public class RenewSubscriptionToolTests : IDisposable
             budgetService: withBudget ? _budgetServiceMock.Object : null,
             apiService: _apiServiceMock.Object,
             pendingDirectory: _pendingDir,
-            cancellationToken: CancellationToken.None);
+            cancellationToken: CancellationToken.None,
+            apiUrlOverride: apiUrl);
 
     // ----- API key -----
 
@@ -635,7 +644,7 @@ public class RenewSubscriptionToolTests : IDisposable
 
     private void SetupRedeem(ApiCallResult result) =>
         _apiServiceMock
-            .Setup(a => a.RedeemSubscriptionRenewalAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Setup(a => a.RedeemSubscriptionRenewalAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(result);
 
     private static ApiCallResult RedeemOk(string body = RenewedJson) => new()
@@ -645,7 +654,7 @@ public class RenewSubscriptionToolTests : IDisposable
         Data = (System.Text.Json.Nodes.JsonObject)System.Text.Json.Nodes.JsonNode.Parse(body)!
     };
 
-    private static ApiCallResult RedeemProblem(int status, string code, int? retryAfter = null) => new()
+    private static ApiCallResult RedeemProblem(int status, string? code, int? retryAfter = null) => new()
     {
         Success = false,
         HttpStatus = status,
@@ -728,7 +737,7 @@ public class RenewSubscriptionToolTests : IDisposable
 
         // Exactly one paid fetch across both calls, and the resend carried that payment's credential.
         VerifyFetchedTimes(Times.Once());
-        _apiServiceMock.Verify(a => a.RedeemSubscriptionRenewalAsync(FixtureMacaroon, FixturePreimage, It.IsAny<CancellationToken>()), Times.Once);
+        _apiServiceMock.Verify(a => a.RedeemSubscriptionRenewalAsync(DefaultRenewUrl, FixtureMacaroon, FixturePreimage, It.IsAny<CancellationToken>()), Times.Once);
         // A resend spends nothing, so it is not budget-gated or confirmed.
         _budgetServiceMock.Verify(b => b.CheckApprovalLevelAsync(It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Never);
         result.Should().NotContain(FixturePreimage).And.NotContain(FixtureMacaroon).And.NotContain(FixtureApiKey);
@@ -767,7 +776,7 @@ public class RenewSubscriptionToolTests : IDisposable
         await Renew();
 
         _apiServiceMock
-            .Setup(a => a.RedeemSubscriptionRenewalAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Setup(a => a.RedeemSubscriptionRenewalAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ThrowsAsync(new HttpRequestException("connection reset"));
         var result = await Renew();
 
@@ -809,7 +818,7 @@ public class RenewSubscriptionToolTests : IDisposable
         var result = await Renew();
 
         JsonDocument.Parse(result).RootElement.GetProperty("success").GetBoolean().Should().BeTrue();
-        _apiServiceMock.Verify(a => a.RedeemSubscriptionRenewalAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        _apiServiceMock.Verify(a => a.RedeemSubscriptionRenewalAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
         VerifyFetchedTimes(Times.Exactly(2));
     }
 
@@ -860,5 +869,358 @@ public class RenewSubscriptionToolTests : IDisposable
         json.GetProperty("hint").GetString().Should().Contain("temporary").And.Contain("Nothing was charged")
             .And.NotContain("same answer");
         PendingFiles().Should().BeEmpty();
+    }
+
+    // ----- Resend outcome mapping (review B1) -----
+    //
+    // On the resend the status alone does not decide whether the paid credential can still be
+    // credited: the API sends transient 4xx on this path (429 from three limiters, 408 from the
+    // front end). Only a recognised terminal error CODE removes the file; anything unrecognised
+    // keeps it. Parity: python tests/test_renew_subscription.py TestResendMapping.
+
+    private async Task<string> SavedThenResend(ApiCallResult resend)
+    {
+        SetupPaidRetryable503();
+        await Renew();
+        SetupRedeem(resend);
+        return await Renew();
+    }
+
+    private string PendingFileFor(string renewUrl = DefaultRenewUrl, string apiKey = FixtureApiKey) =>
+        PendingRenewalStore.FilePathFor(_pendingDir, apiKey, renewUrl);
+
+    [Theory]
+    [InlineData(429, "Too many requests", 9, 9)]
+    [InlineData(429, "Too many failed authentication attempts", 120, 60)]
+    [InlineData(429, "fixture_renewal_bucket", null, 5)]
+    [InlineData(408, null, null, 5)]
+    [InlineData(425, null, 3, 3)]
+    [InlineData(502, null, null, 5)]
+    [InlineData(307, null, null, 5)]
+    public async Task Resend_TransientAnswer_KeepsTheFile_StaysRetryable_HonoursRetryAfter(
+        int status, string? code, int? retryAfter, int expectedWait)
+    {
+        var result = await SavedThenResend(RedeemProblem(status, code, retryAfter));
+
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("success").GetBoolean().Should().BeFalse();
+        json.GetProperty("retryable").GetBoolean().Should().BeTrue();
+        json.GetProperty("retryAfterSeconds").GetInt32().Should().Be(expectedWait);
+        json.GetProperty("credentialSaved").GetBoolean().Should().BeTrue();
+        json.GetProperty("statusCode").GetInt32().Should().Be(status);
+        json.GetProperty("activation").GetProperty("paid").GetBoolean().Should().BeFalse();
+        var path = PendingFiles().Single();
+        json.GetProperty("credentialFile").GetString().Should().Be(path);
+        var message = json.GetProperty("message").GetString();
+        message.Should().Contain(path).And.Contain(ExpectedPaymentHash()).And.Contain("hours").And.Contain("move");
+        json.GetProperty("credentialExpiresInHours").ValueKind.Should().Be(JsonValueKind.Number);
+        VerifyFetchedTimes(Times.Once());
+    }
+
+    [Theory]
+    [InlineData(409, "stripe_subscription_active", "card subscription")]
+    [InlineData(403, "account_disabled", "support@lightningenable.com")]
+    [InlineData(401, "Invalid API key", "LIGHTNING_ENABLE_API_KEY")]
+    [InlineData(401, "API key required", "LIGHTNING_ENABLE_API_KEY")]
+    public async Task Resend_ActionableRefusal_KeepsTheFile_NotAutoRetryable_SaysWhatToDo(int status, string code, string needle)
+    {
+        var result = await SavedThenResend(RedeemProblem(status, code));
+
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("success").GetBoolean().Should().BeFalse();
+        json.GetProperty("retryable").GetBoolean().Should().BeFalse();
+        json.GetProperty("credentialSaved").GetBoolean().Should().BeTrue();
+        json.GetProperty("statusCode").GetInt32().Should().Be(status);
+        var path = PendingFiles().Single();
+        json.GetProperty("credentialFile").GetString().Should().Be(path);
+        json.GetProperty("message").GetString().Should()
+            .Contain(path).And.Contain(ExpectedPaymentHash()).And.Contain("saved").And.Contain(needle);
+        VerifyFetchedTimes(Times.Once());
+        result.Should().NotContain(FixturePreimage).And.NotContain(FixtureMacaroon).And.NotContain(FixtureApiKey);
+    }
+
+    [Theory]
+    [InlineData(400, "invalid_authorization")]
+    [InlineData(401, "invalid_l402_token")]
+    [InlineData(409, "business_plan_contact_support")]
+    [InlineData(409, "not_eligible")]
+    public async Task Resend_TerminalCode_RemovesTheFile_SaysContactSupport(int status, string code)
+    {
+        var result = await SavedThenResend(RedeemProblem(status, code));
+
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("success").GetBoolean().Should().BeFalse();
+        json.GetProperty("retryable").GetBoolean().Should().BeFalse();
+        json.GetProperty("credentialRemoved").GetBoolean().Should().BeTrue();
+        var file = json.GetProperty("credentialFile").GetString()!;
+        file.Should().EndWith(".json");
+        json.GetProperty("warning").GetString().Should()
+            .Contain("support@lightningenable.com").And.Contain(ExpectedPaymentHash()).And.Contain(file);
+        VerifyFetchedTimes(Times.Once());
+        PendingFiles().Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(409, "fixture_unknown_code")]
+    [InlineData(404, null)]
+    [InlineData(403, "invalid_l402_token")]
+    [InlineData(409, "prepaid_cap_reached")]
+    public async Task Resend_UnrecognisedFourXx_KeepsTheFile_FailSafe_AndSaysSo(int status, string? code)
+    {
+        var result = await SavedThenResend(RedeemProblem(status, code));
+
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("success").GetBoolean().Should().BeFalse();
+        json.GetProperty("retryable").GetBoolean().Should().BeFalse();
+        json.GetProperty("credentialSaved").GetBoolean().Should().BeTrue();
+        var path = PendingFiles().Single();
+        json.GetProperty("message").GetString().Should().Contain("unrecognized").And.Contain(path);
+        VerifyFetchedTimes(Times.Once());
+    }
+
+    [Fact]
+    public async Task Resend_402_PaysNothing_KeepsTheFile_ReportsUnexpected()
+    {
+        var result = await SavedThenResend(new ApiCallResult { Success = false, HttpStatus = 402, ErrorMessage = "API returned 402" });
+
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("success").GetBoolean().Should().BeFalse();
+        json.GetProperty("retryable").GetBoolean().Should().BeFalse();
+        json.GetProperty("credentialSaved").GetBoolean().Should().BeTrue();
+        json.GetProperty("activation").GetProperty("paid").GetBoolean().Should().BeFalse();
+        json.GetProperty("message").GetString().Should().Contain("unexpected");
+        PendingFiles().Should().ContainSingle();
+        VerifyFetchedTimes(Times.Once());
+        _apiServiceMock.Verify(a => a.RedeemSubscriptionRenewalAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    // ----- The resend goes to the URL the credential was paid at (review S1) -----
+
+    [Theory]
+    [InlineData("${LIGHTNING_ENABLE_API_URL}", DefaultRenewUrl)]
+    [InlineData("  https://api.example.test/  ", WireRenewUrl)]
+    public async Task Resend_UsesTheNormalizedRenewUrl_TheCredentialWasSavedFor(string rawApiUrl, string expected)
+    {
+        SetupPaidRetryable503();
+        await Renew(apiUrl: rawApiUrl);
+        _l402ClientMock.Verify(c => c.PostFirstPartyAuthenticatedAsync(
+            expected, It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Once);
+
+        SetupRedeem(RedeemOk());
+        var result = await Renew(apiUrl: rawApiUrl);
+
+        JsonDocument.Parse(result).RootElement.GetProperty("success").GetBoolean().Should().BeTrue();
+        _apiServiceMock.Verify(a => a.RedeemSubscriptionRenewalAsync(
+            expected, FixtureMacaroon, FixturePreimage, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public void RenewUrl_PaddedOrPlaceholderBase_NormalizesLikePython()
+    {
+        RenewSubscriptionTool.BuildRenewUrl("\t https://api.example.test// \n").Should().Be(WireRenewUrl);
+        RenewSubscriptionTool.BuildRenewUrl("  ${LIGHTNING_ENABLE_API_URL}  ").Should().Be(DefaultRenewUrl);
+    }
+
+    // ----- A file that exists but cannot be used is never treated as absent (review S2) -----
+
+    private string SeedPending(DateTimeOffset? savedAt = null, string preimage = FixturePreimage, string? path = null)
+    {
+        Directory.CreateDirectory(_pendingDir);
+        path ??= PendingFileFor();
+        var o = new JsonObject
+        {
+            ["version"] = 1,
+            ["renewUrl"] = DefaultRenewUrl,
+            ["macaroon"] = FixtureMacaroon,
+            ["preimage"] = preimage,
+            ["paymentHash"] = PendingRenewalStore.PaymentHashOf(preimage),
+            ["paidSats"] = 25_000,
+            ["savedAt"] = (savedAt ?? DateTimeOffset.UtcNow).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture),
+        };
+        File.WriteAllText(path, o.ToJsonString());
+        return path;
+    }
+
+    [Theory]
+    [InlineData("unreadable")]
+    [InlineData("corrupt")]
+    [InlineData("malformed")]
+    public async Task PendingFilePresentButUnusable_RefusesToPay_NamesThePath(string kind)
+    {
+        var path = PendingFileFor();
+        Directory.CreateDirectory(_pendingDir);
+        switch (kind)
+        {
+            case "unreadable": Directory.CreateDirectory(path); break; // exists, cannot be read as a file
+            case "corrupt": File.WriteAllText(path, "{fixture-string-not-json"); break;
+            default:
+                File.WriteAllText(path, "{\"renewUrl\":\"" + DefaultRenewUrl + "\",\"macaroon\":\"" + FixtureMacaroon +
+                                        "\",\"preimage\":\"fixture-string-not-a-preimage\"}");
+                break;
+        }
+        SetupSuccessfulFetch();
+        SetupRedeem(RedeemOk());
+
+        var result = await Renew(withBudget: true);
+
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("success").GetBoolean().Should().BeFalse();
+        json.GetProperty("retryable").GetBoolean().Should().BeFalse();
+        json.GetProperty("activation").GetProperty("paid").GetBoolean().Should().BeFalse();
+        json.GetProperty("credentialFile").GetString().Should().Be(path);
+        json.GetProperty("error").GetString().Should().Contain(path).And.Contain("move");
+        VerifyNeverFetched();
+        _budgetServiceMock.Verify(b => b.CheckApprovalLevelAsync(It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Never);
+        _apiServiceMock.Verify(a => a.RedeemSubscriptionRenewalAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        (File.Exists(path) || Directory.Exists(path)).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task Save_KeepsAnExistingDifferentCredential_AndSaysSo()
+    {
+        var otherPreimage = new string('a', 64);
+        var primary = PendingFileFor();
+        _l402ClientMock
+            .Setup(c => c.PostFirstPartyAuthenticatedAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                // Another server process saved its own paid credential in the meantime.
+                SeedPending(preimage: otherPreimage);
+                return L402FetchResult.Failed(
+                    "https://x/api/merchant/subscription/renew", Unavailable503("renewal_unavailable"), 503,
+                    paidAmountSats: 25_000, l402Token: $"{FixtureMacaroon}:{FixturePreimage}", protocol: "L402");
+            });
+
+        var result = await Renew();
+
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("retryable").GetBoolean().Should().BeTrue();
+        json.GetProperty("credentialSaved").GetBoolean().Should().BeTrue();
+        JsonNode.Parse(File.ReadAllText(primary))!["preimage"]!.GetValue<string>().Should().Be(otherPreimage);
+        var saved = json.GetProperty("credentialFile").GetString()!;
+        saved.Should().NotBe(primary).And.Contain(ExpectedPaymentHash()[..16]);
+        JsonNode.Parse(File.ReadAllText(saved))!["preimage"]!.GetValue<string>().Should().Be(FixturePreimage);
+        json.GetProperty("otherCredentialFile").GetString().Should().Be(primary);
+        json.GetProperty("message").GetString().Should().Contain(primary);
+        PendingFiles().Should().HaveCount(2);
+    }
+
+    [Fact]
+    public async Task CredentialSavedBesideAnother_IsResent_OnceTheFirstIsGone()
+    {
+        var other = new string('a', 64);
+        var side = Path.Combine(_pendingDir,
+            $"{Path.GetFileNameWithoutExtension(PendingFileFor())}-{PendingRenewalStore.PaymentHashOf(other)[..16]}.json");
+        SeedPending(preimage: other, path: side);
+        SetupRedeem(RedeemOk());
+
+        var result = await Renew();
+
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("success").GetBoolean().Should().BeTrue();
+        json.GetProperty("resubmitted").GetBoolean().Should().BeTrue();
+        _apiServiceMock.Verify(a => a.RedeemSubscriptionRenewalAsync(DefaultRenewUrl, FixtureMacaroon, other, It.IsAny<CancellationToken>()), Times.Once);
+        VerifyNeverFetched();
+        PendingFiles().Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Save_TempFileNameIsUniquePerWrite_AnotherWritersTempIsUntouched()
+    {
+        var primary = PendingFileFor();
+        Directory.CreateDirectory(_pendingDir);
+        var foreignTmp = primary + ".tmp";
+        File.WriteAllText(foreignTmp, "fixture-string-other-writer");
+        SetupPaidRetryable503();
+
+        await Renew();
+
+        File.ReadAllText(foreignTmp).Should().Be("fixture-string-other-writer");
+        File.Exists(primary).Should().BeTrue();
+        Directory.GetFiles(_pendingDir, "*.tmp").Should().BeEquivalentTo(new[] { foreignTmp });
+    }
+
+    [Fact]
+    public async Task Save_TightensAnExistingDirectory_OnPosix()
+    {
+        if (OperatingSystem.IsWindows()) return; // POSIX permissions only
+        Directory.CreateDirectory(_pendingDir);
+        File.SetUnixFileMode(_pendingDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                                          | UnixFileMode.GroupRead | UnixFileMode.GroupExecute
+                                          | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+        SetupPaidRetryable503();
+
+        await Renew();
+
+        File.GetUnixFileMode(_pendingDir).Should().Be(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+
+    [Fact]
+    public async Task Messages_DoNotDependOnTheMachineCulture()
+    {
+        var previous = CultureInfo.CurrentCulture;
+        try
+        {
+            CultureInfo.CurrentCulture = new CultureInfo("de-DE");
+            SetupPaidRetryable503();
+
+            var result = await Renew();
+
+            var message = JsonDocument.Parse(result).RootElement.GetProperty("message").GetString();
+            message.Should().Contain("25,000 sats").And.NotContain("25.000");
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = previous;
+        }
+    }
+
+    // ----- Expiry and the way out (review S3) -----
+
+    [Fact]
+    public async Task ExpiredCredential_IsMovedAside_NotResent_NothingPaid_NextCallRenews()
+    {
+        var path = SeedPending(savedAt: DateTimeOffset.UtcNow.AddDays(-8));
+        SetupSuccessfulFetch();
+        SetupRedeem(RedeemOk());
+
+        var result = await Renew();
+
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("success").GetBoolean().Should().BeFalse();
+        json.GetProperty("retryable").GetBoolean().Should().BeFalse();
+        json.GetProperty("credentialExpired").GetBoolean().Should().BeTrue();
+        json.GetProperty("paymentHash").GetString().Should().Be(ExpectedPaymentHash());
+        json.GetProperty("activation").GetProperty("paid").GetBoolean().Should().BeFalse();
+        var moved = json.GetProperty("credentialFile").GetString()!;
+        moved.Should().EndWith(".expired");
+        json.GetProperty("warning").GetString().Should()
+            .Contain("support@lightningenable.com").And.Contain(ExpectedPaymentHash()).And.Contain(moved);
+        File.Exists(path).Should().BeFalse();
+        File.Exists(path + ".expired").Should().BeTrue();
+        VerifyNeverFetched();
+        _apiServiceMock.Verify(a => a.RedeemSubscriptionRenewalAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        result.Should().NotContain(FixturePreimage).And.NotContain(FixtureMacaroon).And.NotContain(FixtureApiKey);
+
+        // The NEXT call renews normally.
+        var next = await Renew();
+        JsonDocument.Parse(next).RootElement.GetProperty("success").GetBoolean().Should().BeTrue();
+        VerifyFetchedTimes(Times.Once());
+    }
+
+    [Fact]
+    public async Task CredentialInsideItsLife_IsStillResent_WithTimeLeft()
+    {
+        SeedPending(savedAt: DateTimeOffset.UtcNow.AddDays(-6));
+        SetupRedeem(RedeemProblem(503, "renewal_unavailable", 5));
+
+        var result = await Renew();
+
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("retryable").GetBoolean().Should().BeTrue();
+        json.GetProperty("credentialExpiresInHours").GetInt32().Should().Be(23);
+        json.GetProperty("message").GetString().Should().Contain("about 23 hours").And.Contain("own risk");
+        VerifyNeverFetched();
     }
 }

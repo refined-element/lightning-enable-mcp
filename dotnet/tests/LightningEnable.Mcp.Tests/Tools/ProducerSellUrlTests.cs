@@ -488,7 +488,68 @@ public sealed class ProducerSellUrlTests : IDisposable
         note.Should().NotContain("only the first answer");
     }
 
-    // ── Errors ───────────────────────────────────────────────────────────────────────
+    // ── Key not saved: the claim stays open until the key is on disk ─────────────────
+
+    private const string RotatedKey = "test-rotated-key-not-a-credential-0002"; // gitleaks:allow
+
+    [Fact]
+    public async Task UnwritableKeyLocation_KeepsThePaidToken_AndARetryReplaysAndFinalizes()
+    {
+        // Both places the key can go are unwritable: config.json is malformed (never
+        // overwritten) and the per-claim key file path is occupied by a directory.
+        File.WriteAllText(_configPath, "fixture-string-not-json {");
+        var blocker = Path.Combine(_dir, "claim-claimed-weather-api.key");
+        Directory.CreateDirectory(blocker);
+        QueueQuoteAndChallenge();
+        _claim.Responses.Enqueue(new ClaimHttpResponse(200, ClaimedJson()));
+
+        var raw = await SellAsync();
+        var result = Parse(raw);
+
+        var expected = Fixture().RootElement.GetProperty("keyNotSaved");
+        var state = OnlyState();
+        state["phase"]!.GetValue<string>().Should().Be(expected.GetProperty("phase").GetString(),
+            "a claim is never finalized before its key is on disk");
+        state["macaroon"]!.GetValue<string>().Should().Be(Macaroon);
+        state["preimage"]!.GetValue<string>().Should().Be(Preimage);
+        result.GetProperty("success").GetBoolean().Should().BeFalse(raw);
+        result.GetProperty("error").GetString().Should().Be(expected.GetProperty("error").GetString());
+        result.GetProperty("stage").GetString().Should().Be(expected.GetProperty("stage").GetString());
+        result.GetProperty("paid").GetBoolean().Should().BeTrue();
+        result.GetProperty("accountCreated").GetBoolean().Should().BeTrue();
+        result.GetProperty("retryable").GetBoolean().Should().BeTrue();
+        result.GetProperty("apiKeyStorage").GetProperty("written").GetBoolean().Should().BeFalse();
+        result.GetProperty("apiKey").GetString().Should().Be(FreshKey, "the key is still shown in this change");
+        result.GetProperty("message").GetString().Should().Contain("not saved");
+        result.GetProperty("keyRecovery").GetProperty("stateFile").GetString().Should().Be(StateFiles().Single());
+        AssertNoSecrets(raw);
+
+        // The location becomes writable; the same arguments replay without paying, and the
+        // server's rotated key is stored before the claim is finalized.
+        Directory.Delete(blocker);
+        _claim.Responses.Enqueue(new ClaimHttpResponse(200,
+            ClaimedJson(replayed: true, apiKey: RotatedKey, keyRotated: true)));
+
+        var raw2 = await SellAsync();
+        var result2 = Parse(raw2);
+
+        result2.GetProperty("success").GetBoolean().Should().BeTrue(raw2);
+        result2.GetProperty("apiKey").GetString().Should().Be(RotatedKey);
+        result2.GetProperty("apiKeyStorage").GetProperty("written").GetBoolean().Should().BeTrue();
+        File.ReadAllText(blocker).Trim().Should().Be(RotatedKey);
+        VerifyPaid(Times.Once());
+        _claim.Posts.Should().HaveCount(3);
+        _claim.Posts[2].Authorization.Should().Be($"L402 {Macaroon}:{Preimage}");
+        _claim.Posts[2].Body.Should().Be(_claim.Posts[0].Body);
+        AssertNoSecrets(raw2);
+
+        var marker = OnlyState();
+        marker["phase"]!.GetValue<string>().Should().Be("redeemed");
+        marker["keyLocation"]!.GetValue<string>().Should().Be("key_file");
+        marker.ToJsonString().Should().NotContain(Macaroon).And.NotContain(Preimage);
+    }
+
+    // ── Errors───────────────────────────────────────────────────────────────────────
 
     private static JsonDocument Fixture() =>
         JsonDocument.Parse(File.ReadAllText(SharedFixture.Path("l402-producer-sell-url.json")));

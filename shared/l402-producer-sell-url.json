@@ -88,6 +88,12 @@
     "invalid_target_url"
   ],
   "maxRedeemAttempts": 4,
+  "keyNotSaved": {
+    "_comment": "A paid claim whose API key could not be stored is NOT finalized: the state file stays at this phase with the paid token, and the result carries this error and stage. Calling sell_url again with the same arguments replays without paying, stores the rotated key, and only then writes the redeemed marker.",
+    "error": "api_key_not_saved",
+    "stage": "key_storage",
+    "phase": "paid"
+  },
   "canonicalBody": {
     "_comment": "One serialization for the claim body in both ports: keys in this order, compact separators, UTF-8, no HTML escaping, and only the quote, the backslash and control characters escaped (\\b \\f \\n \\r \\t named, others as lowercase \\u00xx). This equals Python json.dumps(separators=(',', ':'), ensure_ascii=False). The body bytes sent and the state file name sell-<sha256(utf8 body)[:16]>.json both come from it.",
     "inputs": {

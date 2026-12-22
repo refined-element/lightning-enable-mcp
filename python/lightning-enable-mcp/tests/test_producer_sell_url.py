@@ -181,7 +181,11 @@ def ledger_with_record():
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     """Isolated config dir, no merchant key in the environment, instant retries, 150-sat invoices."""
-    monkeypatch.delenv("LIGHTNING_ENABLE_API_KEY", raising=False)
+    for name in (
+        "LIGHTNING_ENABLE_API_KEY", "LIGHTNING_ENABLE_CONTAINER", "LIGHTNING_ENABLE_HOSTED",
+        "LIGHTNING_ENABLE_PERSISTENT_STORAGE",
+    ):
+        monkeypatch.delenv(name, raising=False)
     delays: list[float] = []
 
     async def fake_sleep(seconds):
@@ -422,9 +426,11 @@ class TestHappyPath:
         assert result["listing"]["listed"] is False
         assert result["apiKeyStorage"]["location"] == "config"
         assert str(env["config"]) in result["apiKeyNote"]
-        assert "shown once" in result["apiKeyNote"]
+        assert "not shown" in result["apiKeyNote"]
 
-        assert raw.count(FRESH_KEY) == 1
+        # Credential boundary: stored, never returned.
+        assert "apiKey" not in result
+        assert FRESH_KEY not in raw
         assert json.loads(env["config"].read_text())["lightningEnableApiKey"] == FRESH_KEY
         assert_no_secrets(raw)
 
@@ -476,7 +482,7 @@ class TestHappyPath:
 
         assert result["success"] is True, raw
         assert result["keyRotated"] is True
-        assert result["apiKey"] == FRESH_KEY
+        assert "apiKey" not in result and FRESH_KEY not in raw
         assert result["apiKeyStorage"]["location"] == "key_file"
         note = result["apiKeyNote"]
         assert "rotated" in note and "only valid one" in note
@@ -544,7 +550,7 @@ class TestKeyNotSaved:
         assert result["accountCreated"] is True
         assert result["retryable"] is True
         assert result["apiKeyStorage"]["written"] is False
-        assert result["apiKey"] == FRESH_KEY, "the key is still shown in this change"
+        assert "apiKey" not in result and FRESH_KEY not in raw, "never shown, not even now"
         assert "not saved" in result["message"]
         assert result["keyRecovery"]["stateFile"] == str(state_files(env)[0])
         assert_no_secrets(raw)
@@ -559,7 +565,7 @@ class TestKeyNotSaved:
         result2, raw2 = await call(env)
 
         assert result2["success"] is True, raw2
-        assert result2["apiKey"] == ROTATED_KEY
+        assert "apiKey" not in result2 and ROTATED_KEY not in raw2
         assert result2["apiKeyStorage"]["written"] is True
         assert blocker.read_text().strip() == ROTATED_KEY
         env["wallet"].pay_invoice.assert_awaited_once()
@@ -819,7 +825,7 @@ class TestAmbiguousPayments:
         gate.set()
         results = [r for r, _ in await asyncio.gather(first, second)]
 
-        assert sum(1 for r in results if "apiKey" in r) == 1
+        assert sum(1 for r in results if r.get("apiKeyStorage", {}).get("written") and not r.get("alreadyClaimed")) == 1
         assert sum(1 for r in results if r.get("alreadyClaimed")) == 1
         assert env["wallet"].pay_invoice.await_count == 1
         assert env["stub"].quote_calls == 1
@@ -914,7 +920,8 @@ class TestRedeem:
         result, raw = await call(env)
 
         assert result["success"] is True, raw
-        assert result["apiKey"] == FRESH_KEY
+        assert "apiKey" not in result and FRESH_KEY not in raw
+        assert result["apiKeyStorage"]["written"] is True
         assert stub.quote_calls == 1
         assert len(stub.post_requests) == posts_before + 1
         assert stub.post_requests[-1].headers["authorization"] == f"L402 {MACAROON}:{PREIMAGE}"

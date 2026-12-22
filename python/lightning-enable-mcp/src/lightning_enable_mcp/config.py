@@ -684,16 +684,14 @@ class ConfigurationService:
             default_config = self._create_default_configuration()
             json_data = json.dumps(default_config.to_dict(), indent=2)
 
-            with open(self._config_file_path, "w", encoding="utf-8") as f:
-                f.write(json_data)
+            # F-12 + credential boundary: the config can hold wallet credentials in
+            # plaintext, so it is written like every other credential file (owner-only
+            # before any content, atomic, read back), under the config lock, and only
+            # when no other process created it in the meantime.
+            from .credential_store import create_config_if_missing
 
-            # F-12: lock down permissions on the config file. It can hold
-            # wallet credentials in plaintext (NWC connection strings, LND
-            # macaroon, Strike API key) — default 0644 leaves them
-            # world-readable on shared machines / CI runners. The helper
-            # handles both POSIX (chmod 0600) and Windows (icacls
-            # inheritance:r + grant current user full) paths internally.
-            _restrict_file_permissions(self._config_file_path)
+            if not create_config_if_missing(self._config_file_path, json_data):
+                return
 
             # Print first-run setup message
             print("", file=sys.stderr)

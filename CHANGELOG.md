@@ -5,6 +5,93 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
 
 ## [Unreleased]
 
+### Changed (breaking for anything that read `apiKey`)
+
+- **The new merchant API key is no longer returned in any tool result.** `create_lightning_enable_account`
+  and `l402_producer(action="sell_url")` save the key on the machine running the MCP server and report
+  where it went; the key never enters the conversation, the transcript or the model's context. This is
+  transcript hygiene: it keeps the key out of the chat, it does not sandbox the agent from the server's
+  own files. The `apiKey` field is removed from every result on every path (success, replay,
+  already-claimed, key-not-saved).
+  - **New field `apiKeyStorage`:** `{ written, location, path, active, host, error }`. `location` is
+    `config` (the `lightningEnableApiKey` slot in `~/.lightning-enable/config.json`), `key_file` or
+    `none`; `path` is absolute on the MCP server's machine (`host: "mcp_server"`), or `null` when nothing
+    was written; `written` is true only after the file was written owner-only and read back; `active`
+    says whether the server will use the key after a restart. `sell_url` adds `replacedRotatedKey`.
+    Signup keeps `config { written, path, key }` (`key` is the field name, never the value).
+  - **Where the key goes:** the config slot when it is empty or already holds the same key; otherwise
+    its own owner-only file beside the config, `account-<merchantId>.key` (signup) or
+    `claim-<proxyId>.key` (sell_url). A `LIGHTNING_ENABLE_API_KEY` in the environment counts as another
+    account's key. A different key is never overwritten. **Signup used to overwrite the config's key;
+    it no longer does.**
+  - **Migration:** a script or agent that read `result.apiKey` now reads `apiKeyStorage.path` (and
+    `apiKeyStorage.active`). A person who needs the key itself opens that file on the MCP server's
+    machine; `apiKeyNote` says where it is and does not tell the agent to read it. The `sell_url`
+    `verification.token` is unchanged.
+- **Storage preflight before paying (both tools).** Before any invoice is minted or paid, the tools refuse
+  with `storage_not_durable` when `LIGHTNING_ENABLE_CONTAINER=1` or `LIGHTNING_ENABLE_HOSTED=1` is set
+  without `LIGHTNING_ENABLE_PERSISTENT_STORAGE=1`, and with `storage_not_writable` when a probe file
+  cannot be created in the config directory. Both carry `stage: "preflight"`, `paid: false`,
+  `retryable: true` and a `message`. The `sell_url` quote, an already-claimed claim and the replay of a
+  paid claim are never refused. **The Docker image now sets `LIGHTNING_ENABLE_CONTAINER=1`**:
+  `docker-compose.yml` sets `LIGHTNING_ENABLE_PERSISTENT_STORAGE=1` with its named volume, and a
+  `docker run` needs `-v lightning-enable-config:/home/mcpuser/.lightning-enable -e
+  LIGHTNING_ENABLE_PERSISTENT_STORAGE=1` to create an account.
+- **Key not saved after payment.** `sell_url`: `success: false`, `error: "api_key_not_saved"`,
+  `stage: "key_storage"`, `paid: true`, `accountCreated: true`, `retryable: true`, `keyRecovery`; the claim
+  stays paid, and calling again with the same arguments replays it without paying and stores the rotated
+  key. **That retry works only for a limited time:** the server accepts a paid claim token for about an
+  hour after the challenge (the limit is set by the server), so fix the location and call again promptly.
+  The new `keyRecovery.retryDeadlineNote` says so; `keyRecovery.tokenExpiresAt` keeps its name and value
+  but is the invoice's expiry from the 402, not this deadline. Signup (which tries the fallback file first): the same fields with `retryable: false` and
+  `recovery { method: "dashboard", dashboardUrl, instructions }` (sign in with the signup email,
+  Settings, regenerate the key). Do not pay again: signup has no replay.
+- **Paid `sell_url` claims: no open-ended retry, and a route once the token is gone.** Every recovery
+  block of a paid claim (`api_key_not_saved`, `payment_unproven`, `payment_state_unknown`,
+  `sell_url_failed` and other phase-2 failures with `paid: true`) carries the same `retryDeadlineNote`
+  (about an hour from the challenge, set by the server; it names the time the challenge arrived, which
+  the claim state now records as `challengedAt`, when known). The claim stays `paid` after that refusal:
+  each later call replays once and gets the same answer. A claim in phase `paid` whose replay the server refuses
+  with `invalid_l402_token` no longer answers "a new claim is a new payment": it keeps `paid: true`,
+  `retryable: false` and the server's `error`, says the paid token is no longer accepted so the key
+  cannot be re-issued through this tool, and adds `recovery { method, dashboardUrl?, paymentHash,
+  instructions }`: `dashboard` (sign in with the claim's recovery email, Settings, regenerate the API
+  key) when the claim had `recovery_email`, else `support` (write to support@lightningenable.com with the
+  payment hash). Do not pay again and do not start a new claim for the same URL. An
+  `invalid_l402_token` before payment is unchanged.
+- **Parity details (both ports):** `apiKeyStorage.active` is true when `LIGHTNING_ENABLE_API_KEY`
+  equals the stored key (only a different value makes it false); `config.json.lock` is removed on
+  release only while it still holds this process's own token; a signup answer without a merchant id
+  stores its key in `account-unknown-<random>.key`; the `sell_url` redeemed marker keeps the key's
+  SHA-256 so an already-claimed answer can report `active`; both preflight refusals carry `directory`
+  and `host: "mcp_server"`.
+- **`recoveryWarning`** on the `sell_url` quote and success when the claim has neither
+  `recovery_email` nor `recovery_nostr_pubkey`: the stored file is then the account's only copy of its
+  credential. `recoveryEmailWarning` is unchanged.
+- **Wallet guidance no longer asks a person to paste an NWC connection string in chat.** The preferred
+  route is `setup_wallet(action="connect")`; the manual route is the person setting
+  `NWC_CONNECTION_STRING` in the server's configuration themselves. The `nwc_connection_string`
+  arguments of `setup_wallet` and `configure_receive` still work, described as direct configuration that
+  an agent never asks a person for. `configure_receive` refusals now point at secret-free routes
+  (reuse the server's own NWC wallet, `sell_url` with a Lightning Address, or the dashboard).
+
+### Fixed
+
+- **`sell_url` never finalizes a paid claim before its API key is saved.** When the key could not be
+  written, the claim used to be marked redeemed anyway, dropping its token, so the result was the key's
+  only copy and the claim could not be replayed. The claim now stays `paid` and a retry replays it.
+- **One writer for credential files.** The config, the NWC connection, key files and claim state are
+  written through one helper: a temp file restricted to the owner while still empty, fsync, atomic
+  rename, read-back check. Writes to `config.json` take one cross-process lock (`config.json.lock`,
+  10 s to acquire, taken over after 30 s stale).
+- **An unparseable or non-object `config.json` is never replaced.** Saving an NWC connection used to
+  overwrite a config that was not a JSON object; it now refuses and says why.
+- **No credential in results or logs:** every string `sell_url` copies from a server problem body into
+  `problem` (nested values included) now goes through the pattern scrub as well as the literal redactor.
+  Also: the signup error path no longer echoes `server`, the logged
+  exception is scrubbed, every literal key value is redacted from results and log records on these
+  paths, and `setup_wallet` no longer repeats a wallet probe error that quotes the connection string.
+
 ## [2.6.1] - 2026-12-17
 
 ### Fixed

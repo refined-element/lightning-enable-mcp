@@ -26,8 +26,11 @@ Money safety: "Nothing was charged" is said only for refusals known to happen be
 wallet. Any other failure after the wallet may have been asked is ``payment_state_unknown``
 with ``paid: "unknown"``, and this tool never pays that claim again.
 
-Secrets: the macaroon and preimage never enter a tool result; the API key enters exactly one
-result per issue, after it has been stored.
+Secrets: the macaroon, the preimage and the new merchant API key never enter a tool result.
+The key is stored (the config slot when free, else ``claim-<proxyId>.key``, see
+``_api_key_storage``) and reported in ``apiKeyStorage``; its literal value is redacted from
+every result and log record on this path. Storage is checked before anything is minted or
+paid (``storage_not_durable`` / ``storage_not_writable``); a paid claim always finishes.
 
 Mirrors ``dotnet/src/LightningEnable.Mcp/Tools/ProducerSellUrl.cs``; both are pinned to
 ``shared/l402-producer-sell-url.json``, including one canonical body serialization.
@@ -50,9 +53,16 @@ from urllib.parse import urlsplit
 import httpx
 
 from .._version import USER_AGENT_PYTHON
+from ..credential_store import (
+    redact_secrets,
+    register_secret,
+    secret_scope,
+    storage_preflight,
+    write_credential_file,
+)
 from ..idempotent_wallet import _derive_operation_id
+from . import _api_key_storage as keys
 from . import sanitize_error
-from .create_account import _merge_api_key_into_config
 from .pay_challenge import pay_l402_challenge
 
 if TYPE_CHECKING:
@@ -177,6 +187,17 @@ _FALLBACK_BODY_RULE = (
     "payment unusable, so call sell_url again with exactly the same arguments."
 )
 
+#: Added to the quote and the success result when the claim has no recovery contact
+#: (``shared/credential-boundary.json`` ``recoveryWarningField``).
+RECOVERY_WARNING_FIELD = "recoveryWarning"
+RECOVERY_WARNING = (
+    "This claim has no recovery contact (no recovery_email and no recovery_nostr_pubkey). Its "
+    "API key will be the account's only credential: it is saved on the machine running the MCP "
+    "server and is never shown in this conversation, so if that file is lost the account can "
+    "be recovered only through support@lightningenable.com. Add a recovery contact unless "
+    "you are sure the MCP server's storage is kept."
+)
+
 RECOVERY_EMAIL_WARNING = (
     "An email that already belongs to a Lightning Enable account is refused only after payment "
     "(merchant_exists), and the paid claim cannot be reused for a different body. Use an email "
@@ -184,7 +205,7 @@ RECOVERY_EMAIL_WARNING = (
 )
 
 REPLAY_ROTATED_NOTE = (
-    "This claim was replayed, so the server rotated the account's API key: the key returned here "
+    "This claim was replayed, so the server rotated the account's API key: the newly stored key "
     "is now the only valid one, and any earlier key for this account no longer works."
 )
 
@@ -192,6 +213,40 @@ REPLAY_WITHOUT_KEY_NOTE = (
     "The server answered this replay without an API key. A replay normally rotates the key and "
     "returns the new one; if the account's key is lost, recover it with the recovery binding, or "
     "contact support with the payment hash."
+)
+
+#: Recovery results of a paid claim: the retry is not open-ended. The server checks a claim
+#: token's expiry before it looks for a receipt, and claim tokens live about an hour from the
+#: challenge (server-set). The 402's ``expiresAt`` (``tokenExpiresAt``) is the INVOICE expiry.
+def retry_deadline_note(challenged_at: Optional[str]) -> str:
+    """``retryDeadlineNote``: the same words in every recovery block of a paid claim. The time
+    the challenge arrived is named when the state recorded it (older state files did not)."""
+    when = f" (the challenge was issued at {challenged_at})" if challenged_at else ""
+    return (
+        "The server accepts this claim's paid token only for a limited time after the "
+        f"challenge was issued: about an hour, set by the server{when}. tokenExpiresAt is the "
+        "invoice's expiry, not this deadline. Fix the problem and call sell_url again with "
+        "exactly the same arguments promptly. After that window the server refuses the replay "
+        "(invalid_l402_token): the payment is not lost and the account may already exist, but "
+        "the API key can no longer be re-issued through this tool. Recovery is then the "
+        "dashboard: sign in with the claim's recovery email and regenerate the API key; with no "
+        "recovery email, write to support@lightningenable.com with the payment hash. Never pay "
+        "again for the same claim."
+    )
+
+
+RETRY_WINDOW_SENTENCE = (
+    " The retry works only for about an hour after the challenge (set by the server), so fix "
+    "the location and call again promptly; after that, see keyRecovery.retryDeadlineNote."
+)
+
+#: ``invalid_l402_token`` on a claim already in phase ``paid``: the token is no longer accepted.
+PAID_TOKEN_REFUSED_MESSAGE = (
+    "The claim payment was made, and if an earlier call reported success or api_key_not_saved, "
+    "the account and endpoint exist. The paid token is no longer accepted by the server (it is "
+    "valid for about an hour after the challenge), so the API key cannot be re-issued through "
+    "this tool. Recover as described in recovery.instructions. Do not pay again and do not "
+    "start a new claim for the same URL."
 )
 
 #: A paid claim whose API key could not be stored (``shared/l402-producer-sell-url.json``
@@ -287,20 +342,10 @@ class ClaimStateConflict(RuntimeError):
     """A save would move the state file backwards."""
 
 
-def _restrict(path: Path) -> None:
-    try:
-        from ..config import _restrict_file_permissions
-
-        _restrict_file_permissions(path)
-    except Exception:  # noqa: BLE001 — best effort
-        pass
-
-
 def _write_restricted(path: Path, contents: str) -> None:
-    """Create the file empty, restrict it to the owner, THEN write the secret."""
-    path.write_text("", encoding="utf-8")
-    _restrict(path)
-    path.write_text(contents, encoding="utf-8")
+    """The one credential writer: a temp file beside ``path``, owner-only while empty, then
+    the content, fsync, an atomic rename and a read-back. Raises on any failure."""
+    write_credential_file(path, contents)
 
 
 def state_file_name(body: str) -> str:
@@ -319,6 +364,8 @@ _STATE_FIELDS = {
     "manifestUrl": "manifest_url",
     "keyLocation": "key_location",
     "keyPath": "key_path",
+    "keySha256": "key_sha256",
+    "challengedAt": "challenged_at",
     "redeemedAt": "redeemed_at",
 }
 
@@ -342,6 +389,12 @@ class ClaimState:
     manifest_url: Optional[str] = None
     key_location: Optional[str] = None
     key_path: Optional[str] = None
+    #: SHA-256 of the key this claim stored (or is about to store), so a rotated key replaces
+    #: only this claim's own key in the config slot, never another account's.
+    key_sha256: Optional[str] = None
+    #: When the 402 challenge arrived (UTC, whole seconds, ``Z``): the claim token's validity
+    #: (about an hour, server-set) runs from about then.
+    challenged_at: Optional[str] = None
     redeemed_at: Optional[str] = None
     _file: Path = field(init=False)
 
@@ -442,10 +495,8 @@ class ClaimState:
             value = getattr(self, attr)
             if key not in data and value is not None:
                 data[key] = value
-        # Write-then-rename; the temp file is restricted before the secrets go in.
-        tmp = self._file.with_name(self._file.name + ".tmp")
-        _write_restricted(tmp, json.dumps(data, indent=2))
-        os.replace(tmp, self._file)
+        # Write-then-rename through the one writer; restricted before the secrets go in.
+        _write_restricted(self._file, json.dumps(data, indent=2))
 
     def delete(self) -> None:
         try:
@@ -555,8 +606,9 @@ def _recovery_block(state: ClaimState) -> dict:
             "The claim payment is spent; do not pay again. The saved file holds the exact claim "
             "body and the paid token (macaroon and preimage). Do not edit it and never paste its "
             "contents into chat. To retry, call l402_producer(action=\"sell_url\") again with "
-            "exactly the same arguments before the token expires; the tool skips the payment and "
-            "redeems the saved token. By hand: POST the file's \"body\" byte for byte to "
+            "exactly the same arguments promptly (see retryDeadlineNote: the server accepts the "
+            "saved token for only about an hour after the challenge). The tool skips the "
+            "payment and redeems the saved token. By hand: POST the file's \"body\" byte for byte to "
             f"{state.claim_url} with Content-Type: application/json and Authorization: L402 "
             "<macaroon>:<preimage> taken from the file. If it keeps failing, contact "
             "support@lightningenable.com with the payment hash only."
@@ -575,6 +627,48 @@ def _recovery_block(state: ClaimState) -> dict:
         "stateFile": state.file_path,
         "tokenExpiresAt": state.expires_at,
         "instructions": instructions,
+        "retryDeadlineNote": retry_deadline_note(state.challenged_at),
+    }
+
+
+def _claim_recovery_email(state: ClaimState) -> Optional[str]:
+    """The recovery email in the saved claim body, if it has one."""
+    try:
+        recovery = json.loads(state.body).get("recovery")
+    except (ValueError, AttributeError):
+        return None
+    email = recovery.get("email") if isinstance(recovery, dict) else None
+    return email if isinstance(email, str) and email else None
+
+
+def _paid_token_refused_recovery(state: ClaimState) -> dict:
+    """Where to go when a paid claim's token is no longer accepted: never a payment."""
+    email = _claim_recovery_email(state)
+    if email:
+        dashboard = f"{_api_base_url()}/dashboard"
+        return {
+            "method": "dashboard",
+            "dashboardUrl": dashboard,
+            "paymentHash": state.payment_hash,
+            "instructions": (
+                f"The claim is paid; do not pay again and do not start a new claim for the same "
+                f"URL. A person signs in at {dashboard} with the claim's recovery email "
+                f"({email}) using the emailed sign-in link, opens Settings, and regenerates the "
+                "API key, then sets it as LIGHTNING_ENABLE_API_KEY in the MCP server's "
+                "environment themselves and restarts the server. If no account exists for that "
+                "email, write to support@lightningenable.com with the payment hash "
+                f"({state.payment_hash})."
+            ),
+        }
+    return {
+        "method": "support",
+        "paymentHash": state.payment_hash,
+        "instructions": (
+            "The claim is paid; do not pay again and do not start a new claim for the same URL. "
+            "The claim has no recovery email, so the API key can be re-issued only by support: "
+            f"write to support@lightningenable.com with the payment hash ({state.payment_hash}), "
+            "never the saved state file's contents."
+        ),
     }
 
 
@@ -615,11 +709,30 @@ def _paid(state: ClaimState, code: str, message: str, detail: Optional[str] = No
     return _dumps(result)
 
 
-def _already_claimed(s: ClaimState) -> str:
+def _stored_storage(s: ClaimState, config_path: str) -> dict:
+    """``apiKeyStorage`` for a claim whose key was stored by an earlier call."""
+    if s.key_location in (keys.LOCATION_CONFIG, keys.LOCATION_KEY_FILE) and s.key_path:
+        storage = keys.storage_result(
+            True,
+            s.key_location,
+            s.key_path,
+            keys.is_active(s.key_location, True, s.key_sha256, config_path),
+            None,
+        )
+    else:
+        storage = keys.storage_result(
+            False, keys.LOCATION_NONE, None, False, "no API key was stored for this claim"
+        )
+    storage["replacedRotatedKey"] = False
+    return storage
+
+
+def _already_claimed(s: ClaimState, config_path: str) -> str:
     key_sentence = (
-        f"The API key was stored in {s.key_path} and is not shown again."
+        f"The API key was stored on the machine running the MCP server, in {s.key_path}, and "
+        "is never shown."
         if s.key_path
-        else "The API key was shown only in the first result."
+        else "No API key was stored for this claim."
     )
     return _dumps(
         {
@@ -632,7 +745,7 @@ def _already_claimed(s: ClaimState) -> str:
             "proxyUrl": s.proxy_url,
             "manifestUrl": s.manifest_url,
             "paymentHash": s.payment_hash,
-            "apiKeyStorage": {"location": s.key_location, "path": s.key_path},
+            "apiKeyStorage": _stored_storage(s, config_path),
             "redeemedAt": s.redeemed_at,
             "message": (
                 f"This exact claim was already completed at {s.redeemed_at}. Nothing was paid "
@@ -669,6 +782,11 @@ def _problem_result(
     message, retryable = describe(code, status)
     if paid and code == "merchant_exists":
         message = MERCHANT_EXISTS_AFTER_PAYMENT
+    token_refused = (
+        paid and code == "invalid_l402_token" and state is not None and state.phase == PAID
+    )
+    if token_refused:
+        message, retryable = PAID_TOKEN_REFUSED_MESSAGE, False
     result: dict[str, Any] = {
         "success": False,
         "action": "sell_url",
@@ -690,16 +808,34 @@ def _problem_result(
     if attempts is not None:
         result["redeemAttempts"] = attempts
     if problem:
-        extras = {k: v for k, v in problem.items() if k not in _PROBLEM_CORE and v is not None}
+        extras = {
+            k: _scrub_problem_value(v)
+            for k, v in problem.items()
+            if k not in _PROBLEM_CORE and v is not None
+        }
         if extras:
             result["problem"] = extras
-    if paid and state is not None:
+    if token_refused:
+        result["recovery"] = _paid_token_refused_recovery(state)
+    elif paid and state is not None:
         result["recovery"] = _recovery_block(state)
     elif not paid:
         result["note"] = (
             "A refusal before payment costs nothing. Fix the named field and call sell_url again."
         )
     return _dumps(result)
+
+
+def _scrub_problem_value(value: Any) -> Any:
+    """Pattern-scrub every string copied from a server problem body, nested ones included
+    (the literal redactor runs on the whole result as well)."""
+    if isinstance(value, str):
+        return sanitize_error(value, 500)
+    if isinstance(value, list):
+        return [_scrub_problem_value(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _scrub_problem_value(v) for k, v in value.items()}
+    return value
 
 
 def _http_problem(response: ClaimHttpResponse, stage: str) -> str:
@@ -716,7 +852,12 @@ def _http_problem(response: ClaimHttpResponse, stage: str) -> str:
 
 
 def _quote_result(
-    quote: dict, terms_version: str, accept_terms: Optional[str], name: str, has_recovery_email: bool
+    quote: dict,
+    terms_version: str,
+    accept_terms: Optional[str],
+    name: str,
+    has_recovery_email: bool,
+    has_recovery: bool = False,
 ) -> str:
     mismatch = bool(accept_terms and accept_terms.strip())
     prefix = (
@@ -748,26 +889,16 @@ def _quote_result(
     }
     if has_recovery_email:
         result["recoveryEmailWarning"] = RECOVERY_EMAIL_WARNING
+    if not has_recovery:
+        result[RECOVERY_WARNING_FIELD] = RECOVERY_WARNING
     return _dumps(result)
 
 
 # ── API key storage ──────────────────────────────────────────────────────────────────
 
 
-def _read_config_key(config_path: Path) -> Optional[str]:
-    try:
-        if not config_path.exists():
-            return None
-        data = json.loads(config_path.read_text(encoding="utf-8"))
-        value = data.get(_CONFIG_KEY) if isinstance(data, dict) else None
-        return value if isinstance(value, str) else None
-    except Exception:  # noqa: BLE001
-        return None
-
-
 def _key_file_path(config_path: str, proxy_id: str) -> Path:
-    safe_id = re.sub(r"[^a-z0-9-]", "-", proxy_id.lower())
-    return Path(config_path).parent / f"claim-{safe_id}.key"
+    return keys.key_file_path(config_path, "claim", proxy_id)
 
 
 def plan_key_target(
@@ -776,34 +907,24 @@ def plan_key_target(
     """Where the key goes: the config slot when it is empty (and no key is in the environment),
     already holds this key, or holds this claim's own key that a replay just rotated.
     Otherwise another account owns the slot, so ``claim-<proxyId>.key`` beside it."""
-    if replace_config:
-        return "config", config_path
-    existing = os.getenv("LIGHTNING_ENABLE_API_KEY")
-    if not existing or existing.startswith("${"):
-        existing = _read_config_key(Path(config_path))
-    if not existing or existing == api_key:
-        return "config", config_path
-    return "key_file", str(_key_file_path(config_path, proxy_id))
+    return keys.plan_key_target(
+        config_path, _key_file_path(config_path, proxy_id), api_key, replace_config
+    )
 
 
-def write_key(location: str, config_path: str, proxy_id: str, api_key: str) -> dict:
-    if location == "config":
-        ok, written_path, _error = _merge_api_key_into_config(api_key, config_path)
-        if ok:
-            return {"written": True, "location": "config", "path": written_path, "error": None}
-        # An unparseable config is never overwritten; fall back to the key file.
-    key_path = _key_file_path(config_path, proxy_id)
-    try:
-        key_path.parent.mkdir(parents=True, exist_ok=True)
-        _write_restricted(key_path, api_key + "\n")
-        return {"written": True, "location": "key_file", "path": str(key_path), "error": None}
-    except Exception as e:  # noqa: BLE001
-        return {
-            "written": False,
-            "location": "none",
-            "path": str(key_path),
-            "error": sanitize_error(str(e)),
-        }
+def write_key(
+    location: str,
+    config_path: str,
+    proxy_id: str,
+    api_key: str,
+    may_replace: Optional[Callable[[str], bool]] = None,
+) -> dict:
+    """Write the key where planned (falling back to the claim's key file) and return the
+    ``apiKeyStorage`` block. ``may_replace`` is consulted, under the config lock, before a
+    DIFFERENT key in the config slot is replaced; without it, it never is."""
+    return keys.store_api_key(
+        config_path, _key_file_path(config_path, proxy_id), api_key, location, may_replace
+    )
 
 
 def store_api_key(config_path: str, proxy_id: str, api_key: str) -> dict:
@@ -848,7 +969,24 @@ def _verification_block(raw: Any, config_path: str, proxy_id: str) -> Optional[d
     return block
 
 
-def _success_result(claimed: dict, state: ClaimState, config_path: str, now: datetime) -> str:
+def keys_store(
+    location: str,
+    config_path: str,
+    proxy_id: str,
+    api_key: str,
+    may_replace: Optional[Callable[[str], bool]],
+) -> dict:
+    """``write_key`` through the shared storage module (looked up at call time)."""
+    return write_key(location, config_path, proxy_id, api_key, may_replace)
+
+
+def _success_result(
+    claimed: dict,
+    state: ClaimState,
+    config_path: str,
+    now: datetime,
+    has_recovery: bool = False,
+) -> str:
     proxy = claimed.get("proxy") if isinstance(claimed.get("proxy"), dict) else {}
     proxy_id = proxy.get("proxyId") or "claim"
     replayed = claimed.get("replayed") is True
@@ -881,52 +1019,73 @@ def _success_result(claimed: dict, state: ClaimState, config_path: str, now: dat
 
     stored: Optional[dict] = None
     if isinstance(api_key, str) and api_key:
+        # From here on the literal key is redacted from every result and log record.
+        register_secret(api_key)
         # A rotated key replaces this claim's earlier key where that one was stored: the old key
-        # is dead. The target is recorded in the state file BEFORE the key is written.
-        replace_config = key_rotated and state.key_location == "config"
+        # is dead. It may replace only THIS claim's own key (recognised by its fingerprint),
+        # never another account's key that reached the slot meanwhile. The target and the
+        # fingerprint are recorded in the state file BEFORE the key is written.
+        previous_fingerprint = state.key_sha256
+        replace_config = key_rotated and state.key_location == keys.LOCATION_CONFIG
         location, path = plan_key_target(config_path, proxy_id, api_key, replace_config)
+        may_replace: Optional[Callable[[str], bool]] = None
+        if replace_config:
+            def may_replace(current: str) -> bool:
+                # States written before fingerprints existed keep the earlier behaviour.
+                return (
+                    previous_fingerprint is None
+                    or keys.fingerprint(current) == previous_fingerprint
+                )
         state.key_location, state.key_path = location, path
+        state.key_sha256 = keys.fingerprint(api_key)
         state.save()
-        stored = write_key(location, config_path, proxy_id, api_key)
+        stored = keys_store(location, config_path, proxy_id, api_key, may_replace)
         if stored["location"] != location:
             state.key_location, state.key_path = stored["location"], stored["path"]
             state.save()
 
-        result["apiKey"] = api_key
-        result["apiKeyStorage"] = dict(
-            stored, replacedRotatedKey=bool(replace_config and stored["location"] == "config")
-        )
-        only = (
-            " With no recovery binding it is the account's only credential."
-            if recovery == "none"
-            else ""
-        )
-        lead = REPLAY_ROTATED_NOTE if (replayed or key_rotated) else "This API key is shown once, here."
+        replaced = bool(replace_config and stored["location"] == keys.LOCATION_CONFIG)
+        result["apiKeyStorage"] = dict(stored, replacedRotatedKey=replaced)
+        lead = REPLAY_ROTATED_NOTE + " " if (replayed or key_rotated) else ""
         if not stored["written"]:
-            where = (
-                f" It could not be saved ({stored['error']}). The claim stays open: make the "
+            note = (
+                "The new API key could not be saved on the machine running the MCP server "
+                f"({stored['error']}) and is not shown here. The claim stays open: make the "
                 "location writable, then call sell_url again with exactly the same arguments. "
-                "That replays the paid claim without paying, the server rotates the key (this one "
-                "then stops working), and the new key is stored."
-            )
-        elif stored["location"] == "config":
-            where = (
-                f" It replaced this claim's earlier key in {stored['path']} ({_CONFIG_KEY}); "
-                "restart the MCP server so l402_producer uses it."
-                if replace_config
-                else f" It is stored in {stored['path']} as {_CONFIG_KEY}; restart the MCP server "
-                "so l402_producer uses it."
+                "That replays the paid claim without paying, the server rotates the key, and the "
+                "new key is stored." + RETRY_WINDOW_SENTENCE
             )
         else:
-            where = (
-                " Another account's key is already configured, so this one was stored in "
-                f"{stored['path']} (readable only by you) instead of config.json. Set "
-                "LIGHTNING_ENABLE_API_KEY to it to manage this proxy."
+            note = keys.storage_note(stored)
+            if replaced:
+                note += " It replaced this claim's earlier key, which no longer works."
+            note += keys.HUMAN_ONLY
+        only = (
+            " With no recovery contact, the stored file is the account's only copy of its "
+            "credential."
+            if recovery == "none" or not has_recovery
+            else ""
+        )
+        result["apiKeyNote"] = lead + note + only
+    else:
+        result["apiKeyStorage"] = dict(
+            keys.storage_result(
+                False, keys.LOCATION_NONE, None, False,
+                "the server returned no API key for this claim, so there was nothing to store",
+            ),
+            replacedRotatedKey=False,
+        )
+        if replayed:
+            result["apiKeyNote"] = REPLAY_WITHOUT_KEY_NOTE
+            result["paymentHash"] = state.payment_hash
+        else:
+            result["apiKeyNote"] = (
+                "This claim was made with an existing account's API key, so no new key was "
+                "issued and nothing was stored."
             )
-        result["apiKeyNote"] = lead + where + only
-    elif replayed:
-        result["apiKeyNote"] = REPLAY_WITHOUT_KEY_NOTE
-        result["paymentHash"] = state.payment_hash
+
+    if not has_recovery:
+        result[RECOVERY_WARNING_FIELD] = RECOVERY_WARNING
 
     if stored is not None and not stored["written"]:
         # The key is not on disk, so the claim is NOT finalized: the state stays 'paid' with the
@@ -944,6 +1103,7 @@ def _success_result(claimed: dict, state: ClaimState, config_path: str, now: dat
                 "so the claim is not finished. Do not pay again and do not change the arguments. "
                 "Make the key location writable, then call sell_url again with exactly the same "
                 "arguments: it replays the paid claim without paying and stores the new key."
+                + RETRY_WINDOW_SENTENCE
             ),
         )
         return _dumps(result)
@@ -989,7 +1149,9 @@ async def _redeem(state: ClaimState, ctx: "_Ctx") -> str:
             if response.status == 200:
                 claimed = _parse_object(response.body)
                 if claimed is not None:
-                    return _success_result(claimed, state, ctx.config_path, ctx.clock())
+                    return _success_result(
+                        claimed, state, ctx.config_path, ctx.clock(), ctx.has_recovery
+                    )
             status = response.status
             problem = _parse_object(response.body)
             code = "claim_failed" if response.status == 200 else _code_for(response.status, problem)
@@ -1135,6 +1297,7 @@ class _Ctx:
     confirmation_nonce: Optional[str]
     has_recovery_email: bool
     clock: Callable[[], datetime]
+    has_recovery: bool = False
 
 
 #: Serializes calls for the same claim body within this process.
@@ -1150,6 +1313,15 @@ def _default_config_path() -> str:
         return str(Path.home() / ".lightning-enable" / "config.json")
 
 
+def _preflight(ctx: "_Ctx") -> Optional[str]:
+    """Refuse before minting or paying when storage cannot keep the new key."""
+    config_dir = Path(ctx.config_path).parent
+    refusal = storage_preflight([config_dir, config_dir / "claim"], config_dir)
+    if refusal is None:
+        return None
+    return _dumps({"success": False, "action": "sell_url", **refusal})
+
+
 async def _run(
     ctx: _Ctx,
     state_dir: Path,
@@ -1162,17 +1334,24 @@ async def _run(
         saved = ClaimState.load(state_dir, body)
         if saved is not None:
             if saved.phase == REDEEMED:
-                return _already_claimed(saved)
+                return _already_claimed(saved, ctx.config_path)
             if saved.phase == PAID:
+                # Paid: always allowed to finish, whatever the storage environment says.
                 return await _redeem(saved, ctx)
             if saved.phase == PAYING:
                 # The wallet may have been asked. Only the ledger can prove it was not.
                 if ctx.ledger is not None and not _ledger_knows(ctx.ledger, saved.invoice):
+                    refusal = _preflight(ctx)
+                    if refusal is not None:
+                        return refusal
                     saved.phase = CHALLENGE
                     saved.save(allow_downgrade_from_paying=True)
                     return await _pay_then_redeem(saved, ctx)
                 return _unknown(saved, None)
             if not saved.is_expired(ctx.clock()):
+                refusal = _preflight(ctx)
+                if refusal is not None:
+                    return refusal
                 return await _pay_then_redeem(saved, ctx)
             saved.delete()  # a challenge the wallet never saw, and expired: worth nothing
 
@@ -1198,11 +1377,20 @@ async def _run(
         )
 
     if body is None or not accept_terms or accept_terms.strip() != terms_version:
-        return _quote_result(quote, terms_version, accept_terms, service_name, ctx.has_recovery_email)
+        return _quote_result(
+            quote, terms_version, accept_terms, service_name, ctx.has_recovery_email,
+            ctx.has_recovery,
+        )
 
     # ── 2. Phase 1: the 402. ─────────────────────────────────────────────────────────
     if not ctx.wallet:
         return _no_wallet("phase1")
+
+    # Storage first: the key is never printed, so storage that cannot keep it must refuse
+    # before an invoice exists.
+    refusal = _preflight(ctx)
+    if refusal is not None:
+        return refusal
 
     try:
         challenge_response = await ctx.claim_client.post(body, None)
@@ -1237,6 +1425,7 @@ async def _run(
         expires_at=str(challenge.get("expiresAt")) if challenge.get("expiresAt") else None,
         price_sats=challenge_sats,
         phase=CHALLENGE,
+        challenged_at=ctx.clock().astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     )
     state.save()  # before paying: a crash from here on is recoverable
     return await _pay_then_redeem(state, ctx)
@@ -1261,7 +1450,40 @@ async def sell_url(
     config_path: Optional[str] = None,
     now: Optional[Callable[[], datetime]] = None,
 ) -> str:
-    """Turn ``target_url`` plus ``lightning_address`` into a paid L402 endpoint."""
+    """Turn ``target_url`` plus ``lightning_address`` into a paid L402 endpoint.
+
+    The new merchant API key is stored on the MCP server's machine and never returned; every
+    result and log record on this path has its literal value redacted."""
+    with secret_scope():
+        return redact_secrets(
+            await _sell_url(
+                target_url, lightning_address, default_price_sats, name, description,
+                recovery_email, recovery_nostr_pubkey, list_publicly, accept_terms,
+                confirmation_nonce, claim_client, wallet, budget_service,
+                payment_history_service, operation_ledger, config_path, now,
+            )
+        )
+
+
+async def _sell_url(
+    target_url: Optional[str],
+    lightning_address: Optional[str],
+    default_price_sats: Optional[int],
+    name: Optional[str],
+    description: Optional[str],
+    recovery_email: Optional[str],
+    recovery_nostr_pubkey: Optional[str],
+    list_publicly: bool,
+    accept_terms: Optional[str],
+    confirmation_nonce: Optional[str],
+    claim_client: Optional[ProducerClaimClient],
+    wallet: Any,
+    budget_service: "BudgetService | None",
+    payment_history_service: "PaymentHistoryService | None",
+    operation_ledger: "OperationLedger | None",
+    config_path: Optional[str],
+    now: Optional[Callable[[], datetime]],
+) -> str:
     # ── Local checks: nothing is sent, nothing is minted. ────────────────────────────
     target_url = (target_url or "").strip()
     lightning_address = (lightning_address or "").strip()
@@ -1316,6 +1538,7 @@ async def sell_url(
         confirmation_nonce=confirmation_nonce,
         has_recovery_email=email is not None,
         clock=now or (lambda: datetime.now(timezone.utc)),
+        has_recovery=email is not None or pubkey is not None,
     )
 
     body: Optional[str] = None
@@ -1336,7 +1559,7 @@ async def sell_url(
                 lock.release()
     except Exception as e:  # noqa: BLE001
         # Whatever escaped, the file says whether money may have moved.
-        logger.warning("sell_url stopped: %s", type(e).__name__)
+        logger.warning("sell_url stopped: %s", type(e).__name__)  # never the message
         saved = ClaimState.load(state_dir, body) if body is not None else None
         if saved is not None and saved.phase == PAID:
             return _paid(
@@ -1347,5 +1570,5 @@ async def sell_url(
         if saved is not None and saved.phase == PAYING:
             return _unknown(saved, sanitize_error(str(e), 300))
         if saved is not None and saved.phase == REDEEMED:
-            return _already_claimed(saved)
+            return _already_claimed(saved, config_path)
         return _failure("sell_url_failed", f"sell_url failed: {sanitize_error(str(e))}", "unknown")

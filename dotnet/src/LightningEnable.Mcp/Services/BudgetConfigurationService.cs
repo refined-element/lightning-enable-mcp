@@ -184,14 +184,15 @@ public class BudgetConfigurationService : IBudgetConfigurationService
 
             var defaultConfig = CreateDefaultConfiguration();
             var json = JsonSerializer.Serialize(defaultConfig, JsonOptions);
-            File.WriteAllText(_configFilePath, json);
 
-            // F-12: lock down config-file permissions. The file may hold
-            // wallet credentials in plaintext (NWC connection strings, LND
-            // macaroon, Strike API key) — default OS perms (0644 on Unix,
-            // ACL inheritance on Windows) leave them readable by other
-            // accounts on shared machines / CI runners.
-            RestrictFilePermissions(_configFilePath);
+            // F-12: the file may hold wallet credentials in plaintext (NWC connection strings,
+            // LND macaroon, Strike API key), so it goes through the one credential writer:
+            // owner-only before any content, atomic, under the config lock, and never over a
+            // file another process created in the meantime.
+            if (!ConfigFile.CreateIfMissing(_configFilePath, json))
+            {
+                return;
+            }
 
             Console.Error.WriteLine();
             Console.Error.WriteLine("╔══════════════════════════════════════════════════════════════════╗");
@@ -326,6 +327,72 @@ public class BudgetConfigurationService : IBudgetConfigurationService
     /// logged but non-fatal — the file is already on disk and we don't want
     /// permission-tightening failure to hard-block first-run setup.
     /// </summary>
+    /// <summary>
+    /// Strict variant for the credential writer: restricts <paramref name="path"/> to the current
+    /// user and reports whether that actually happened. POSIX: mode 0600, then verified. Windows:
+    /// <c>icacls /inheritance:r /grant:r *&lt;current user SID&gt;:F</c>, which must exit 0.
+    /// Never logs; the caller decides what a failure means (for a credential file, not written).
+    /// </summary>
+    internal static bool TryRestrictFilePermissions(string path, out string? error)
+    {
+        error = null;
+        try
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                var mode = File.GetUnixFileMode(path);
+                if ((mode & ~(UnixFileMode.UserRead | UnixFileMode.UserWrite)) != 0)
+                {
+                    error = $"mode is {mode} after restricting";
+                    return false;
+                }
+                return true;
+            }
+
+            var sid = System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value;
+            if (string.IsNullOrEmpty(sid))
+            {
+                error = "the current user's SID is unknown";
+                return false;
+            }
+            var psi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "icacls",
+                ArgumentList = { path, "/inheritance:r", "/grant:r", $"*{sid}:F" },
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            using var p = System.Diagnostics.Process.Start(psi);
+            if (p == null)
+            {
+                error = "icacls did not start";
+                return false;
+            }
+            var stderr = p.StandardError.ReadToEndAsync();
+            _ = p.StandardOutput.ReadToEndAsync();
+            if (!p.WaitForExit(10_000))
+            {
+                try { p.Kill(entireProcessTree: true); } catch { /* already gone */ }
+                error = "icacls timed out";
+                return false;
+            }
+            if (p.ExitCode != 0)
+            {
+                error = $"icacls exit code {p.ExitCode}: {stderr.GetAwaiter().GetResult().Trim()}";
+                return false;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return false;
+        }
+    }
+
     internal static void RestrictFilePermissions(string path)
     {
         try

@@ -12,8 +12,8 @@ namespace LightningEnable.Mcp.Tools;
 /// MCP tool for self-bootstrapping Lightning Enable signup.
 ///
 /// An agent with a connected wallet calls this with an email; it activates a
-/// Lightning Enable account via the L402 "Fast Lane" and returns the merchant API
-/// key. It is an OUT-OF-THE-BOX tool: it requires NO Lightning Enable API key (it
+/// Lightning Enable account via the L402 "Fast Lane" and stores the merchant API
+/// key on the machine running the server (never in the tool result). It is an OUT-OF-THE-BOX tool: it requires NO Lightning Enable API key (it
 /// CREATES one) — only a wallet that can pay the tiny activation fee (~100 sats).
 ///
 /// The activation POST is routed through the existing <see cref="IL402HttpClient"/>
@@ -21,9 +21,9 @@ namespace LightningEnable.Mcp.Tools;
 /// <see cref="IBudgetService"/> exactly like pay_l402_challenge: above the
 /// auto-approve threshold the tool returns requiresConfirmation and prints an
 /// out-of-band code to the server console (stderr) that the human — not the model —
-/// must relay back. On success the returned apiKey is merged into
-/// ~/.lightning-enable/config.json (without clobbering other keys) so the
-/// API-key-gated producer/ASA tools unlock.
+/// must relay back. On success the key is stored through <see cref="MerchantKeyStore"/>
+/// (shared/credential-boundary.json): the config slot when free, else account-&lt;id&gt;.key
+/// beside it; the result reports where (apiKeyStorage), never the key itself.
 /// </summary>
 [McpServerToolType]
 public static class CreateAccountTool
@@ -37,7 +37,7 @@ public static class CreateAccountTool
         @"^[^@\s]+@[^@\s]+\.[^@\s]+$", RegexOptions.Compiled);
 
     /// <summary>
-    /// Activates a Lightning Enable account with a Lightning micropayment and returns the merchant API key.
+    /// Activates a Lightning Enable account with a Lightning micropayment and stores the merchant API key.
     /// </summary>
     [McpServerTool(
         Name = ToolName,
@@ -46,8 +46,7 @@ public static class CreateAccountTool
         Destructive = true)]
     [Description(
         "Self-bootstrapping signup: pay a ~100-sat activation fee for a Lightning Enable "
-        + "merchant API key. Needs only a wallet; the key is saved to "
-        + "~/.lightning-enable/config.json.")]
+        + "merchant API key. Needs only a wallet; the key is saved on the server, never shown.")]
     public static async Task<string> CreateLightningEnableAccount(
         [Description("Email to register")] string email,
         [Description("Max sats for the ~100-sat fee")] int maxSats = 1000,
@@ -62,6 +61,9 @@ public static class CreateAccountTool
         // Declared outside the try so the catch can report whether a durable receipt
         // landed when the client throws AFTER the activation fee settled.
         PaymentReceiptScope? receiptScope = null;
+        // Every result built after the key exists passes through this: the literal key value
+        // (and its JSON-escaped forms) never reaches a tool result, whatever carried it.
+        var redactor = new SecretRedactor();
         try
         {
             // Validate email BEFORE minting any invoice.
@@ -93,6 +95,17 @@ public static class CreateAccountTool
                             "preimage-capable wallet (LND, NWC, or Strike) is required. Set LND_REST_HOST+LND_MACAROON_HEX, " +
                             "NWC_CONNECTION_STRING, or STRIKE_API_KEY."
                 });
+            }
+
+            // Refuse before anything is paid when a new key could not be stored durably
+            // (shared/credential-boundary.json "preflight"): after payment, a key that cannot be
+            // saved means a dashboard recovery.
+            var configPath = configService?.ConfigFilePath ?? DefaultConfigPath();
+            var refusal = CredentialPreflight.Check(
+                CredentialEnvironment.Get, Path.GetDirectoryName(Path.GetFullPath(configPath))!);
+            if (refusal != null)
+            {
+                return JsonSerializer.Serialize(CredentialPreflight.ToJson(refusal, action: null), Indented);
             }
 
             var signupUrl = BuildSignupUrl();
@@ -274,43 +287,107 @@ public static class CreateAccountTool
                 });
             }
 
-            // Self-bootstrapping payoff: persist the key so the API-key-gated
-            // producer/ASA tools pick it up (merge, don't clobber).
-            var configPath = configService?.ConfigFilePath ?? DefaultConfigPath();
-            var (configOk, configErr) = MergeApiKeyIntoConfig(configPath, apiKey);
+            // Self-bootstrapping payoff: store the key (never returned) where the API-key-gated
+            // producer/ASA tools find it. The one key-location rule shared with sell_url: the
+            // config slot when it is empty or already this key, else account-<merchantId>.key
+            // beside it. Another account's key is never overwritten.
+            redactor.Add(apiKey);
+            var merchantId = FirstPartyPaymentGate.GetString(account, "merchantId");
+            var accountEmail = FirstPartyPaymentGate.GetString(account, "email") ?? email;
+            var dashboardUrl = FirstPartyPaymentGate.GetString(account, "dashboardUrl");
+            var environmentKey = CredentialEnvironment.Get(CredentialEnvironment.ApiKey);
+            var keyFile = MerchantKeyStore.AccountKeyFile(configPath, merchantId);
+            var plan = MerchantKeyStore.Plan(configPath, keyFile, apiKey, environmentKey);
+            var stored = MerchantKeyStore.Store(plan, configPath, keyFile, apiKey, environmentKey);
 
-            return JsonSerializer.Serialize(new
+            var receiptWritten = fetch.PaidAmountSats > 0 ? (bool?)(receiptScope.ReceiptWritten ?? false) : null;
+            var activation = new JsonObject
             {
-                success = true,
+                ["paid"] = fetch.PaidAmountSats > 0,
+                ["amountSats"] = fetch.PaidAmountSats,
+            };
+            var inConfig = stored.Written && stored.Location == MerchantKeyStore.LocationConfig;
+            var config = new JsonObject
+            {
+                ["written"] = inConfig,
+                ["path"] = Path.GetFullPath(configPath),
+                ["key"] = ConfigKey,
+                ["error"] = inConfig
+                    ? null
+                    : plan.Location == MerchantKeyStore.LocationKeyFile
+                        ? AnotherKeyConfigured
+                        : stored.Written
+                            ? "The config file could not be updated safely, so it was left as it was; the key was saved "
+                              + "to apiKeyStorage.path instead."
+                            : "Not written: see apiKeyStorage.error.",
+            };
+
+            if (!stored.Written)
+            {
+                // Paid, account created, key nowhere on disk. Never suggest paying again: the
+                // account exists, and its key can be regenerated from the dashboard.
+                var dashboard = string.IsNullOrWhiteSpace(dashboardUrl)
+                    ? $"{FirstPartyOrigin.ResolveApiBaseUrl()}/dashboard"
+                    : dashboardUrl;
+                return Finish(redactor, new JsonObject
+                {
+                    ["success"] = false,
+                    ["error"] = MerchantKeyNotSaved,
+                    ["stage"] = MerchantKeyNotSavedStage,
+                    ["paid"] = true,
+                    ["accountCreated"] = true,
+                    ["retryable"] = false,
+                    ["recovery"] = new JsonObject
+                    {
+                        ["method"] = "dashboard",
+                        ["dashboardUrl"] = dashboard,
+                        ["instructions"] =
+                            $"Sign in at {dashboard} with {accountEmail} (a sign-in link is emailed to that address), open "
+                            + "Settings, and regenerate the API key. A person then sets the new key as "
+                            + "LIGHTNING_ENABLE_API_KEY in the MCP server's environment (or lightningEnableApiKey in its "
+                            + "config file) and restarts the server. The activation is already paid and the account "
+                            + "exists: do not pay again, and do not call create_lightning_enable_account again for this email.",
+                    },
+                    ["receipt_written"] = receiptWritten,
+                    ["merchantId"] = merchantId,
+                    ["email"] = accountEmail,
+                    ["activation"] = activation,
+                    ["apiKeyStorage"] = MerchantKeyStore.ToJson(stored, includeReplacedRotatedKey: false),
+                    ["config"] = config,
+                    ["message"] = "Paid, and the Lightning Enable account was created, but the API key could not be "
+                                  + "saved on the machine running the MCP server, and it is not shown here. Do not pay "
+                                  + "again and do not run this tool again: recover the key from the dashboard as "
+                                  + "described in recovery.instructions.",
+                });
+            }
+
+            var note = KeyNote(stored);
+            return Finish(redactor, new JsonObject
+            {
+                ["success"] = true,
                 // Top level for consistency with every other payment tool's result shape.
-                receipt_written = fetch.PaidAmountSats > 0 ? (bool?)(receiptScope.ReceiptWritten ?? false) : null,
-                apiKey,
-                merchantId = FirstPartyPaymentGate.GetString(account,"merchantId"),
-                email = FirstPartyPaymentGate.GetString(account,"email") ?? email,
-                planTier = FirstPartyPaymentGate.GetString(account,"planTier"),
-                subscriptionStatus = FirstPartyPaymentGate.GetString(account,"subscriptionStatus"),
-                trialEndsAt = FirstPartyPaymentGate.GetString(account,"trialEndsAt"),
-                dashboardUrl = FirstPartyPaymentGate.GetString(account,"dashboardUrl"),
-                activation = new
-                {
-                    paid = fetch.PaidAmountSats > 0,
-                    amountSats = fetch.PaidAmountSats
-                },
-                config = new
-                {
-                    written = configOk,
-                    path = configPath,
-                    key = ConfigKey,
-                    error = configOk ? null : configErr
-                },
-                message = configOk
-                    ? $"Lightning Enable account activated. Your API key has been saved to {configPath} — restart the MCP " +
-                      "server to unlock the producer and agent-marketplace tools (l402_producer and " +
-                      "agent-to-agent commerce tools). After the restart, l402_producer action=configure_receive " +
-                      "points payouts at your own wallet, and action=status shows what is still missing."
-                    : "Lightning Enable account activated. Save the API key above (config write failed) — set it as " +
-                      "LIGHTNING_ENABLE_API_KEY or lightningEnableApiKey in ~/.lightning-enable/config.json to unlock the producer/ASA tools."
-            }, new JsonSerializerOptions { WriteIndented = true });
+                ["receipt_written"] = receiptWritten,
+                ["merchantId"] = merchantId,
+                ["email"] = accountEmail,
+                ["planTier"] = FirstPartyPaymentGate.GetString(account, "planTier"),
+                ["subscriptionStatus"] = FirstPartyPaymentGate.GetString(account, "subscriptionStatus"),
+                ["trialEndsAt"] = FirstPartyPaymentGate.GetString(account, "trialEndsAt"),
+                ["dashboardUrl"] = dashboardUrl,
+                ["activation"] = activation,
+                ["apiKeyStorage"] = MerchantKeyStore.ToJson(stored, includeReplacedRotatedKey: false),
+                ["config"] = config,
+                ["apiKeyNote"] = note,
+                ["message"] = "Lightning Enable account activated. "
+                              + (stored.Location == MerchantKeyStore.LocationKeyFile
+                                  ? "This server keeps using the key it already has; the new account's key is stored "
+                                    + "separately (see apiKeyNote)."
+                                  : stored.Active
+                                  ? "Restart the MCP server to unlock the producer and agent-marketplace tools "
+                                    + "(l402_producer and agent-to-agent commerce tools). After the restart, l402_producer "
+                                    + "action=configure_receive points payouts at your own wallet, and action=status shows "
+                                    + "what is still missing."
+                                  : "The new key is saved but not active; see apiKeyNote."),
+            });
         }
         catch (Exception ex)
         {
@@ -319,10 +396,10 @@ public static class CreateAccountTool
             // receipt_written: null = nothing was paid; true/false = the activation fee
             // moved (the client can throw after settlement) and the receipt did/didn't land —
             // and then the result also carries activation.paid + a do-not-re-run warning.
-            return FirstPartyPaymentGate.ExceptionResult(
+            return redactor.Redact(FirstPartyPaymentGate.ExceptionResult(
                 $"Error creating Lightning Enable account: {Scrub(ex.Message)}",
                 receiptScope,
-                $"this email ({email}) and the time of this call");
+                $"this email ({email}) and the time of this call"));
         }
         finally
         {
@@ -368,73 +445,38 @@ public static class CreateAccountTool
         ".lightning-enable",
         "config.json");
 
-    /// <summary>
-    /// Merges the API key into the config file without clobbering other keys
-    /// (wallets, tiers, limits, ...). Best-effort: a write failure must NOT fail
-    /// the signup — the apiKey is still returned in the tool result.
-    /// </summary>
-    internal static (bool ok, string? error) MergeApiKeyIntoConfig(string configPath, string apiKey)
+    internal const string AnotherKeyConfigured =
+        "another account's API key is configured on this server; it was left in place";
+
+    internal const string MerchantKeyNotSaved = "api_key_not_saved";
+    internal const string MerchantKeyNotSavedStage = "key_storage";
+
+    private static readonly JsonSerializerOptions Indented = new() { WriteIndented = true };
+
+    private static string Finish(SecretRedactor redactor, JsonObject result) =>
+        redactor.Redact(result.ToJsonString(Indented));
+
+    /// <summary>Where the key is, said to a person; never the key, never "read the file" to an agent.</summary>
+    private const string PersonOpensTheFile =
+        "If a person needs the key itself, they open that file on the MCP server's machine themselves; do not read it "
+        + "into this conversation.";
+
+    private static string KeyNote(KeyStorage stored)
     {
-        try
+        const string lead = "The API key is not shown in this conversation. ";
+        if (stored.Location == MerchantKeyStore.LocationConfig)
         {
-            var dir = Path.GetDirectoryName(configPath);
-            if (!string.IsNullOrEmpty(dir))
-                Directory.CreateDirectory(dir);
-
-            JsonObject root;
-            if (File.Exists(configPath))
-            {
-                var existing = File.ReadAllText(configPath);
-                if (!string.IsNullOrWhiteSpace(existing))
-                {
-                    // Non-empty existing file: only merge if it parses to a JSON object.
-                    // If it's malformed or not an object, DO NOT overwrite it — that would
-                    // destroy the user's other secrets (wallet creds, budget limits). Return
-                    // the key in the tool result instead so it can be saved by hand.
-                    JsonNode? parsed;
-                    try
-                    {
-                        parsed = JsonNode.Parse(existing);
-                    }
-                    catch
-                    {
-                        return (false, $"existing config is unparseable; not overwriting it — save the API key manually as '{ConfigKey}' in {configPath}.");
-                    }
-
-                    if (parsed is JsonObject obj)
-                    {
-                        root = obj;
-                    }
-                    else
-                    {
-                        return (false, $"existing config is not a JSON object; not overwriting it — save the API key manually as '{ConfigKey}' in {configPath}.");
-                    }
-                }
-                else
-                {
-                    // Genuinely empty/whitespace file → safe to write fresh.
-                    root = new JsonObject();
-                }
-            }
-            else
-            {
-                root = new JsonObject();
-            }
-
-            root[ConfigKey] = apiKey;
-
-            var json = root.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
-            File.WriteAllText(configPath, json);
-
-            // Best-effort permission tightening (config can hold wallet creds).
-            try { BudgetConfigurationService.RestrictFilePermissions(configPath); }
-            catch { /* non-fatal */ }
-
-            return (true, null);
+            return lead + $"It is saved in {stored.Path} (as {ConfigKey}) on the machine running the MCP server, "
+                   + (stored.Active
+                       ? "and it is the active key once the server restarts. "
+                       : $"but it is not active: {CredentialEnvironment.ApiKey} in the server's environment names another "
+                         + "key and wins. To use this account, a person replaces that variable's value and restarts the server. ")
+                   + PersonOpensTheFile;
         }
-        catch (Exception ex)
-        {
-            return (false, ex.Message);
-        }
+        return lead + "Another account's key is already configured, so this one was saved separately in "
+               + $"{stored.Path} on the machine running the MCP server, readable only by the account that runs it. It is "
+               + "not active: the configured key still is. To manage this account, a person opens that file on that "
+               + $"machine, sets {CredentialEnvironment.ApiKey} (or {ConfigKey} in the config file) to its contents, and "
+               + "restarts the server. " + PersonOpensTheFile;
     }
 }

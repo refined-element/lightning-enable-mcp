@@ -1,8 +1,10 @@
 """
 Create Lightning Enable Account Tool (self-bootstrapping signup)
 
-Activates a Lightning Enable account via the L402 "Fast Lane" and returns the
-merchant API key. This is an OUT-OF-THE-BOX tool: it requires NO Lightning Enable
+Activates a Lightning Enable account via the L402 "Fast Lane" and stores the new
+merchant API key on the MCP server's machine. The key is never returned in the tool
+result (credential boundary, ``shared/credential-boundary.json``); the result reports
+where it was stored in ``apiKeyStorage``. This is an OUT-OF-THE-BOX tool: it requires NO Lightning Enable
 API key (it CREATES one) — only a connected wallet that can pay a tiny activation
 fee (~100 sats).
 
@@ -19,17 +21,33 @@ tool returns `requiresConfirmation` and prints an out-of-band code to the server
 console (stderr) that the human (not the model) must relay back. The confirmation
 is bound to the amount, this tool's name, and the signup URL.
 
-On success the returned apiKey is ALSO merged into ~/.lightning-enable/config.json
-(without clobbering other keys) so the API-key-gated producer/ASA tools unlock.
+Storage: the key goes into ~/.lightning-enable/config.json (lightningEnableApiKey, other
+keys untouched) when that slot is empty or already holds this key; when another account's
+key is configured (in the slot or in LIGHTNING_ENABLE_API_KEY) it goes to its own owner-only
+``account-<merchantId>.key`` beside the config instead, so no key is ever overwritten.
+Before any payment the tool refuses when storage is not durable (container or hosted
+without LIGHTNING_ENABLE_PERSISTENT_STORAGE=1) or not writable. When the key cannot be saved
+after payment the result says the account exists and is paid for, and names the dashboard
+recovery (sign in with the signup email, Settings, regenerate the key); it never suggests
+paying again, because signup has no replay.
 """
 
 import json
 import logging
 import os
 import re
+import secrets
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
+from ..credential_store import (
+    CredentialWriteError,
+    redact_secrets,
+    register_secret,
+    secret_scope,
+    storage_preflight,
+    update_config,
+)
 from . import sanitize_error
 
 if TYPE_CHECKING:
@@ -64,57 +82,170 @@ def _signup_url() -> str:
     return f"{base.rstrip('/')}{_SIGNUP_PATH}"
 
 
-def _merge_api_key_into_config(api_key: str, config_path: "Optional[str]" = None) -> tuple[bool, str, "Optional[str]"]:
-    """Merge the API key into ~/.lightning-enable/config.json without clobbering
-    other keys (wallets, tiers, limits, ...).
+class _SlotTaken(CredentialWriteError):
+    """The config slot holds a different key that may not be replaced."""
 
-    Returns (success, path, error). Best-effort: a write failure must NOT fail the
-    signup — the apiKey is still returned in the tool result for the caller to use.
+
+def _default_config_path() -> Path:
+    return Path.home() / ".lightning-enable" / "config.json"
+
+
+def _merge_api_key_into_config(
+    api_key: str,
+    config_path: "Optional[str]" = None,
+    may_replace: "Optional[Callable[[str], bool]]" = None,
+) -> tuple[bool, str, "Optional[str]"]:
+    """Merge the API key into config.json without touching any other key (wallets, tiers,
+    limits, ...), under the config lock and through the one credential writer.
+
+    An unparseable or non-object config is never overwritten. When ``may_replace`` is given,
+    a DIFFERENT key already in the slot is replaced only if it returns True (checked under the
+    lock, so a concurrent writer cannot slip another account's key in between).
+
+    Returns (success, path, error); ``error`` is scrubbed and never carries the key.
     """
-    path = Path(config_path) if config_path else Path.home() / ".lightning-enable" / "config.json"
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+    path = Path(config_path) if config_path else _default_config_path()
 
-        data: dict = {}
-        if path.exists():
-            raw = path.read_text(encoding="utf-8")
-            if raw.strip():
-                # Non-empty existing file: only merge if it parses to a JSON object.
-                # If it's malformed or not an object, DO NOT overwrite it — that would
-                # destroy the user's other secrets (wallet creds, budget limits). Return
-                # the key in the tool result instead so it can be saved by hand.
-                try:
-                    loaded = json.loads(raw)
-                except Exception:
-                    return False, str(path), (
-                        "existing config is unparseable; not overwriting it — save the API key "
-                        f"manually as '{_CONFIG_KEY}' in {path}."
-                    )
-                if not isinstance(loaded, dict):
-                    return False, str(path), (
-                        "existing config is not a JSON object; not overwriting it — save the API key "
-                        f"manually as '{_CONFIG_KEY}' in {path}."
-                    )
-                data = loaded
-            # else: genuinely empty/whitespace file → safe to write fresh (data stays {}).
-
+    def mutate(data: dict) -> None:
+        current = data.get(_CONFIG_KEY)
+        if (
+            may_replace is not None
+            and isinstance(current, str)
+            and current
+            and current != api_key
+            and not may_replace(current)
+        ):
+            raise _SlotTaken("the config slot holds another account's API key; not replaced")
         data[_CONFIG_KEY] = api_key
 
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-
-        # Best-effort permission tightening (config can hold wallet creds). Reuse
-        # the shared helper; failures are non-fatal (it logs its own warning).
-        try:
-            from ..config import _restrict_file_permissions
-            _restrict_file_permissions(path)
-        except Exception:
-            pass
-
+    try:
+        update_config(path, mutate)
         return True, str(path), None
-    except Exception as e:  # noqa: BLE001 — best-effort, never fail signup on this
-        logger.warning("Could not merge API key into config at %s: %s", path, e)
-        return False, str(path), sanitize_error(str(e))
+    except CredentialWriteError as e:
+        return False, str(path), sanitize_error(str(e), 300)
+    except Exception as e:  # noqa: BLE001 — reported, never raised at the agent
+        logger.warning("Could not merge an API key into the config: %s", type(e).__name__)
+        return False, str(path), sanitize_error(type(e).__name__)
+
+
+def _dashboard_url(account: dict) -> str:
+    url = account.get("dashboardUrl")
+    if isinstance(url, str) and url.startswith("https://"):
+        return url
+    base = os.getenv("LIGHTNING_ENABLE_API_URL")
+    if not base or base.startswith("${"):
+        base = _DEFAULT_BASE_URL
+    return f"{base.rstrip('/')}/dashboard"
+
+
+def _store_and_report(
+    account: dict,
+    api_key: str,
+    email: str,
+    config_path: "Optional[str]",
+    receipt_written: "Optional[bool]",
+    paid: bool,
+    amount_paid: "Optional[int]",
+) -> dict:
+    """Store the key (config slot when free, else ``account-<merchantId>.key``) and build the
+    result. Never includes the key."""
+    from . import _api_key_storage as keys
+
+    config_file = str(Path(config_path) if config_path else _default_config_path())
+    merchant_id = account.get("merchantId")
+    # No merchant id: a random name, so this key file can never replace another one.
+    key_file = keys.key_file_path(
+        config_file, "account", merchant_id or f"unknown-{secrets.token_hex(8)}"
+    )
+    location, _ = keys.plan_key_target(config_file, key_file, api_key, replace_config=False)
+    attempts: list = []
+    storage = keys.store_api_key(
+        config_file, key_file, api_key, location, attempt_errors=attempts
+    )
+
+    config_block: dict = {
+        "written": storage["written"] and storage["location"] == keys.LOCATION_CONFIG,
+        "path": config_file,
+        "key": _CONFIG_KEY,
+    }
+    config_errors = [e[len("config: "):] for e in attempts if e.startswith("config: ")]
+    if location == keys.LOCATION_CONFIG and not config_block["written"] and config_errors:
+        config_block["error"] = config_errors[0]
+    elif location != keys.LOCATION_CONFIG:
+        config_block["error"] = (
+            "another account's API key is configured on this server; it was left in place"
+        )
+
+    account_fields = {
+        "merchantId": merchant_id,
+        "email": account.get("email", email),
+        "planTier": account.get("planTier"),
+        "subscriptionStatus": account.get("subscriptionStatus"),
+        "trialEndsAt": account.get("trialEndsAt"),
+        "dashboardUrl": account.get("dashboardUrl"),
+    }
+
+    if not storage["written"]:
+        dashboard = _dashboard_url(account)
+        return {
+            "success": False,
+            "error": KEY_NOT_SAVED,
+            "stage": KEY_NOT_SAVED_STAGE,
+            "paid": True,
+            "accountCreated": True,
+            "retryable": False,
+            "receipt_written": receipt_written,
+            **account_fields,
+            "activation": {"paid": paid, "amountSats": amount_paid},
+            "apiKeyStorage": storage,
+            "config": config_block,
+            "recovery": {
+                "method": "dashboard",
+                "dashboardUrl": dashboard,
+                "instructions": (
+                    f"The account exists and the activation fee is paid; do not pay again. To get "
+                    f"a working API key, a person signs in at {dashboard} with the signup email "
+                    f"({account.get('email', email)}) using the emailed sign-in link, opens "
+                    "Settings, and regenerates the API key, then puts the new key in this MCP "
+                    f"server's configuration ({_CONFIG_KEY} in {config_file}, or "
+                    "LIGHTNING_ENABLE_API_KEY) themselves and restarts the server."
+                ),
+            },
+            "message": (
+                "Lightning Enable account activated and paid for, but its API key could not be "
+                "saved on the machine running the MCP server, and it is not shown here. Do not "
+                "pay again and do not re-run this tool: recover the key from the dashboard as "
+                "described in recovery.instructions."
+            ),
+        }
+
+    return {
+        "success": True,
+        # Top level for consistency with every other payment tool's result shape.
+        "receipt_written": receipt_written,
+        **account_fields,
+        "activation": {"paid": paid, "amountSats": amount_paid},
+        "apiKeyStorage": storage,
+        "config": config_block,
+        "apiKeyNote": keys.storage_note(storage) + keys.HUMAN_ONLY,
+        "message": (
+            "Lightning Enable account activated. "
+            + (
+                "Restart the MCP server to unlock the producer and agent-marketplace tools "
+                "(l402_producer and agent_services). After the restart, l402_producer "
+                "action=configure_receive points payouts at your own wallet, and "
+                "action=status shows what is still missing."
+                if storage["active"]
+                else "This server keeps using the API key it already has; the new account's "
+                "key is stored separately (see apiKeyNote)."
+            )
+        ),
+    }
+
+
+#: A paid signup whose key could not be stored (``shared/credential-boundary.json``).
+KEY_NOT_SAVED = "api_key_not_saved"
+KEY_NOT_SAVED_STAGE = "key_storage"
 
 
 async def create_lightning_enable_account(
@@ -127,8 +258,11 @@ async def create_lightning_enable_account(
     config_path: "Optional[str]" = None,
 ) -> str:
     """
-    Create (activate) a Lightning Enable account with a Lightning micropayment and
-    return the merchant API key.
+    Create (activate) a Lightning Enable account with a Lightning micropayment, store the
+    new merchant API key on the MCP server's machine, and report where (never the key).
+
+    Every result and every log record produced on this path has the key's literal value
+    redacted, on top of the pattern scrub.
 
     Args:
         email: Email address to register the account under.
@@ -142,8 +276,25 @@ async def create_lightning_enable_account(
             ~/.lightning-enable/config.json.
 
     Returns:
-        JSON string with the new account's apiKey + merchant details, or an error.
+        JSON string with the merchant details and ``apiKeyStorage``, or an error.
     """
+    with secret_scope():
+        result = await _create_account(
+            email, max_sats, confirmation_nonce, l402_client, budget_service,
+            payment_history_service, config_path,
+        )
+        return redact_secrets(result)
+
+
+async def _create_account(
+    email: str,
+    max_sats: int,
+    confirmation_nonce: "Optional[str]",
+    l402_client: "L402Client | None",
+    budget_service: "BudgetService | None",
+    payment_history_service: "PaymentHistoryService | None",
+    config_path: "Optional[str]",
+) -> str:
     # Captured for the durable receipt; overwritten with the real approval tier
     # once the budget check runs (parity with access_l402_resource).
     payment_policy = "auto (no budget check)"
@@ -168,9 +319,18 @@ async def create_lightning_enable_account(
             return json.dumps({
                 "success": False,
                 "error": "No wallet configured. Account activation pays a tiny Lightning fee (~100 sats), "
-                         "so a preimage-capable wallet (LND, NWC, or Strike) is required. Set "
-                         "LND_REST_HOST+LND_MACAROON_HEX, NWC_CONNECTION_STRING, or STRIKE_API_KEY.",
+                         "so a preimage-capable wallet (LND, NWC, or Strike) is required. Connect one "
+                         "with setup_wallet(action=\"connect\"), or have the operator set "
+                         "LND_REST_HOST+LND_MACAROON_HEX, NWC_CONNECTION_STRING, or STRIKE_API_KEY "
+                         "in the server's environment.",
             })
+
+        # Storage preflight BEFORE any confirmation, invoice or payment: the key is never
+        # printed, so a key that cannot be kept would be a paid-for account nobody can use.
+        resolved_config = Path(config_path) if config_path else _default_config_path()
+        refusal = storage_preflight([resolved_config.parent], resolved_config.parent)
+        if refusal is not None:
+            return json.dumps({"success": False, **refusal}, indent=2)
 
         signup_url = _signup_url()
 
@@ -317,56 +477,37 @@ async def create_lightning_enable_account(
                 "activation": {"paid": paid, "amountSats": amount_paid},
             })
 
-        api_key = account.get("apiKey")
-        if not api_key:
-            return json.dumps({
+        api_key = account.get("apiKey") if isinstance(account, dict) else None
+        if not isinstance(api_key, str) or not api_key:
+            # Never echo the server body: it could carry a credential in a shape the scrub
+            # does not know.
+            no_key: dict = {
                 "success": False,
                 "error": "Account activation completed but no apiKey was returned by the server.",
-                "server": account,
                 "receipt_written": receipt_written,
                 "activation": {"paid": paid, "amountSats": amount_paid},
-            })
+            }
+            if paid:
+                no_key["warning"] = (
+                    "The activation fee was paid. Do NOT re-run this tool or you may pay again: "
+                    "sign in to the Lightning Enable dashboard with this email, or contact "
+                    "support@lightningenable.com."
+                )
+            return json.dumps(no_key)
+        # From here on the literal key is redacted from every result and log record.
+        register_secret(api_key)
 
-        # Self-bootstrapping payoff: persist the key so the API-key-gated
-        # producer/ASA tools pick it up (merge, don't clobber).
-        config_ok, config_file, config_err = _merge_api_key_into_config(api_key, config_path)
-
-        result = {
-            "success": True,
-            # Top level for consistency with every other payment tool's result shape.
-            "receipt_written": receipt_written,
-            "apiKey": api_key,
-            "merchantId": account.get("merchantId"),
-            "email": account.get("email", email),
-            "planTier": account.get("planTier"),
-            "subscriptionStatus": account.get("subscriptionStatus"),
-            "trialEndsAt": account.get("trialEndsAt"),
-            "dashboardUrl": account.get("dashboardUrl"),
-            "activation": {
-                "paid": paid,
-                "amountSats": amount_paid,
-            },
-            "config": {
-                "written": config_ok,
-                "path": config_file,
-                "key": _CONFIG_KEY,
-            },
-            "message": (
-                "Lightning Enable account activated. Your API key has been "
-                + ("saved to " + config_file + " — " if config_ok else "returned above (save it: config write failed — ")
-                + "restart the MCP server to unlock the producer and agent-marketplace tools "
-                + "(l402_producer and agent_services). After the restart, l402_producer "
-                + "action=configure_receive points payouts at your own wallet, and "
-                + "action=status shows what is still missing."
-            ),
-        }
-        if not config_ok and config_err:
-            result["config"]["error"] = config_err
-
-        return json.dumps(result, indent=2)
+        return json.dumps(
+            _store_and_report(account, api_key, email, config_path, receipt_written, paid,
+                              amount_paid),
+            indent=2,
+        )
 
     except Exception as e:
-        logger.exception("Error creating Lightning Enable account")
+        logger.warning(
+            "Error creating Lightning Enable account (%s): %s",
+            type(e).__name__, sanitize_error(str(e)),
+        )
 
         # Paid-but-retry-failed: L402Client.fetch raises an L402Error carrying
         # `.amount_paid` when the activation invoice SETTLED (money left the wallet)
@@ -436,8 +577,8 @@ CREATE_LIGHTNING_ENABLE_ACCOUNT_TOOL = Tool(
     name="create_lightning_enable_account",
     description=(
         "Self-bootstrapping signup: pay a ~100-sat activation fee for a Lightning "
-        "Enable merchant API key. Needs only a wallet; the key is saved to "
-        "~/.lightning-enable/config.json."
+        "Enable merchant API key. Needs only a wallet; the key is saved on the MCP "
+        "server's machine and never shown."
     ),
     inputSchema={
         "type": "object",

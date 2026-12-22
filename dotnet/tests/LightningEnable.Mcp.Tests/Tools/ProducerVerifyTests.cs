@@ -19,6 +19,7 @@ namespace LightningEnable.Mcp.Tests.Tools;
 /// <c>shared/l402-producer-verify.json</c>. Mirrors
 /// <c>python/lightning-enable-mcp/tests/test_producer_verify.py</c>.</para>
 /// </summary>
+[Collection(ProcessEnvironmentCollection.Name)] // sets LIGHTNING_ENABLE_API_URL, reads LIGHTNING_ENABLE_API_KEY
 public sealed class ProducerVerifyTests : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "le-verify-" + Guid.NewGuid().ToString("N"));

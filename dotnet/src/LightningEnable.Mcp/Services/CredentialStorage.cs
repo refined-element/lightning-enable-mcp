@@ -1,0 +1,639 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using LightningEnable.Mcp.Tools;
+
+namespace LightningEnable.Mcp.Services;
+
+// Credential storage for the tools that create a merchant API key
+// (create_lightning_enable_account, l402_producer action=sell_url) and for every other writer
+// of config.json. The contract both ports implement is shared/credential-boundary.json and the
+// Vault spec "MCP credential boundary". This is transcript hygiene: a key kept out of tool
+// results is still readable by anything running as the same OS user.
+
+/// <summary>
+/// Reads the environment variables the credential boundary depends on. Tests replace the whole
+/// environment for one async flow with <see cref="Use"/>, so a key set on the machine running
+/// the tests can never leak into them.
+/// </summary>
+internal static class CredentialEnvironment
+{
+    public const string Container = "LIGHTNING_ENABLE_CONTAINER";
+    public const string Hosted = "LIGHTNING_ENABLE_HOSTED";
+    public const string PersistentStorage = "LIGHTNING_ENABLE_PERSISTENT_STORAGE";
+    public const string ApiKey = "LIGHTNING_ENABLE_API_KEY";
+
+    private static readonly AsyncLocal<IReadOnlyDictionary<string, string?>?> Override = new();
+
+    public static string? Get(string name)
+    {
+        var values = Override.Value;
+        if (values != null) return values.TryGetValue(name, out var v) ? v : null;
+        return Environment.GetEnvironmentVariable(name);
+    }
+
+    /// <summary>Replaces the whole environment for the current async flow until disposed.</summary>
+    public static IDisposable Use(IReadOnlyDictionary<string, string?> values)
+    {
+        var previous = Override.Value;
+        Override.Value = values;
+        return new Restore(() => Override.Value = previous);
+    }
+
+    /// <summary>An API key value that is set and expanded (not a literal <c>${...}</c>), else null.</summary>
+    public static string? UsableValue(string? raw) =>
+        string.IsNullOrWhiteSpace(raw) || raw.StartsWith("${", StringComparison.Ordinal) ? null : raw;
+
+    private sealed class Restore(Action undo) : IDisposable
+    {
+        private Action? _undo = undo;
+        public void Dispose() => Interlocked.Exchange(ref _undo, null)?.Invoke();
+    }
+}
+
+/// <summary>A credential file could not be written; the target was left as it was.</summary>
+internal sealed class CredentialWriteException(string message, Exception? inner = null) : IOException(message, inner);
+
+/// <summary>
+/// The one writer for every file that can hold a credential (config.json, key files, the NWC
+/// connection string save, the sell_url claim state): a temporary file in the same directory,
+/// restricted to the owner BEFORE any content goes in, written, flushed to disk, renamed over
+/// the target, then read back and compared. Any failure, including a failure to restrict
+/// permissions, throws <see cref="CredentialWriteException"/> and leaves the target untouched.
+/// </summary>
+internal static class CredentialFile
+{
+    private static readonly UTF8Encoding Utf8 = new(encoderShouldEmitUTF8Identifier: false);
+
+    /// <summary>Fault injection for tests; flows with the async call that set it.</summary>
+    internal sealed class Faults
+    {
+        public bool FailRestrict { get; init; }
+        public Exception? WriteException { get; init; }
+        public bool CorruptReadBack { get; init; }
+
+        /// <summary>Which files the faults hit (the target path, or the probe path); null = all.</summary>
+        public Func<string, bool>? AppliesTo { get; init; }
+    }
+
+    private static Faults? FaultsFor(string path)
+    {
+        var faults = Injected.Value;
+        return faults != null && (faults.AppliesTo == null || faults.AppliesTo(path)) ? faults : null;
+    }
+
+    private static readonly AsyncLocal<Faults?> Injected = new();
+
+    internal static IDisposable Inject(Faults faults)
+    {
+        var previous = Injected.Value;
+        Injected.Value = faults;
+        return new Undo(() => Injected.Value = previous);
+    }
+
+    private sealed class Undo(Action undo) : IDisposable
+    {
+        private Action? _undo = undo;
+        public void Dispose() => Interlocked.Exchange(ref _undo, null)?.Invoke();
+    }
+
+    /// <summary>Writes <paramref name="contents"/> to <paramref name="path"/>, owner-only, atomically.</summary>
+    public static void Write(string path, string contents)
+    {
+        var target = Path.GetFullPath(path);
+        var directory = Path.GetDirectoryName(target)!;
+        string? temp = null;
+        try
+        {
+            EnsureDirectory(directory);
+            temp = Path.Combine(directory, $".{Path.GetFileName(target)}.{Guid.NewGuid():N}.tmp");
+            var faults = FaultsFor(target);
+            CreateRestricted(temp, faults);
+            WriteDurably(temp, contents, faults);
+            File.Move(temp, target, overwrite: true);
+            temp = null;
+        }
+        catch (CredentialWriteException)
+        {
+            TryDelete(temp);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            TryDelete(temp);
+            throw new CredentialWriteException(ex.Message, ex);
+        }
+
+        string readBack;
+        try
+        {
+            readBack = File.ReadAllText(target, Utf8);
+        }
+        catch (Exception ex)
+        {
+            throw new CredentialWriteException($"The file was written but could not be read back: {ex.Message}", ex);
+        }
+        if (FaultsFor(target)?.CorruptReadBack == true || !string.Equals(readBack, contents, StringComparison.Ordinal))
+        {
+            throw new CredentialWriteException("The file did not read back as written.");
+        }
+    }
+
+    /// <summary>
+    /// Proves a credential file can be created in <paramref name="directory"/>: a uniquely named
+    /// probe is created, restricted, written, flushed and deleted. Never touches an existing file.
+    /// </summary>
+    public static void ProbeDirectory(string directory)
+    {
+        string? probe = null;
+        try
+        {
+            EnsureDirectory(directory);
+            probe = Path.Combine(directory, $".le-write-probe-{Guid.NewGuid():N}.tmp");
+            var faults = FaultsFor(probe);
+            CreateRestricted(probe, faults);
+            WriteDurably(probe, "probe", faults);
+        }
+        catch (CredentialWriteException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            throw new CredentialWriteException(ex.Message, ex);
+        }
+        finally
+        {
+            TryDelete(probe);
+        }
+    }
+
+    internal static void EnsureDirectory(string directory)
+    {
+        if (Directory.Exists(directory)) return;
+        if (OperatingSystem.IsWindows())
+            Directory.CreateDirectory(directory);
+        else
+            Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+
+    /// <summary>Creates the file empty and owner-only; nothing secret is in it yet.</summary>
+    private static void CreateRestricted(string path, Faults? faults)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            using (new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+        }
+        else
+        {
+            using (new FileStream(path, new FileStreamOptions
+                   {
+                       Mode = FileMode.CreateNew,
+                       Access = FileAccess.Write,
+                       Share = FileShare.None,
+                       UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite,
+                   })) { }
+        }
+
+        string? error = null;
+        var restricted = faults?.FailRestrict != true
+                         && BudgetConfigurationService.TryRestrictFilePermissions(path, out error);
+        if (!restricted)
+        {
+            TryDelete(path);
+            throw new CredentialWriteException(
+                "The file's permissions could not be restricted to the current user, so nothing was written"
+                + (string.IsNullOrEmpty(error) ? "." : $" ({error})."));
+        }
+    }
+
+    private static void WriteDurably(string path, string contents, Faults? faults)
+    {
+        if (faults?.WriteException is { } fault) throw fault;
+        using var stream = new FileStream(path, FileMode.Truncate, FileAccess.Write, FileShare.None);
+        var bytes = Utf8.GetBytes(contents);
+        stream.Write(bytes, 0, bytes.Length);
+        stream.Flush(flushToDisk: true);
+    }
+
+    private static void TryDelete(string? path)
+    {
+        if (path == null) return;
+        try { File.Delete(path); } catch { /* best effort */ }
+    }
+}
+
+/// <summary>The config lock could not be taken in time.</summary>
+internal sealed class ConfigLockTimeoutException(string message) : TimeoutException(message);
+
+/// <summary>
+/// The one cross-process lock around every config.json read-modify-write, shared with the Python
+/// port: exclusive creation (<see cref="FileMode.CreateNew"/>) of <c>config.json.lock</c> beside
+/// the config, retried for up to 10 seconds; a lock whose file was last written more than 30
+/// seconds ago is stale and is removed and retried; the holder removes it on release (only while
+/// it still holds the token it wrote).
+/// </summary>
+internal static class ConfigFileLock
+{
+    public const string Suffix = ".lock";
+    public static readonly TimeSpan AcquireTimeout = TimeSpan.FromSeconds(10);
+    public static readonly TimeSpan StaleAfter = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan RetryInterval = TimeSpan.FromMilliseconds(25);
+
+    /// <summary><c>config.json.lock</c> for the real config (the config path plus <c>.lock</c>).</summary>
+    public static string LockPathFor(string configPath) => Path.GetFullPath(configPath) + Suffix;
+
+    public static IDisposable Acquire(string configPath, TimeSpan? timeout = null)
+    {
+        var lockPath = LockPathFor(configPath);
+        CredentialFile.EnsureDirectory(Path.GetDirectoryName(lockPath)!);
+        var token = Guid.NewGuid().ToString("N");
+        var limit = timeout ?? AcquireTimeout;
+        var clock = Stopwatch.StartNew();
+
+        while (true)
+        {
+            try
+            {
+                using (var stream = new FileStream(lockPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    var bytes = Encoding.UTF8.GetBytes(
+                        $"{{\"pid\":{Environment.ProcessId},\"token\":\"{token}\",\"createdAt\":\""
+                        + DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture) + "\"}");
+                    stream.Write(bytes, 0, bytes.Length);
+                }
+                return new Handle(lockPath, token);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Held by someone else (or being removed right now). Take it over only when stale.
+                BreakIfStale(lockPath);
+            }
+
+            if (clock.Elapsed >= limit)
+            {
+                throw new ConfigLockTimeoutException(
+                    $"Another process is updating {Path.GetFileName(configPath)} (lock file {lockPath}); "
+                    + $"gave up after {limit.TotalSeconds:0.#} seconds. Nothing was changed.");
+            }
+            Thread.Sleep(RetryInterval);
+        }
+    }
+
+    private static void BreakIfStale(string lockPath)
+    {
+        try
+        {
+            if (!File.Exists(lockPath)) return;
+            if (DateTime.UtcNow - File.GetLastWriteTimeUtc(lockPath) > StaleAfter)
+                File.Delete(lockPath);
+        }
+        catch
+        {
+            // Raced with its owner or another taker; the next attempt decides.
+        }
+    }
+
+    private sealed class Handle(string lockPath, string token) : IDisposable
+    {
+        private int _released;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _released, 1) != 0) return;
+            try
+            {
+                // Remove it only while it is still ours: a lock taken over as stale is someone else's.
+                if (File.Exists(lockPath) && File.ReadAllText(lockPath).Contains(token, StringComparison.Ordinal))
+                    File.Delete(lockPath);
+            }
+            catch
+            {
+                // Left behind, it goes stale and is taken over.
+            }
+        }
+    }
+}
+
+/// <summary>The config is unparseable or not a JSON object, so no writer may replace it.</summary>
+internal sealed class ConfigNotUpdatableException(string message) : InvalidOperationException(message);
+
+/// <summary>Every read-modify-write of config.json: under the lock, never over an unusable file.</summary>
+internal static class ConfigFile
+{
+    private static readonly JsonSerializerOptions Indented = new() { WriteIndented = true };
+
+    /// <summary>
+    /// Reads the config under the lock, hands it to <paramref name="mutate"/>, and writes it back
+    /// through <see cref="CredentialFile"/> when <paramref name="mutate"/> asks for it. A missing or
+    /// whitespace-only file starts as an empty object; anything else must parse to an object.
+    /// </summary>
+    public static T Update<T>(string configPath, Func<JsonObject, (bool Write, T Result)> mutate)
+    {
+        using var _ = ConfigFileLock.Acquire(configPath);
+        var root = ReadObject(configPath);
+        var (write, result) = mutate(root);
+        if (write)
+        {
+            CredentialFile.Write(configPath, root.ToJsonString(Indented));
+        }
+        return result;
+    }
+
+    /// <summary>Creates the config with <paramref name="contents"/> only if no file exists yet.</summary>
+    public static bool CreateIfMissing(string configPath, string contents)
+    {
+        using var _ = ConfigFileLock.Acquire(configPath);
+        if (File.Exists(configPath)) return false;
+        CredentialFile.Write(configPath, contents);
+        return true;
+    }
+
+    private static JsonObject ReadObject(string configPath)
+    {
+        if (!File.Exists(configPath)) return new JsonObject();
+        var text = File.ReadAllText(configPath);
+        if (string.IsNullOrWhiteSpace(text)) return new JsonObject();
+
+        JsonNode? parsed;
+        try
+        {
+            parsed = JsonNode.Parse(text);
+        }
+        catch (JsonException)
+        {
+            throw new ConfigNotUpdatableException(
+                $"The config file {configPath} is not valid JSON, so it was not changed. A person can fix or move it.");
+        }
+        return parsed as JsonObject
+               ?? throw new ConfigNotUpdatableException(
+                   $"The config file {configPath} is valid JSON but not an object, so it was not changed. "
+                   + "A person can fix or move it.");
+    }
+}
+
+/// <summary>Where a key is to go: <c>config</c> (the primary slot) or <c>key_file</c>.</summary>
+internal sealed record KeyTarget(string Location, string Path);
+
+/// <summary>Where a key went. <see cref="Written"/> only after the write, permissions and read-back.</summary>
+internal sealed record KeyStorage(bool Written, string Location, string? Path, bool Active, string? Error,
+    bool ReplacedRotatedKey = false);
+
+/// <summary>
+/// The one key-location rule for both key-creating tools (contract "Key location"): the primary
+/// config slot when it is empty or already holds this key; otherwise a separate key file beside
+/// the config. A key in <c>LIGHTNING_ENABLE_API_KEY</c> counts as another account's key. Nothing
+/// ever overwrites a different key; the slot is re-checked under the config lock.
+/// </summary>
+internal static class MerchantKeyStore
+{
+    public const string ConfigKey = "lightningEnableApiKey";
+    public const string Host = "mcp_server";
+    public const string LocationConfig = "config";
+    public const string LocationKeyFile = "key_file";
+    public const string LocationNone = "none";
+
+    /// <summary>Lowercased; anything but <c>a-z0-9-</c> becomes <c>-</c> (as for verification files).</summary>
+    public static string SafeId(string id) =>
+        new(id.Select(c => char.IsAsciiLetterOrDigit(c) || c == '-' ? char.ToLowerInvariant(c) : '-').ToArray());
+
+    public static string ClaimKeyFile(string configPath, string proxyId) =>
+        Path.Combine(Path.GetDirectoryName(Path.GetFullPath(configPath))!, $"claim-{SafeId(proxyId)}.key");
+
+    /// <summary><c>account-&lt;merchantId&gt;.key</c>; without a merchant id a unique name, never a shared one.</summary>
+    public static string AccountKeyFile(string configPath, string? merchantId) =>
+        Path.Combine(Path.GetDirectoryName(Path.GetFullPath(configPath))!,
+            string.IsNullOrWhiteSpace(merchantId)
+                ? $"account-unknown-{Guid.NewGuid():N}.key"
+                : $"account-{SafeId(merchantId)}.key");
+
+    /// <summary>Lowercase hex SHA-256 of a key, kept only in owner-only local state, never in a result.</summary>
+    public static string? KeySha256(string? apiKey) =>
+        string.IsNullOrEmpty(apiKey)
+            ? null
+            : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(apiKey))).ToLowerInvariant();
+
+    private static bool MayTakeSlot(string? existing, string apiKey, string? replaceableKeySha256) =>
+        string.IsNullOrWhiteSpace(existing)
+        || string.Equals(existing, apiKey, StringComparison.Ordinal)
+        || (replaceableKeySha256 != null && string.Equals(KeySha256(existing), replaceableKeySha256, StringComparison.Ordinal));
+
+    /// <param name="replaceableKeySha256">
+    /// The hash of this same account's earlier key, which a rotated key may replace (sell_url replay).
+    /// </param>
+    public static KeyTarget Plan(string configPath, string keyFilePath, string apiKey, string? environmentKey,
+        string? replaceableKeySha256 = null)
+    {
+        var env = CredentialEnvironment.UsableValue(environmentKey);
+        if (env != null && !MayTakeSlot(env, apiKey, replaceableKeySha256))
+            return new KeyTarget(LocationKeyFile, keyFilePath);
+
+        return MayTakeSlot(ReadConfigKey(configPath), apiKey, replaceableKeySha256)
+            ? new KeyTarget(LocationConfig, configPath)
+            : new KeyTarget(LocationKeyFile, keyFilePath);
+    }
+
+    /// <summary>
+    /// Stores the key where <paramref name="plan"/> says, falling back to the key file when the
+    /// config cannot take it (unparseable, another key appeared, write failed). Never throws.
+    /// </summary>
+    public static KeyStorage Store(KeyTarget plan, string configPath, string keyFilePath, string apiKey,
+        string? environmentKey, string? replaceableKeySha256 = null)
+    {
+        var env = CredentialEnvironment.UsableValue(environmentKey);
+        string? configError = null;
+        if (plan.Location == LocationConfig)
+        {
+            try
+            {
+                var outcome = ConfigFile.Update(configPath, root =>
+                {
+                    var existing = root[ConfigKey] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+                    if (!MayTakeSlot(existing, apiKey, replaceableKeySha256))
+                        return (false, (Stored: false, Replaced: false));
+                    var replaced = !string.IsNullOrWhiteSpace(existing)
+                                   && !string.Equals(existing, apiKey, StringComparison.Ordinal);
+                    root[ConfigKey] = apiKey;
+                    return (true, (Stored: true, Replaced: replaced));
+                });
+                if (outcome.Stored)
+                {
+                    var active = env == null || string.Equals(env, apiKey, StringComparison.Ordinal);
+                    return new KeyStorage(true, LocationConfig, Path.GetFullPath(configPath), active, null,
+                        ReplacedRotatedKey: outcome.Replaced);
+                }
+                configError = "another account's key is configured in the config file";
+            }
+            catch (Exception ex)
+            {
+                configError = CreateAccountTool.Scrub(ex.Message, 300);
+            }
+        }
+
+        try
+        {
+            CredentialFile.Write(keyFilePath, apiKey + "\n");
+            return new KeyStorage(true, LocationKeyFile, Path.GetFullPath(keyFilePath), false, null);
+        }
+        catch (Exception ex)
+        {
+            // Each attempt's scrubbed reason, in order: "config: ...; key file: ..." (as in the Python port).
+            var keyFileError = $"key file: {CreateAccountTool.Scrub(ex.Message, 300)} ({Path.GetFullPath(keyFilePath)})";
+            var error = configError == null
+                ? keyFileError
+                : $"config: {configError} ({Path.GetFullPath(configPath)}); {keyFileError}";
+            return new KeyStorage(false, LocationNone, null, false, error);
+        }
+    }
+
+    /// <summary>The key in the primary config slot, or null (missing, unreadable or unparseable file).</summary>
+    public static string? ReadConfigKey(string configPath)
+    {
+        try
+        {
+            if (!File.Exists(configPath)) return null;
+            return JsonNode.Parse(File.ReadAllText(configPath)) is JsonObject root
+                   && root[ConfigKey] is JsonValue v && v.TryGetValue<string>(out var s)
+                ? s
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The <c>apiKeyStorage</c> block: exactly the contract's fields.</summary>
+    public static JsonObject ToJson(KeyStorage storage, bool includeReplacedRotatedKey)
+    {
+        var json = new JsonObject
+        {
+            ["written"] = storage.Written,
+            ["location"] = storage.Location,
+            ["path"] = storage.Path,
+            ["active"] = storage.Active,
+            ["host"] = Host,
+            ["error"] = storage.Written ? null : storage.Error,
+        };
+        if (includeReplacedRotatedKey)
+            json["replacedRotatedKey"] = storage.ReplacedRotatedKey;
+        return json;
+    }
+}
+
+/// <summary>A storage refusal before anything is paid or requested.</summary>
+internal sealed record PreflightRefusal(string Error, string Message, string Directory);
+
+/// <summary>
+/// Decides, before any payment or invoice request, whether a new key could be stored durably
+/// (contract "Refusals before payment"). A writable probe is evidence, not proof: a later write
+/// can still fail, and the after-payment paths handle that.
+/// </summary>
+internal static class CredentialPreflight
+{
+    public const string Stage = "preflight";
+    public const string NotDurable = "storage_not_durable";
+    public const string NotWritable = "storage_not_writable";
+
+    /// <summary>"1" or "true", the same reading as <c>LIGHTNING_ENABLE_HOSTED</c> everywhere else.</summary>
+    private static bool IsSet(Func<string, string?> environment, string name) =>
+        ConfirmationChannelResolver.IsHosted(environment(name));
+
+    public static PreflightRefusal? Check(Func<string, string?> environment, params string[] directories)
+    {
+        var configDirectory = directories.Length > 0 ? Path.GetFullPath(directories[0]) : ".";
+        if ((IsSet(environment, CredentialEnvironment.Container) || IsSet(environment, CredentialEnvironment.Hosted))
+            && !IsSet(environment, CredentialEnvironment.PersistentStorage))
+        {
+            return new PreflightRefusal(NotDurable,
+                $"This MCP server runs in a container or a hosted deployment ({CredentialEnvironment.Container} or "
+                + $"{CredentialEnvironment.Hosted} is set), where a saved API key can be lost on restart or be out of "
+                + "your reach, so nothing was paid or requested. A person can fix this outside this chat: mount a "
+                + $"persistent volume at the config directory ({configDirectory}) or point it at persistent storage, "
+                + $"set {CredentialEnvironment.PersistentStorage}=1 in the server's environment, restart the server, "
+                + "and call again.",
+                configDirectory);
+        }
+
+        foreach (var raw in directories)
+        {
+            var directory = Path.GetFullPath(raw);
+            try
+            {
+                CredentialFile.ProbeDirectory(directory);
+            }
+            catch (Exception ex)
+            {
+                return new PreflightRefusal(NotWritable,
+                    $"The MCP server cannot create an owner-only file in {directory} "
+                    + $"({CreateAccountTool.Scrub(ex.Message, 200)}), so a new API key could not be saved. Nothing "
+                    + "was paid or requested. A person can fix that directory's permissions on the machine running "
+                    + "the MCP server, then call again.",
+                    directory);
+            }
+        }
+        return null;
+    }
+
+    public static JsonObject ToJson(PreflightRefusal refusal, string? action)
+    {
+        var json = new JsonObject { ["success"] = false };
+        if (action != null) json["action"] = action;
+        json["stage"] = Stage;
+        json["error"] = refusal.Error;
+        json["message"] = refusal.Message;
+        json["paid"] = false;
+        json["retryable"] = true;
+        json["directory"] = refusal.Directory;
+        json["host"] = MerchantKeyStore.Host;
+        return json;
+    }
+}
+
+/// <summary>
+/// Replaces the literal value of each registered secret, and its JSON-escaped spellings, in any
+/// text. Runs on every result built on the key-creating paths, after the pattern scrub, so a key
+/// that matches no known pattern still never reaches a tool result.
+/// </summary>
+internal sealed class SecretRedactor
+{
+    public const string Marker = "[REDACTED]";
+
+    private static readonly JsonSerializerOptions Relaxed = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+    private readonly List<string> _forms = new();
+
+    public void Add(string? secret)
+    {
+        if (string.IsNullOrEmpty(secret)) return;
+        lock (_forms)
+        {
+            foreach (var form in new[]
+                     {
+                         secret,
+                         JsonSerializer.Serialize(secret).Trim('"'),
+                         JsonSerializer.Serialize(secret, Relaxed).Trim('"'),
+                     })
+            {
+                if (form.Length > 0 && !_forms.Contains(form)) _forms.Add(form);
+            }
+            // Longest first, so a form never leaves a fragment of a longer one behind.
+            _forms.Sort((a, b) => b.Length.CompareTo(a.Length));
+        }
+    }
+
+    public string Redact(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return string.Empty;
+        lock (_forms)
+        {
+            foreach (var form in _forms)
+                text = text.Replace(form, Marker, StringComparison.Ordinal);
+        }
+        return text;
+    }
+}

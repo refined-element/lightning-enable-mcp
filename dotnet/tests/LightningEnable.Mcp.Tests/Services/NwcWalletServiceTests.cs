@@ -6,6 +6,7 @@ using NBitcoin.Secp256k1;
 
 namespace LightningEnable.Mcp.Tests.Services;
 
+[Collection(ProcessEnvironmentCollection.Name)] // sets NWC_CONNECTION_STRING process-wide
 public class NwcWalletServiceTests
 {
     #region Helper: Generate key pair

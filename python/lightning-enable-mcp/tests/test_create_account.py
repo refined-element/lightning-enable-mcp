@@ -3,7 +3,7 @@ Tests for create_lightning_enable_account tool (self-bootstrapping signup / MONE
 
 Covers email validation, missing-wallet, budget-deny, out-of-band confirmation
 (code never leaks), the paid signup path (POSTs the email, records spend, parses
-the returned apiKey), and the config-merge that unlocks the API-key-gated tools
+the returned apiKey and stores it, never returning it), and the config-merge that unlocks the API-key-gated tools
 without clobbering existing keys.
 """
 
@@ -58,6 +58,17 @@ def _budget_with(level, **kwargs):
     )
     budget.validate_and_consume_confirmation = MagicMock(return_value=pending)
     return budget
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_storage_settings(monkeypatch):
+    """A key in the environment counts as another account's key, and container/hosted
+    flags refuse signup before paying: neither may leak in from the machine running tests."""
+    for name in (
+        "LIGHTNING_ENABLE_API_KEY", "LIGHTNING_ENABLE_CONTAINER", "LIGHTNING_ENABLE_HOSTED",
+        "LIGHTNING_ENABLE_PERSISTENT_STORAGE", "NWC_CONNECTION_STRING",
+    ):
+        monkeypatch.delenv(name, raising=False)
 
 
 def _paid_client(paid_sats: int = 100, body: str = _ACCOUNT_PAYLOAD):
@@ -136,7 +147,8 @@ class TestCreateAccountBudget:
         assert args[2] == "create_lightning_enable_account"
         assert args[3].endswith("/api/signup/l402")
         assert result["success"] is True
-        assert result["apiKey"] == "le_live_abc123"
+        assert "apiKey" not in result
+        assert result["apiKeyStorage"]["written"] is True
         client.fetch.assert_awaited_once()
         # PASSIVE: the client (l402_client.fetch) records spend + cooldown exactly
         # once inside the payment leg; the tool must NOT record again (the old
@@ -169,7 +181,10 @@ class TestCreateAccountSignupFlow:
             config_path=str(tmp_path / "config.json"),
         ))
         assert result["success"] is True
-        assert result["apiKey"] == "le_live_abc123"
+        # The key is stored, never returned (credential boundary).
+        assert "apiKey" not in result
+        assert "le_live_abc123" not in json.dumps(result)
+        assert result["apiKeyStorage"]["location"] == "config"
         assert result["merchantId"] == "merch_123"
         assert result["planTier"] == "individual"
         assert result["subscriptionStatus"] == "trialing"
@@ -414,10 +429,12 @@ class TestConfigClobberProtection:
         result = json.loads(await create_lightning_enable_account(
             email=TEST_EMAIL, l402_client=client, config_path=str(path),
         ))
-        # Signup still succeeds and the key is still returned to the caller...
+        # Signup still succeeds: the key goes to its own file, never into the result...
         assert result["success"] is True
-        assert result["apiKey"] == "le_live_abc123"
-        # ...but the malformed file was NOT overwritten.
+        assert "apiKey" not in result
+        assert result["apiKeyStorage"]["location"] == "key_file"
+        assert (tmp_path / "account-merch-123.key").read_text(encoding="utf-8").strip() == "le_live_abc123"
+        # ...and the malformed file was NOT overwritten.
         assert result["config"]["written"] is False
         assert "error" in result["config"]
         assert path.read_text(encoding="utf-8") == original

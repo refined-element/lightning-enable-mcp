@@ -50,6 +50,21 @@ No installation needed — uvx handles it automatically.
 docker pull refinedelement/lightning-enable-mcp:latest
 ```
 
+The image sets `LIGHTNING_ENABLE_CONTAINER=1`. A container's disk is gone when it exits, so
+the two tools that create an account and its API key (`create_lightning_enable_account` and
+`l402_producer(action="sell_url")`) refuse before paying (`storage_not_durable`) until you
+mount a volume at `/home/mcpuser/.lightning-enable` and declare it:
+
+```bash
+docker run --rm -i \
+  -v lightning-enable-config:/home/mcpuser/.lightning-enable \
+  -e LIGHTNING_ENABLE_PERSISTENT_STORAGE=1 \
+  refinedelement/lightning-enable-mcp:latest
+```
+
+`docker-compose.yml` mounts the named volume `lightning-enable-config` there and sets
+`LIGHTNING_ENABLE_PERSISTENT_STORAGE=1` for you.
+
 ## Configuration
 
 ### Environment Variables
@@ -69,6 +84,8 @@ docker pull refinedelement/lightning-enable-mcp:latest
 | `LIGHTNING_ENABLE_API_KEY` | For producer + ASA publish/request tools | - | Unlocks the producer tools and the ASA request/publish tools. Requires an Agentic Commerce subscription. (ASA discovery, settlement, and reputation reads work without it.) |
 | `LIGHTNING_ENABLE_ATTESTATION_KEY` | No | generated | Reviewer key for `agent_services` `review` (64 hex characters or `nsec1...`). Unset: the server creates `~/.lightning-enable/attestation-key`, owner-only. Not a wallet key; a new key is a new reviewer identity. |
 | `AGENT_RELAY_URL` | No | `wss://agents.lightningenable.com` | Nostr relay that `review` publishes to and `reviews` reads from (`wss://` only). |
+| `LIGHTNING_ENABLE_CONTAINER` | No | - | `1` marks a container (the Docker image sets it). With it, or with `LIGHTNING_ENABLE_HOSTED=1`, the account-creating tools refuse before paying unless `LIGHTNING_ENABLE_PERSISTENT_STORAGE=1` is also set. |
+| `LIGHTNING_ENABLE_PERSISTENT_STORAGE` | No | - | `1` declares that `~/.lightning-enable` is on storage that survives a restart (a mounted volume). |
 
 Spending limits are a **single source of truth: `BudgetService`**, configured by USD-denominated approval tiers in `~/.lightning-enable/config.json`. These tiers drive the out-of-band confirmation flow. An agent can additionally **tighten** the runtime per-request / per-session sats caps via the `configure_budget` tool (tighten-only — it can never raise a limit above the config file). See `configure_budget` and `get_budget_status` below.
 
@@ -87,7 +104,7 @@ No environment variable and no copy-pasting a secret. Start the server with no w
 
 The wallet secret is never shown in the conversation, so it does not end up in the model's context, the chat transcript, or the AI provider's logs. The request expires after 15 minutes; `action="cancel"` discards it. Environment variables still win over the config file, so connect is refused while an environment variable selects a wallet.
 
-Pasting an NWC connection string (`setup_wallet` with `nwc_connection_string`, or `NWC_CONNECTION_STRING`, below) still works as the fallback for wallets without connect links, but a pasted string passes through the chat.
+For a wallet without connect links, set `NWC_CONNECTION_STRING` (below) in your MCP client's configuration yourself and restart the server. Do it outside the chat: the string carries the wallet secret, so do not paste it into the conversation or ask the agent to pass it to a tool. `setup_wallet` still accepts `nwc_connection_string` for integrations that configure it directly, without a conversation.
 
 ### Wallet Options
 
@@ -118,7 +135,7 @@ NWC connects to your Lightning wallet via the Nostr protocol. For Alby Hub, Alby
 
 - **CoinOS** (https://coinos.io) — Free, L402 works
 - **CLINK** (https://clink.tools) — Nostr-native, L402 works
-- **Alby Hub** (https://albyhub.com) — Self-custody, L402 verified
+- **Alby Hub** (https://albyhub.com) — Self-hosted, L402 verified
 
 ```bash
 export NWC_CONNECTION_STRING="nostr+walletconnect://<pubkey>?relay=<relay-url>&secret=<secret>"
@@ -207,7 +224,7 @@ Or if installed via pip, replace `"command": "uvx", "args": ["lightning-enable-m
 
 `docker run` doesn't pass your environment into the container on its own. Each `-e NAME` with no value forwards that one variable from the `env` block, so add an `-e` pair for every variable you set there (for example `"-e", "STRIKE_API_KEY"` or `"-e", "LIGHTNING_ENABLE_API_KEY"`).
 
-The `-v` mount shares your `~/.lightning-enable` folder (spending limits, API key, and receipt log) with the container. Replace `/Users/you` with your home directory; the config file doesn't expand `~`. Without the mount, the server runs on defaults and forgets its receipts when the container exits. The container runs as a non-root user (`mcpuser`), so on Linux that user must be able to read the mounted folder.
+The `-v` mount shares your `~/.lightning-enable` folder (spending limits, API key, and receipt log) with the container. Add `"-e", "LIGHTNING_ENABLE_PERSISTENT_STORAGE"` and `"LIGHTNING_ENABLE_PERSISTENT_STORAGE": "1"` to the `env` block to declare that mount; without it, `create_lightning_enable_account` and `sell_url` refuse before paying, because a key saved inside a container with no volume is lost when it exits. Replace `/Users/you` with your home directory; the config file doesn't expand `~`. Without the mount, the server runs on defaults and forgets its receipts when the container exits. The container runs as a non-root user (`mcpuser`), so on Linux that user must be able to read the mounted folder.
 
 ## Available Tools
 
@@ -229,13 +246,15 @@ Report the wallet this server pays from, or connect one. Call it with no argumen
 | `relay_url` | string | No | - | `connect` only: an extra `wss://` relay to watch (the first relay in an NWA link) |
 | `daily_budget_sats` | integer | No | 10000 | `connect` only: daily spending budget the wallet enforces (1 to 10,000,000) |
 | `wait_seconds` | integer | No | 0 | `status` only: wait up to this long (max 120) for your wallet's approval |
-| `nwc_connection_string` | string | No | - | Fallback: paste a `nostr+walletconnect://` string. The secret passes through the chat |
+| `nwc_connection_string` | string | No | - | Direct configuration only (integrations without a conversation). Visible in chat: an agent never asks a person for it. People set `NWC_CONNECTION_STRING` themselves instead |
 
 **Returns:** for `connect`, `status: "pending"` with `approvalUrl` (Alby Hub) or `walletAuthUri` (NWA), `appPubkey`, `requestedPermissions`, `dailyBudgetSats`, `expiresAt`, `instructions` and `nextStep`. For `status` while a connection is pending: `pending` (the same link again), `expired`, `failed` (more than one wallet answered, or the wallet could not be reached; nothing saved), or the saved wallet (`saved`, `wallet`, `walletAlias`, `relay`, `methods`, `permittedMethods`, `balanceSats`, `canPayL402`, `connectedVia`, `configFile`). For `cancel`, `cancelled`. The wallet secret is never returned.
 
 ### create_lightning_enable_account
 
-Self-bootstrapping signup: activate a Lightning Enable account with a tiny Lightning payment (~100 sats) and get back a merchant API key. Requires **NO** Lightning Enable API key (it *creates* one) — only a connected wallet. On success the API key is merged into `~/.lightning-enable/config.json` (existing keys preserved) so the producer/ASA tools unlock on the next restart. Above-threshold activation fees require an out-of-band confirmation code, exactly like `pay_l402_challenge`.
+Self-bootstrapping signup: activate a Lightning Enable account with a tiny Lightning payment (~100 sats). Requires **NO** Lightning Enable API key (it *creates* one) — only a connected wallet. The new merchant API key is **saved on the machine running the MCP server and never returned in the result**: it goes into `~/.lightning-enable/config.json` (`lightningEnableApiKey`, existing keys preserved) when that slot is empty, so the producer/ASA tools unlock on the next restart; when another key is already configured (in the config or in `LIGHTNING_ENABLE_API_KEY`) it goes to its own owner-only `account-<merchantId>.key` (`account-unknown-<random>.key` if the server returned no merchant id) beside the config instead and the older key is left alone. `apiKeyStorage.active` is true when `LIGHTNING_ENABLE_API_KEY` holds this same key. If a person needs the key itself, they open that file themselves; the agent is not told to read it. Above-threshold activation fees require an out-of-band confirmation code, exactly like `pay_l402_challenge`.
+
+Before paying, the tool refuses with `storage_not_durable` in a container or hosted deployment without `LIGHTNING_ENABLE_PERSISTENT_STORAGE=1`, and with `storage_not_writable` when it cannot create a file in the config directory. Both carry `paid: false`, `retryable: true`, the `directory` that was checked and `host: "mcp_server"`.
 
 | Name | Type | Required | Default | Description |
 |------|------|----------|---------|-------------|
@@ -243,7 +262,15 @@ Self-bootstrapping signup: activate a Lightning Enable account with a tiny Light
 | `max_sats` | integer | No | 1000 | Maximum sats to pay for activation (fee is ~100 sats) |
 | `confirmation_nonce` | string | No | - | Human-relayed confirmation code (only for an above-threshold fee) |
 
-**Returns:** JSON with `apiKey`, `merchantId`, `planTier`, `subscriptionStatus`, `trialEndsAt`, `dashboardUrl`, and the config-write status.
+**Returns:** `{ success, receipt_written, merchantId, email, planTier, subscriptionStatus, trialEndsAt, dashboardUrl, activation, apiKeyStorage, config, apiKeyNote, message }`. There is no `apiKey` field. `apiKeyStorage` is `{ written, location, path, active, host, error }`: `written` is true only after the file was written, restricted to its owner and read back; `location` is `config`, `key_file` or `none`; `path` is on the MCP server's machine (`host: "mcp_server"`); `active` says whether the server will use the key after a restart. `config { written, path, key }` is kept for compatibility (`key` is the field name, never the value).
+
+If the payment went through but the key could not be saved anywhere, the result is `success: false`, `error: "api_key_not_saved"`, `stage: "key_storage"`, `paid: true`, `accountCreated: true`, `retryable: false`, with `recovery { method: "dashboard", dashboardUrl, instructions }`: sign in to the dashboard with the signup email, open Settings and regenerate the API key. Do not pay again; signup has no replay.
+
+### l402_producer action=sell_url: the API key
+
+`sell_url` stores the new account's API key the same way (config slot when free, else `claim-<proxyId>.key`) and never returns it. Its results carry `apiKeyStorage` with the same fields plus `replacedRotatedKey`. A quote or success for a claim with neither `recovery_email` nor `recovery_nostr_pubkey` carries `recoveryWarning`: the stored file is then the account's only copy of its credential. If the key cannot be saved after payment, the claim stays open (`api_key_not_saved`, `paid: true`, `retryable: true`, `keyRecovery`); calling `sell_url` again with the same arguments replays the paid claim without paying and stores the rotated key. That retry works only for a limited time: the server accepts the paid claim token for about an hour after the challenge (the limit is set by the server), so fix the location and call again promptly. `keyRecovery.retryDeadlineNote` says this in words (with the time the challenge arrived, when the claim state recorded it); `keyRecovery.tokenExpiresAt` is the invoice's expiry from the 402, not the retry deadline. Every other recovery result of a paid claim carries the same `retryDeadlineNote`.
+
+Once the paid token is no longer accepted, the replay is refused with `invalid_l402_token` (`paid: true`, `retryable: false`) and the key cannot be re-issued through this tool. The result's `recovery` names the route: `method: "dashboard"` with `dashboardUrl` when the claim had a `recovery_email` (sign in with that email, open Settings, regenerate the API key), or `method: "support"` without one (write to support@lightningenable.com with `paymentHash`). Do not pay again and do not start a new claim for the same URL. The same storage preflight runs before anything is minted or paid; a claim that is already paid always finishes.
 
 ### renew_lightning_enable_subscription
 

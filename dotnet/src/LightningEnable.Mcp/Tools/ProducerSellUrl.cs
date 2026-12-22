@@ -108,13 +108,22 @@ internal sealed class SellUrlOptions
 
     /// <summary>The merchant key in the environment, which outranks the config file.</summary>
     public Func<string?> EnvironmentApiKey { get; init; } =
-        () => Environment.GetEnvironmentVariable("LIGHTNING_ENABLE_API_KEY");
+        () => CredentialEnvironment.Get(CredentialEnvironment.ApiKey);
 
     /// <summary>Overrides the config file path (and so the scratch and key directory).</summary>
     public string? ConfigPath { get; init; }
 
     /// <summary>The clock, for the saved challenge's expiry.</summary>
     public Func<DateTimeOffset> UtcNow { get; init; } = () => DateTimeOffset.UtcNow;
+
+    /// <summary>The environment the storage preflight reads (container, hosted, persistent storage).</summary>
+    public Func<string, string?> Environment { get; init; } = CredentialEnvironment.Get;
+
+    /// <summary>
+    /// Test seam: called at <c>before_key_write</c> and <c>before_redeemed_marker</c>; a test throws
+    /// here to simulate the process dying at that point.
+    /// </summary>
+    public Action<string>? CrashPoint { get; init; }
 }
 
 /// <summary>
@@ -140,8 +149,10 @@ internal sealed class SellUrlOptions
 /// before the wallet. Any other failure after the wallet may have been asked is
 /// <c>payment_state_unknown</c> with <c>paid: "unknown"</c>, never paid again by this tool.</para>
 ///
-/// <para><b>Secrets.</b> The macaroon and preimage never enter a tool result; the API key
-/// enters exactly one result per issue, after it has been stored.</para>
+/// <para><b>Secrets.</b> The macaroon, preimage and API key never enter a tool result
+/// (shared/credential-boundary.json): the key is stored through <see cref="MerchantKeyStore"/>
+/// and the result says where (<c>apiKeyStorage</c>). Every result passes a literal-value
+/// redactor once the key exists.</para>
 /// </summary>
 internal static class ProducerSellUrl
 {
@@ -161,8 +172,14 @@ internal static class ProducerSellUrl
         + "not registered yet, a Nostr public key, or no recovery.";
 
     internal const string ReplayRotatedNote =
-        "This claim was replayed, so the server rotated the account's API key: the key returned here is now the "
-        + "only valid one, and any earlier key for this account no longer works.";
+        "This claim was replayed, so the server rotated the account's API key: the key stored by this call is now "
+        + "the only valid one, and any earlier key for this account no longer works.";
+
+    /// <summary>On the quote and on success when the claim has no recovery email and no Nostr key.</summary>
+    internal const string RecoveryWarning =
+        "No recovery binding (recoveryEmail or recoveryNostrPubkey) is set: the stored API key is this account's only "
+        + "credential, and if it is lost the account cannot be recovered. Add one before paying if the operator wants "
+        + "a way back in; after paying, a person keeps a backup of the key file named in apiKeyStorage.path.";
 
     internal const string ReplayWithoutKeyNote =
         "The server answered this replay without an API key. A replay normally rotates the key and returns the new "
@@ -242,6 +259,8 @@ internal static class ProducerSellUrl
             ConfigPath = options.ConfigPath ?? configService?.ConfigFilePath ?? DefaultConfigPath(),
             ConfirmationNonce = confirmationNonce,
             RecoveryEmail = email,
+            HasRecovery = email != null || pubkey != null,
+            Redactor = new SecretRedactor(),
         };
         var stateDir = Path.Combine(Path.GetDirectoryName(ctx.ConfigPath) ?? ".", "claim");
         var serviceName = string.IsNullOrWhiteSpace(name) ? target.Host : name.Trim();
@@ -260,20 +279,21 @@ internal static class ProducerSellUrl
                 gate = bodyLock; // released in finally only once actually held
             }
 
-            return await RunAsync(ctx, stateDir, body, acceptTerms, serviceName, cancellationToken);
+            return ctx.Redactor.Redact(await RunAsync(ctx, stateDir, body, acceptTerms, serviceName, cancellationToken));
         }
         catch (Exception ex)
         {
             // Whatever escaped, the file says whether money may have moved.
             var saved = body == null ? null : ClaimState.Load(stateDir, body);
             if (saved?.Phase == ClaimState.Paid)
-                return Paid(saved, "sell_url_failed",
-                    $"sell_url stopped after the claim was paid: {CreateAccountTool.Scrub(ex.Message)}", paid: true);
+                return ctx.Redactor.Redact(Paid(saved, "sell_url_failed",
+                    $"sell_url stopped after the claim was paid: {CreateAccountTool.Scrub(ex.Message)}", paid: true));
             if (saved?.Phase == ClaimState.Paying)
-                return Unknown(saved, CreateAccountTool.Scrub(ex.Message, 300));
+                return ctx.Redactor.Redact(Unknown(saved, CreateAccountTool.Scrub(ex.Message, 300)));
             if (saved?.Phase == ClaimState.Redeemed)
-                return AlreadyClaimed(saved);
-            return Failure("sell_url_failed", $"sell_url failed: {CreateAccountTool.Scrub(ex.Message)}", stage: "unknown");
+                return ctx.Redactor.Redact(AlreadyClaimed(saved, ctx));
+            return ctx.Redactor.Redact(
+                Failure("sell_url_failed", $"sell_url failed: {CreateAccountTool.Scrub(ex.Message)}", stage: "unknown"));
         }
         finally
         {
@@ -295,6 +315,17 @@ internal static class ProducerSellUrl
         public required string ConfigPath { get; init; }
         public string? ConfirmationNonce { get; init; }
         public string? RecoveryEmail { get; init; }
+        public bool HasRecovery { get; init; }
+        public required SecretRedactor Redactor { get; init; }
+        public string StateDirectory => Path.Combine(Path.GetDirectoryName(Path.GetFullPath(ConfigPath)) ?? ".", "claim");
+
+        /// <summary>Null, or a refusal before any invoice is requested or paid.</summary>
+        public string? Preflight()
+        {
+            var refusal = CredentialPreflight.Check(Options.Environment,
+                Path.GetDirectoryName(Path.GetFullPath(ConfigPath))!, StateDirectory);
+            return refusal == null ? null : JsonSerializer.Serialize(CredentialPreflight.ToJson(refusal, "sell_url"), Indented);
+        }
     }
 
     private static async Task<string> RunAsync(
@@ -306,7 +337,7 @@ internal static class ProducerSellUrl
             switch (saved.Phase)
             {
                 case ClaimState.Redeemed:
-                    return AlreadyClaimed(saved);
+                    return AlreadyClaimed(saved, ctx);
                 case ClaimState.Paid:
                     return await RedeemAsync(saved, ctx, resumed: true, ct);
                 case ClaimState.Paying:
@@ -352,12 +383,16 @@ internal static class ProducerSellUrl
 
         if (body == null || !string.Equals(acceptTerms!.Trim(), termsVersion, StringComparison.Ordinal))
         {
-            return QuoteResult(quote, termsVersion, acceptTerms, serviceName, ctx.RecoveryEmail != null);
+            return QuoteResult(quote, termsVersion, acceptTerms, serviceName, ctx.RecoveryEmail != null, ctx.HasRecovery);
         }
 
         // ── 2. Phase 1: the 402. ───────────────────────────────────────────────────────
         if (!ctx.HasWallet)
             return NoWallet("phase1");
+
+        // Before any invoice exists: refuse when a new key could not be stored durably.
+        if (ctx.Preflight() is { } phase1Refusal)
+            return phase1Refusal;
 
         ClaimHttpResponse challengeResponse;
         try
@@ -393,6 +428,7 @@ internal static class ProducerSellUrl
             ExpiresAt = GetString(challenge["expiresAt"]) ?? challenge["expiresAt"]?.ToString(),
             PriceSats = challengeSats,
             Phase = ClaimState.Challenge,
+            ChallengedAt = ctx.Options.UtcNow().UtcDateTime.ToString("O", CultureInfo.InvariantCulture),
         };
         state.Save(); // before paying: a crash from here on is recoverable
 
@@ -405,6 +441,11 @@ internal static class ProducerSellUrl
     {
         if (!ctx.HasWallet)
             return NoWallet("payment");
+
+        // Before paying (also a resumed, unpaid challenge). A PAID claim never comes here: it
+        // always finishes, whatever the storage looks like.
+        if (ctx.Preflight() is { } paymentRefusal)
+            return paymentRefusal;
 
         state.Phase = ClaimState.Paying;
         state.Save();
@@ -557,6 +598,11 @@ internal static class ProducerSellUrl
                 problem = ParseObject(response.Body);
                 code = response.Status == 200 ? "claim_failed" : CodeFor(response.Status, problem);
                 retryAfter = response.RetryAfterSeconds;
+
+                // The paid token is past the server's window (or otherwise refused): final. The
+                // payment is spent, the key cannot be re-issued here, and paying again never helps.
+                if (code == ExpiredTokenCode)
+                    return ExpiredTokenResult(state, status, problem);
             }
 
             var retry = ProducerClaimErrors.Describe(code, status).Retryable
@@ -656,15 +702,22 @@ internal static class ProducerSellUrl
         KeyStorage? stored = null;
         if (!string.IsNullOrEmpty(apiKey))
         {
-            // A rotated key replaces this claim's earlier key where that one was stored: the old
-            // key is dead. The target is recorded in the state file BEFORE the key is written, so
-            // a crash between the two still lets the next replay find it.
-            var replaceConfig = keyRotated && state.KeyLocation == "config";
-            var plan = PlanKeyTarget(ctx.ConfigPath, proxyId, apiKey, ctx.Options, replaceConfig);
+            ctx.Redactor.Add(apiKey);
+
+            // The one key-location rule (MerchantKeyStore). A rotated key may replace only this
+            // claim's own earlier key, recognised by the hash recorded when it was stored. The
+            // target and the hash go into the state file BEFORE the key is written, so a crash
+            // between the two still lets the next replay find it.
+            var replaceable = keyRotated ? state.KeySha256 : null;
+            var keyFile = MerchantKeyStore.ClaimKeyFile(ctx.ConfigPath, proxyId);
+            var environmentKey = ctx.Options.EnvironmentApiKey();
+            var plan = MerchantKeyStore.Plan(ctx.ConfigPath, keyFile, apiKey, environmentKey, replaceable);
             state.KeyLocation = plan.Location;
             state.KeyPath = plan.Path;
+            state.KeySha256 = MerchantKeyStore.KeySha256(apiKey);
             state.Save();
-            stored = WriteKey(plan, ctx.ConfigPath, proxyId, apiKey);
+            ctx.Options.CrashPoint?.Invoke("before_key_write");
+            stored = MerchantKeyStore.Store(plan, ctx.ConfigPath, keyFile, apiKey, environmentKey, replaceable);
             if (stored.Location != plan.Location)
             {
                 state.KeyLocation = stored.Location;
@@ -672,32 +725,42 @@ internal static class ProducerSellUrl
                 state.Save();
             }
 
-            result["apiKey"] = apiKey;
-            result["apiKeyStorage"] = new JsonObject
-            {
-                ["written"] = stored.Written,
-                ["location"] = stored.Location,
-                ["path"] = stored.Path,
-                ["replacedRotatedKey"] = replaceConfig && stored.Location == "config",
-                ["error"] = stored.Error,
-            };
+            result["apiKeyStorage"] = MerchantKeyStore.ToJson(stored, includeReplacedRotatedKey: true);
             var only = recovery == "none" ? " With no recovery binding it is the account's only credential." : "";
-            var lead = replayed || keyRotated ? ReplayRotatedNote : "This API key is shown once, here.";
+            var lead = "The API key is not shown in this conversation."
+                       + (replayed || keyRotated ? " " + ReplayRotatedNote : "");
             var where = !stored.Written
                 ? $" It could not be saved ({stored.Error}). The claim stays open: make the location writable, then "
-                  + "call sell_url again with exactly the same arguments. That replays the paid claim without paying, "
-                  + "the server rotates the key (this one then stops working), and the new key is stored."
-                : stored.Location == "config"
-                    ? replaceConfig
-                        ? $" It replaced this claim's earlier key in {stored.Path} ({ConfigKey}); restart the MCP server so "
-                          + "l402_producer uses it."
-                        : $" It is stored in {stored.Path} as {ConfigKey}; restart the MCP server so l402_producer uses it."
+                  + "call sell_url again with exactly the same arguments, promptly: the server accepts the paid token "
+                  + "only for a limited time after the challenge (about an hour). That replays the paid claim without "
+                  + "paying, the server rotates the key (this one then stops working), and the new key is stored."
+                : stored.Location == MerchantKeyStore.LocationConfig
+                    ? (stored.ReplacedRotatedKey
+                          ? $" It replaced this claim's earlier key in {stored.Path} ({ConfigKey}) on the machine running "
+                            + "the MCP server; restart the MCP server so l402_producer uses it."
+                          : $" It is saved in {stored.Path} as {ConfigKey} on the machine running the MCP server"
+                            + (stored.Active ? "; restart the MCP server so l402_producer uses it." : "."))
+                      + (stored.Active
+                          ? ""
+                          : $" It is not active: {CredentialEnvironment.ApiKey} in the server's environment names another "
+                            + "key and wins. A person replaces that variable's value to use this account.")
                     : $" Another account's key is already configured, so this one was stored in {stored.Path} (readable "
-                      + "only by you) instead of config.json. Set LIGHTNING_ENABLE_API_KEY to it to manage this proxy.";
-            result["apiKeyNote"] = lead + where + only;
+                      + "only by the account running the MCP server) instead of the config file. It is not active: to "
+                      + $"manage this proxy, a person opens that file on that machine, sets {CredentialEnvironment.ApiKey} "
+                      + "to its contents, and restarts the server.";
+            var person = stored.Written
+                ? " If a person needs the key itself, they open that file on the MCP server's machine themselves; do not "
+                  + "read it into this conversation."
+                : "";
+            only = recovery == "none" && stored.Written
+                ? " With no recovery contact, the stored file is the account's only copy of its credential."
+                : only;
+            result["apiKeyNote"] = lead + where + person + only;
         }
         else if (replayed)
         {
+            result["apiKeyStorage"] = MerchantKeyStore.ToJson(
+                new KeyStorage(false, MerchantKeyStore.LocationNone, null, false, null), includeReplacedRotatedKey: true);
             result["apiKeyNote"] = ReplayWithoutKeyNote;
             result["paymentHash"] = state.PaymentHash;
         }
@@ -715,13 +778,19 @@ internal static class ProducerSellUrl
             result["keyRecovery"] = RecoveryBlock(state);
             result["message"] = "Paid, and the account and endpoint were created, but the API key was not saved, so "
                                 + "the claim is not finished. Do not pay again and do not change the arguments. Make the "
-                                + "key location writable, then call sell_url again with exactly the same arguments: it "
-                                + "replays the paid claim without paying and stores the new key.";
+                                + "key location writable, then call sell_url again with exactly the same arguments, "
+                                + "promptly: it replays the paid claim without paying and stores the new key, but only "
+                                + "for a limited time after the challenge (about an hour, set by the server). See "
+                                + "keyRecovery.retryDeadlineNote.";
             return JsonSerializer.Serialize(result, Indented);
         }
 
+        if (!ctx.HasRecovery)
+            result["recoveryWarning"] = RecoveryWarning;
+
         // Replace the token with a secret-free marker, so a re-call answers "already claimed"
         // instead of buying a second claim. Reached only once the key (if any) is stored.
+        ctx.Options.CrashPoint?.Invoke("before_redeemed_marker");
         state.MarkRedeemed(proxyId, GetString(proxy?["url"]), GetString(proxy?["manifest"]),
             stored?.Location ?? state.KeyLocation,
             stored?.Path ?? state.KeyPath,
@@ -732,88 +801,11 @@ internal static class ProducerSellUrl
         return JsonSerializer.Serialize(result, Indented);
     }
 
-    // ── API key storage ──────────────────────────────────────────────────────────────
-
-    internal sealed record KeyStorage(bool Written, string Location, string Path, string? Error);
-
-    internal sealed record KeyTarget(string Location, string Path);
-
-    /// <summary>
-    /// Where the key goes. The config slot when it is empty (and no key is in the environment),
-    /// already holds this key, or holds this claim's own key that a replay just rotated.
-    /// Otherwise another account owns the slot, so <c>claim-&lt;proxyId&gt;.key</c> beside it.
-    /// </summary>
-    internal static KeyTarget PlanKeyTarget(
-        string configPath, string proxyId, string apiKey, SellUrlOptions options, bool replaceConfig)
-    {
-        if (replaceConfig)
-            return new KeyTarget("config", configPath);
-
-        var existing = options.EnvironmentApiKey();
-        if (string.IsNullOrWhiteSpace(existing) || existing.StartsWith("${", StringComparison.Ordinal))
-            existing = ReadConfigKey(configPath);
-
-        return string.IsNullOrWhiteSpace(existing) || existing == apiKey
-            ? new KeyTarget("config", configPath)
-            : new KeyTarget("key_file", KeyFilePath(configPath, proxyId));
-    }
-
-    private static string KeyFilePath(string configPath, string proxyId)
-    {
-        var safeId = new string(proxyId.Select(c => char.IsAsciiLetterOrDigit(c) || c == '-' ? char.ToLowerInvariant(c) : '-').ToArray());
-        return Path.Combine(Path.GetDirectoryName(configPath) ?? ".", $"claim-{safeId}.key");
-    }
-
-    private static KeyStorage WriteKey(KeyTarget plan, string configPath, string proxyId, string apiKey)
-    {
-        if (plan.Location == "config")
-        {
-            var (ok, _) = CreateAccountTool.MergeApiKeyIntoConfig(configPath, apiKey);
-            if (ok)
-                return new KeyStorage(true, "config", configPath, null);
-            // An unparseable config is never overwritten; fall back to the key file.
-        }
-
-        var keyPath = KeyFilePath(configPath, proxyId);
-        try
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(keyPath)!);
-            WriteRestricted(keyPath, apiKey + "\n");
-            return new KeyStorage(true, "key_file", keyPath, null);
-        }
-        catch (Exception ex)
-        {
-            return new KeyStorage(false, "none", keyPath, CreateAccountTool.Scrub(ex.Message));
-        }
-    }
-
-    /// <summary>Create the file empty, restrict it to the owner, THEN write the secret.</summary>
-    private static void WriteRestricted(string path, string contents)
-    {
-        File.WriteAllText(path, string.Empty);
-        try { BudgetConfigurationService.RestrictFilePermissions(path); } catch { /* best effort */ }
-        File.WriteAllText(path, contents);
-    }
-
-    private static string? ReadConfigKey(string configPath)
-    {
-        try
-        {
-            if (!File.Exists(configPath)) return null;
-            return JsonNode.Parse(File.ReadAllText(configPath)) is JsonObject root
-                ? GetString(root[ConfigKey])
-                : null;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
     // ── Results ──────────────────────────────────────────────────────────────────────
 
     private static string QuoteResult(
-        JsonObject quote, string termsVersion, string? acceptTerms, string serviceName, bool hasRecoveryEmail)
+        JsonObject quote, string termsVersion, string? acceptTerms, string serviceName, bool hasRecoveryEmail,
+        bool hasRecovery)
     {
         var mismatch = !string.IsNullOrWhiteSpace(acceptTerms);
         var result = new JsonObject
@@ -842,11 +834,25 @@ internal static class ProducerSellUrl
         };
         if (hasRecoveryEmail)
             result["recoveryEmailWarning"] = RecoveryEmailWarning;
+        if (!hasRecovery)
+            result["recoveryWarning"] = RecoveryWarning;
         return JsonSerializer.Serialize(result, Indented);
     }
 
-    private static string AlreadyClaimed(ClaimState s) =>
-        JsonSerializer.Serialize(new JsonObject
+    private static string AlreadyClaimed(ClaimState s, Ctx ctx)
+    {
+        var written = s.KeyPath != null
+                      && (s.KeyLocation == MerchantKeyStore.LocationConfig || s.KeyLocation == MerchantKeyStore.LocationKeyFile);
+        var location = written ? s.KeyLocation! : MerchantKeyStore.LocationNone;
+        // Active: still the config slot's key, and no different key in the environment wins.
+        var environmentKey = CredentialEnvironment.UsableValue(ctx.Options.EnvironmentApiKey());
+        var active = location == MerchantKeyStore.LocationConfig
+                     && s.KeySha256 != null
+                     && MerchantKeyStore.KeySha256(MerchantKeyStore.ReadConfigKey(ctx.ConfigPath)) == s.KeySha256
+                     && (environmentKey == null || MerchantKeyStore.KeySha256(environmentKey) == s.KeySha256);
+        var storage = new KeyStorage(written, location, written ? s.KeyPath : null, active,
+            written ? null : "This claim's result carried no API key, so none was stored.");
+        return JsonSerializer.Serialize(new JsonObject
         {
             ["success"] = true,
             ["action"] = "sell_url",
@@ -857,14 +863,15 @@ internal static class ProducerSellUrl
             ["proxyUrl"] = s.ProxyUrl,
             ["manifestUrl"] = s.ManifestUrl,
             ["paymentHash"] = s.PaymentHash,
-            ["apiKeyStorage"] = new JsonObject { ["location"] = s.KeyLocation, ["path"] = s.KeyPath },
+            ["apiKeyStorage"] = MerchantKeyStore.ToJson(storage, includeReplacedRotatedKey: true),
             ["redeemedAt"] = s.RedeemedAt,
             ["message"] = $"This exact claim was already completed at {s.RedeemedAt}. Nothing was paid again. "
-                          + (s.KeyPath != null
-                              ? $"The API key was stored in {s.KeyPath} and is not shown again."
-                              : "The API key was shown only in the first result.")
+                          + (written
+                              ? $"The API key was stored in {s.KeyPath} on the machine running the MCP server; it is not shown in this conversation."
+                              : "The server returned no API key for this claim, so none was stored.")
                           + " Selling a different URL or changing the details is a new claim and a new payment.",
         }, Indented);
+    }
 
     private static string Unknown(ClaimState state, string? detail)
     {
@@ -964,7 +971,7 @@ internal static class ProducerSellUrl
             foreach (var (key, value) in problem)
             {
                 if (!ProblemCoreMembers.Contains(key) && value is not null)
-                    extras[key] = value.DeepClone();
+                    extras[key] = ScrubStrings(value.DeepClone());
             }
             if (extras.Count > 0) result["problem"] = extras;
         }
@@ -980,16 +987,93 @@ internal static class ProducerSellUrl
         return JsonSerializer.Serialize(result, Indented);
     }
 
+    internal const string ExpiredTokenCode = "invalid_l402_token";
+
+    /// <summary>
+    /// When a call-again stops working. The server checks the claim token's own expiry (about an
+    /// hour after the challenge, <c>L402:DefaultTokenValiditySeconds</c>) before it looks for a
+    /// receipt; the 402's <c>expiresAt</c> (kept as <c>tokenExpiresAt</c>) is the invoice's expiry.
+    /// </summary>
+    internal static string RetryDeadlineNote(ClaimState state) =>
+        "The server accepts this claim's paid token only for a limited time after the challenge was issued: about "
+        + "an hour, set by the server"
+        + (string.IsNullOrEmpty(state.ChallengedAt) ? "" : $" (the challenge was issued at {state.ChallengedAt})")
+        + ". tokenExpiresAt is the invoice's expiry, not this deadline. Fix the problem and call sell_url again with "
+        + "exactly the same arguments promptly. After the window the server refuses the replay (invalid_l402_token): "
+        + "the payment is not lost and the account may already exist, but the API key can no longer be re-issued "
+        + "through this tool. Recovery is then the dashboard, signing in with the claim's recovery email and "
+        + "regenerating the API key, or, with no recovery email, support@lightningenable.com with the payment hash. "
+        + "Never pay again for the same claim.";
+
+    /// <summary>A paid claim whose token the server no longer accepts: final, never "pay again".</summary>
+    private static string ExpiredTokenResult(ClaimState state, int status, JsonObject? problem)
+    {
+        var email = GetString((ParseObject(state.Body)?["recovery"] as JsonObject)?["email"]);
+        var dashboard = $"{FirstPartyOrigin.ResolveApiBaseUrl()}/dashboard";
+        const string never = " Do not pay again and do not start a new claim for the same URL.";
+        var recovery = new JsonObject { ["method"] = email != null ? "dashboard" : "support" };
+        if (email != null) recovery["dashboardUrl"] = dashboard;
+        recovery["paymentHash"] = state.PaymentHash;
+        recovery["instructions"] = email != null
+            ? $"Sign in at {dashboard} with {email} (a sign-in link is emailed to that address), open Settings, and "
+              + "regenerate the API key; a person then sets it as LIGHTNING_ENABLE_API_KEY in the MCP server's "
+              + "environment and restarts the server. If no account exists for that email, write to "
+              + $"support@lightningenable.com with the payment hash {state.PaymentHash}." + never
+            : $"Write to support@lightningenable.com with the payment hash {state.PaymentHash} (never the saved state "
+              + "file's contents)." + never;
+
+        var result = new JsonObject
+        {
+            ["success"] = false,
+            ["action"] = "sell_url",
+            ["stage"] = "phase2",
+            ["error"] = ExpiredTokenCode,
+            ["message"] = "The claim payment was made, and if an earlier sell_url call reported success (or "
+                          + "api_key_not_saved), the account and endpoint exist. The paid token is no longer accepted "
+                          + "by the server (it is valid for about an hour after the challenge), so the API key cannot "
+                          + "be re-issued through this tool. Recover as described in recovery.instructions." + never,
+            ["retryable"] = false,
+            ["paid"] = true,
+        };
+        if (status > 0) result["httpStatus"] = status;
+        var detail = GetString(problem?["detail"]) ?? GetString(problem?["message"]);
+        if (!string.IsNullOrEmpty(detail)) result["detail"] = CreateAccountTool.Scrub(detail, 300);
+        result["recovery"] = recovery;
+        return JsonSerializer.Serialize(result, Indented);
+    }
+
+    /// <summary>The pattern scrub on every string inside a server-supplied JSON value.</summary>
+    private static JsonNode ScrubStrings(JsonNode node)
+    {
+        switch (node)
+        {
+            case JsonObject o:
+                foreach (var key in o.Select(p => p.Key).ToList())
+                    if (o[key] is { } child) o[key] = ScrubStrings(child.DeepClone());
+                return o;
+            case JsonArray a:
+                for (var i = 0; i < a.Count; i++)
+                    if (a[i] is { } item) a[i] = ScrubStrings(item.DeepClone());
+                return a;
+            case JsonValue v when v.TryGetValue<string>(out var text):
+                return JsonValue.Create(CreateAccountTool.Scrub(text, 300))!;
+            default:
+                return node;
+        }
+    }
+
     private static JsonObject RecoveryBlock(ClaimState state) => new()
     {
         ["paymentSpent"] = state.Preimage != null ? true : "unknown",
         ["paymentHash"] = state.PaymentHash,
         ["stateFile"] = state.FilePath,
         ["tokenExpiresAt"] = state.ExpiresAt,
+        ["retryDeadlineNote"] = RetryDeadlineNote(state),
         ["instructions"] = state.Preimage != null
             ? "The claim payment is spent; do not pay again. The saved file holds the exact claim body and the paid "
               + "token (macaroon and preimage). Do not edit it and never paste its contents into chat. To retry, call "
-              + "l402_producer(action=\"sell_url\") again with exactly the same arguments before the token expires; "
+              + "l402_producer(action=\"sell_url\") again with exactly the same arguments promptly (see "
+              + "retryDeadlineNote: about an hour after the challenge); "
               + "the tool skips the payment and redeems the saved token. By hand: POST the file's \"body\" byte for "
               + $"byte to {state.ClaimUrl} with Content-Type: application/json and Authorization: L402 "
               + "<macaroon>:<preimage> taken from the file. If it keeps failing, contact support@lightningenable.com "
@@ -1177,6 +1261,13 @@ internal static class ProducerSellUrl
         public string? ManifestUrl { get; set; }
         public string? KeyLocation { get; set; }
         public string? KeyPath { get; set; }
+
+        /// <summary>When the 402 was received; the server's token window runs from about then.</summary>
+        public string? ChallengedAt { get; set; }
+
+        /// <summary>SHA-256 of the key this claim stored: lets a rotated key replace only its own.</summary>
+        public string? KeySha256 { get; set; }
+
         public string? RedeemedAt { get; set; }
 
         public static string FileNameFor(string body)
@@ -1215,6 +1306,8 @@ internal static class ProducerSellUrl
                     ManifestUrl = GetString(o["manifestUrl"]),
                     KeyLocation = GetString(o["keyLocation"]),
                     KeyPath = GetString(o["keyPath"]),
+                    KeySha256 = GetString(o["keySha256"]),
+                    ChallengedAt = GetString(o["challengedAt"]),
                     RedeemedAt = GetString(o["redeemedAt"]),
                 };
             }
@@ -1249,13 +1342,6 @@ internal static class ProducerSellUrl
         public void Save(bool allowDowngradeFromPaying = false)
         {
             var directory = Path.GetDirectoryName(FilePath)!;
-            if (!Directory.Exists(directory))
-            {
-                if (OperatingSystem.IsWindows())
-                    Directory.CreateDirectory(directory);
-                else
-                    Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-            }
 
             var onDisk = Load(directory, Body);
             if (onDisk != null && Rank(onDisk.Phase) > Rank(Phase))
@@ -1284,13 +1370,13 @@ internal static class ProducerSellUrl
             if (ManifestUrl != null) o["manifestUrl"] = ManifestUrl;
             if (KeyLocation != null) o["keyLocation"] = KeyLocation;
             if (KeyPath != null) o["keyPath"] = KeyPath;
+            if (KeySha256 != null) o["keySha256"] = KeySha256;
+            if (ChallengedAt != null) o["challengedAt"] = ChallengedAt;
             if (RedeemedAt != null) o["redeemedAt"] = RedeemedAt;
 
-            // Write-then-rename so a crash mid-write never leaves a torn file. The temp file is
-            // created and restricted BEFORE the secrets go in.
-            var tmp = FilePath + ".tmp";
-            WriteRestricted(tmp, o.ToJsonString(Indented));
-            File.Move(tmp, FilePath, overwrite: true);
+            // The credential writer: temp file restricted before the token goes in, flushed,
+            // renamed over the old state, read back. A crash mid-write never leaves a torn file.
+            CredentialFile.Write(FilePath, o.ToJsonString(Indented));
         }
 
         public void Delete()

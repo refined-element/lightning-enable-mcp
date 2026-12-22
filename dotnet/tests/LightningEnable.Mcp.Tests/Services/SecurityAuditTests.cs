@@ -12,6 +12,7 @@ namespace LightningEnable.Mcp.Tests.Services;
 /// - PaymentHistoryService caps at 1000 entries
 /// - BudgetService async behavior (no deadlocks)
 /// </summary>
+[Collection(ProcessEnvironmentCollection.Name)] // NwcWalletService reads NWC_CONNECTION_STRING
 public class SecurityAuditTests
 {
     #region StrikeWalletService: No API key logging

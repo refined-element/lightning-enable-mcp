@@ -596,7 +596,9 @@ class TestCancelAndReport:
         assert "One-click" in first["wallet"]
         assert 'action="connect"' in first["how"]
         assert "fallback" in second["wallet"]
-        assert "passes through this chat" in second["then"]
+        # The manual route is out of band: the person sets the variable themselves.
+        assert "NWC_CONNECTION_STRING" in second["how"]
+        assert "do not ask for it in this chat" in second["how"]
         assert 'action="connect"' in result["nextStep"]
 
 
@@ -609,8 +611,10 @@ class TestPasteSecurityNote:
         dead = await h.call(config_service, nwc_connection_string=good, probe=probe_fails("x"))
         for result in (ok, bad, dead):
             assert result["security"] == (
-                "Pasting a connection string puts the wallet secret in this conversation. "
-                'Prefer setup_wallet(action="connect"), which never exposes it.'
+                "A connection string passed to this tool is visible in the conversation. Never "
+                'ask a person to paste one in chat: use setup_wallet(action="connect"), which '
+                "never exposes the secret, or have the person set NWC_CONNECTION_STRING in the "
+                "MCP server's configuration or environment themselves."
             )
         assert "restricted to your user" in ok["storage"]
 

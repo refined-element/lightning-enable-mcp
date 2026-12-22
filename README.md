@@ -33,7 +33,7 @@ Give your AI agent a Lightning wallet and it can:
 - **Track spending** — Budget limits, a durable receipt log, and balance checks
 - **Create invoices** — Generate invoices to receive payments
 - **Run wallet operations** — BTC price, currency exchange, and on-chain sends (Strike; on-chain also LND)
-- **Self-bootstrap a Lightning Enable account** — `create_lightning_enable_account` pays a ~100-sat activation fee over L402 and returns a merchant API key: the free→paid signup form that *is* the protocol, unlocking the producer + ASA tools with no browser or checkout page.
+- **Self-bootstrap a Lightning Enable account** — `create_lightning_enable_account` pays a ~100-sat activation fee over L402 and stores a new merchant API key on the MCP server's machine (never in the chat): the free→paid signup form that *is* the protocol, unlocking the producer + ASA tools with no browser or checkout page.
 - **Sell services (L402 Producer)** — Set up the seller account, put an API behind L402, price its routes, list it publicly, mint payment challenges and verify payer tokens — all from one tool, so an agent can go from an API key to a paid endpoint without touching REST
 - **Agent commerce (ASA)** — Discover, request, settle, and review agent-to-agent services on Nostr
 
@@ -79,13 +79,7 @@ Run setup_wallet with action="status" and waitSeconds=60
 
 The server finds your wallet's signed approval on the Nostr relays, proves the connection answers, and writes it to `~/.lightning-enable/config.json` with the file's permissions restricted to your user. **The wallet secret never appears in the chat, the transcript, or any tool result.** The link expires after 15 minutes; `action="cancel"` discards it. `setup_wallet` tells you whether a restart is needed: when the server started with no wallet (or with an NWC wallet from the config file) the new wallet is used on the next tool call.
 
-**Fallback — paste a connection string.** For a wallet without connect links (CoinOS, CLINK, any NIP-47 wallet), create a Nostr Wallet Connect connection in the wallet app, copy the `nostr+walletconnect://` string, and give it to the agent:
-
-```
-Run setup_wallet with this connection string: nostr+walletconnect://...
-```
-
-`setup_wallet` validates the string, connects to the wallet to prove it answers, then saves it the same way. Note that a pasted string, including its secret, passes through the chat — prefer one-click connect when your wallet supports it.
+**Fallback — set the connection string yourself.** For a wallet without connect links (CoinOS, CLINK, any NIP-47 wallet), create a Nostr Wallet Connect connection in the wallet app and put the `nostr+walletconnect://` string in your MCP client's configuration as `NWC_CONNECTION_STRING` (see the environment variables below), then restart the server. Do this yourself, outside the chat: the string carries the wallet secret, so do not paste it into the conversation or have the agent pass it to a tool. (`setup_wallet` still accepts an `nwc_connection_string` argument for integrations that configure it directly, without a conversation.)
 
 **Or set an environment variable** (in the [Claude Desktop config](#claude-desktop-config) below, say). L402 — the whole point of this server — needs a wallet that returns the payment **preimage**:
 
@@ -350,7 +344,7 @@ Some of these are *action* tools: pass `action` (or `source` for `receipts`) to 
 
 | Tool | Access | What it does |
 |------|--------|--------------|
-| `setup_wallet` | Free | Report the configured wallet, or connect one: a one-click approval link (Alby Hub or any NWA wallet), or a pasted NWC connection string as the fallback |
+| `setup_wallet` | Free | Report the configured wallet, or connect one with a one-click approval link (Alby Hub or any NWA wallet); the secret never enters the chat |
 | `pay_invoice` | Free | Pay a BOLT11 Lightning invoice directly, get the preimage |
 | `pay_l402_challenge` | Free | Pay an L402 challenge (invoice + macaroon), get the token |
 | `access_l402_resource` | Free | Fetch a URL, auto-paying any L402, MPP, or x402 (Lightning) challenge |
@@ -480,7 +474,7 @@ and none of them can spend your wallet.
 | Action | Arguments | What it does |
 |--------|-----------|--------------|
 | `sell_url` | `target_url`, `lightning_address`, `default_price_sats` (per-call price buyers pay), `name`, `description`, `recovery_email` or `recovery_nostr_pubkey`, `list_publicly`, `accept_terms`, `confirmation_nonce` | Charge for your API in one call: a URL and a Lightning Address become a paid endpoint and a new account *(pays the claim)* |
-| `configure_receive` | `nwc_connection_string` *(optional)* | Point L402 payouts at a wallet you control |
+| `configure_receive` | `nwc_connection_string` *(optional; direct configuration only, never asked for in chat)* | Point L402 payouts at a wallet you control: with no argument, reuses this server's own NWC wallet |
 | `status` | `limit` | Plan, receiving wallet, onboarding checklist, recent mints *(read-only)* |
 | `create_proxy` | `name`, `target_base_url`, `description`, `default_price_sats` | Put an existing API behind L402 |
 | `add_endpoint` | `proxy_id`, `endpoint_id`, `path`, `http_method`, `summary`, `price_sats` | Price one route |
@@ -536,12 +530,16 @@ key, so treat it like the key file. A refusal before payment costs nothing.
 No dashboard, no REST client, no human in the loop. Each step is one tool call:
 
 1. **Get an API key.** `create_lightning_enable_account` — pays a ~100-sat activation fee
-   from your wallet and writes the key to `~/.lightning-enable/config.json`. Restart the
-   server so the gated tools unlock. *(Skip if you already have a key.)*
+   from your wallet and saves the key on the MCP server's machine (in
+   `~/.lightning-enable/config.json`, or in its own `account-<merchantId>.key` file when
+   another key is already configured). The key is never shown in the chat; the result says
+   where it is. Restart the server so the gated tools unlock. *(Skip if you already have a key.)*
 2. **Point payouts at your own wallet.**
    `l402_producer(action="configure_receive")` — with no argument it reuses the NWC wallet
-   this server already pays with; pass `nwc_connection_string` to use a different one. The
-   string is never echoed back, only `<set>`.
+   this server already pays with (connect one first with `setup_wallet(action="connect")`),
+   so no wallet secret enters the chat. The string is never echoed back, only `<set>`. No
+   NWC wallet? Use `sell_url` with a Lightning Address, or set the receiving wallet in the
+   Lightning Enable dashboard.
 3. **Check where you stand.** `l402_producer(action="status")` — plan, receiving wallet, and
    the onboarding checklist, so the agent can see what is still missing.
 4. **Put your API behind L402.**

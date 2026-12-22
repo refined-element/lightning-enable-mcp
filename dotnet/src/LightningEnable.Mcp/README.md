@@ -113,11 +113,11 @@ NWC connects to your Lightning wallet via the Nostr protocol. L402 compatibility
 
 - **CoinOS** (https://coinos.io) — Free, L402 works
 - **CLINK** (https://clink.tools) — Nostr-native, L402 works
-- **Alby Hub** (https://albyhub.com) — Self-custody, L402 verified
+- **Alby Hub** (https://albyhub.com) — Self-hosted, L402 verified
 
 **Recommended: one-click connect, no string to copy.** With the server running and no wallet set in the environment, ask your agent to run `setup_wallet` with `action="connect"`. It generates the NWC key on your machine and returns an approval link for Alby Hub (`hubUrl` for a self-hosted hub) or, with `wallet="nwa"`, a `nostr+walletauth://` link for a mobile wallet such as Alby Go. Approve it in the wallet (default daily budget 10,000 sats, `dailyBudgetSats` to change it), then run `setup_wallet` with `action="status"` and `waitSeconds=60`. The connection is verified and saved to `~/.lightning-enable/config.json`; the wallet secret never appears in the chat or any tool result.
 
-**Fallback:** set the connection string yourself (it then never passes through the chat), or paste it into `setup_wallet` with `nwcConnectionString` (it then does):
+**Manual route:** for a wallet without connect links, set the connection string yourself in the server's environment (or in your MCP client's config, as below) and restart the server. Don't paste it into a chat: an agent never needs to see it, and it shouldn't ask you for it. (`setup_wallet`'s `nwcConnectionString` argument still works for direct configuration, but anything typed into a chat stays in the conversation.)
 
 ```bash
 export NWC_CONNECTION_STRING="nostr+walletconnect://<pubkey>?relay=<relay-url>&secret=<secret>"
@@ -195,14 +195,24 @@ The canonical inventory is the [Tools table in the root README](https://github.c
 
 ### create_lightning_enable_account
 
-Self-bootstrapping signup: activate a Lightning Enable account with a tiny Lightning payment (~100 sats) and get back a merchant API key. Requires **NO** Lightning Enable API key (it *creates* one) — only a connected wallet. On success the API key is merged into `~/.lightning-enable/config.json` (existing keys preserved) so the producer/ASA tools unlock on the next restart. Above-threshold activation fees require a human-supplied confirmation code (same out-of-band flow as `pay_l402_challenge`).
+Self-bootstrapping signup: activate a Lightning Enable account with a tiny Lightning payment (~100 sats) and create a merchant API key. Requires **NO** Lightning Enable API key (it *creates* one) — only a connected wallet. Above-threshold activation fees require a human-supplied confirmation code (same out-of-band flow as `pay_l402_challenge`).
+
+The API key is stored on the machine running the MCP server and is **never returned in the tool result**. It goes into `~/.lightning-enable/config.json` as `lightningEnableApiKey` when that slot is empty or already holds this key, so the producer/ASA tools unlock on the next restart. If another account's key is already configured (in the file or in `LIGHTNING_ENABLE_API_KEY`), that key is left alone and the new one is saved owner-only to `account-<merchantId>.key` beside the config file. `apiKeyStorage` says where it went and whether it is active; a person who needs the key itself opens that file on that machine.
+
+Before paying, the tool refuses with `storage_not_durable` when the server runs in a container or hosted deployment (`LIGHTNING_ENABLE_CONTAINER=1` or `LIGHTNING_ENABLE_HOSTED=1`) without `LIGHTNING_ENABLE_PERSISTENT_STORAGE=1`, and with `storage_not_writable` when the config directory can't hold an owner-only file. Nothing is paid in either case. If the account is created but the key can't be saved anywhere, the result is `api_key_not_saved` with `paid: true`, `accountCreated: true`, and a dashboard recovery: sign in with the signup email, open **Settings**, and regenerate the key. Don't pay again.
 
 **Parameters:**
 - `email` (required): Email address to register the account under
 - `maxSats`: Maximum sats to pay for activation (fee is ~100 sats). Default: 1000
 - `confirmationNonce`: Human-relayed confirmation code (only for an above-threshold fee)
 
-**Returns:** `{ success, apiKey, merchantId, planTier, subscriptionStatus, trialEndsAt, dashboardUrl, activation, config }`
+**Returns:** `{ success, merchantId, email, planTier, subscriptionStatus, trialEndsAt, dashboardUrl, activation, apiKeyStorage: { written, location, path, active, host, error }, config: { written, path, key, error }, apiKeyNote, message }`. Earlier versions also returned `apiKey`; read the key from `apiKeyStorage.path` on the server's machine instead.
+
+### l402_producer action=sell_url: where the key goes, and the retry window
+
+`sell_url` stores the new account's API key the same way as `create_lightning_enable_account` (config slot when free, else `claim-<proxyId>.key` beside the config file) and never returns it; `apiKeyStorage` says where it went. It runs the same storage checks before requesting an invoice (`storage_not_durable`, `storage_not_writable`); the quote, and a claim that is already paid, are never refused this way.
+
+If the claim is paid but the key can't be saved (`api_key_not_saved`), fix the location and call `sell_url` again with exactly the same arguments, promptly: the server accepts the paid token only for a limited time after the challenge, about an hour (set by the server, not a guarantee). `keyRecovery.retryDeadlineNote` says this in plain words; `keyRecovery.tokenExpiresAt` is the invoice's expiry, not this deadline. After the window the server refuses the replay (`invalid_l402_token`): the payment is not lost and the account and endpoint may already exist, but the key can't be re-issued through the tool. Then sign in to the dashboard with the claim's recovery email and regenerate the key, or, with no recovery email, write to support@lightningenable.com with the payment hash. Don't pay again or start a new claim for the same URL.
 
 ### renew_lightning_enable_subscription
 

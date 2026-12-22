@@ -91,6 +91,17 @@ def _public_url(api_client: "LightningEnableApiClient", path: str) -> str:
     return f"{api_client.base_url}{path}"
 
 
+#: The routes to a receiving wallet that put no wallet secret in the conversation.
+RECEIVE_WITHOUT_SECRET_IN_CHAT = (
+    "Routes that keep the wallet secret out of this conversation: (1) connect an NWC wallet "
+    'to this server with setup_wallet(action="connect") and its approval link, restart the '
+    "server, then call configure_receive again with no arguments to reuse it; (2) sell a URL "
+    'with l402_producer(action="sell_url"), which pays out to a Lightning Address (public, '
+    "fine to share); or (3) set the receiving wallet in the Lightning Enable dashboard "
+    "(Settings). Do not ask a person to paste a connection string in chat."
+)
+
+
 def resolve_mcp_nwc_connection(
     config_service: "ConfigurationService | None" = None,
 ) -> tuple[str | None, dict]:
@@ -148,19 +159,17 @@ async def configure_receive(
         resolved, state = resolve_mcp_nwc_connection(config_service)
         if not resolved:
             if not state.get("configured"):
-                return _fail(
-                    "No NWC connection string was given, and no wallet is configured on this "
-                    "MCP server to fall back to. Pass nwc_connection_string=... (copy it from "
-                    "your wallet app — it starts with nostr+walletconnect://), or run "
-                    "setup_wallet first."
+                lead = (
+                    "No wallet is configured on this MCP server, so there is no NWC wallet "
+                    "to point payouts at."
                 )
-            return _fail(
-                f"No NWC connection string was given, and this MCP server's wallet is "
-                f"{state.get('provider')}, which cannot be handed to Lightning Enable as a "
-                "receiving wallet — only a Nostr Wallet Connect string can. Pass "
-                "nwc_connection_string=... from a wallet app that supports NWC "
-                "(CoinOS, Alby Hub, CLINK)."
-            )
+            else:
+                lead = (
+                    f"This MCP server's wallet is {state.get('provider')}, which cannot be "
+                    "handed to Lightning Enable as a receiving wallet: only a Nostr Wallet "
+                    "Connect wallet can."
+                )
+            return _fail(lead + " " + RECEIVE_WITHOUT_SECRET_IN_CHAT)
         nwc_connection_string = resolved
         used_mcp_wallet = True
         source = f"this MCP server's own NWC wallet, from {state.get('source')}"

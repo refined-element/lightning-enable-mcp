@@ -10,9 +10,11 @@ user approves, ``action="status"`` finds the wallet's signed info event, probes 
 and saves the connection. The secret never passes through the conversation
 (see :mod:`lightning_enable_mcp.nwc_connect`).
 
-Called with an NWC connection string (the manual fallback) it validates the string,
-proves it reaches a live wallet, and only then writes it to
-``~/.lightning-enable/config.json``.
+Called with an NWC connection string (direct configuration, for integrations that hold
+the string themselves) it validates the string, proves it reaches a live wallet, and only
+then writes it to ``~/.lightning-enable/config.json``. A conversational agent never asks a
+person for that string: the manual route is the person setting ``NWC_CONNECTION_STRING`` in
+the MCP server's configuration or environment themselves.
 
 Two rules shape everything here:
 
@@ -71,10 +73,12 @@ _HEX_KEY_LENGTH = 64
 
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
-#: Added to every result of the manual paste path.
+#: Added to every result of the direct connection-string path.
 PASTE_SECURITY_WARNING = (
-    "Pasting a connection string puts the wallet secret in this conversation. Prefer "
-    'setup_wallet(action="connect"), which never exposes it.'
+    "A connection string passed to this tool is visible in the conversation. Never ask a "
+    'person to paste one in chat: use setup_wallet(action="connect"), which never exposes the '
+    "secret, or have the person set NWC_CONNECTION_STRING in the MCP server's configuration "
+    "or environment themselves."
 )
 
 ACTIONS: tuple[str, ...] = ("status", "connect", "cancel")
@@ -135,8 +139,7 @@ def parse_nwc_connection_string(connection_string: str | None) -> NwcConnectionI
     """
     if not connection_string or not connection_string.strip():
         raise ValueError(
-            "An NWC connection string is required. Copy it from your wallet app — it "
-            "starts with nostr+walletconnect://."
+            "An NWC connection string is required; it starts with nostr+walletconnect://."
         )
 
     trimmed = connection_string.strip()
@@ -257,39 +260,32 @@ def save_nwc_connection_string(config_path: str | Path, connection_string: str) 
 
     Merges into the EXISTING document rather than serializing a fresh configuration: the
     file is the operator's, and it may carry limits, tiers, or keys this build does not
-    know about. Restricts the file's permissions afterwards (F-12) — it now holds a live
-    wallet credential in plaintext.
+    know about. Runs under the config lock and through the one credential writer (atomic,
+    owner-only before the secret goes in, read back) — it holds a live wallet credential.
+    A config that does not parse, or parses to something other than an object, is never
+    overwritten.
     """
-    from ..config import _restrict_file_permissions
+    from ..credential_store import ConfigNotUpdatable, update_config
 
     path = Path(config_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
 
-    data: dict[str, Any] = {}
-    if path.exists():
-        try:
-            with open(path, encoding="utf-8") as f:
-                loaded = json.load(f)
-            if isinstance(loaded, dict):
-                data = loaded
-        except json.JSONDecodeError as ex:
-            # A hand-edited file that no longer parses must not silently lose the
-            # operator's limits: refuse rather than overwrite.
-            raise ValueError(
-                f"{path} is not valid JSON, so it cannot be updated safely. Fix or remove "
-                "the file and run setup_wallet again."
-            ) from ex
+    def mutate(data: dict[str, Any]) -> None:
+        wallets = data.get("wallets")
+        if not isinstance(wallets, dict):
+            wallets = {}
+            data["wallets"] = wallets
+        wallets["nwcConnectionString"] = connection_string
 
-    wallets = data.get("wallets")
-    if not isinstance(wallets, dict):
-        wallets = {}
-        data["wallets"] = wallets
-    wallets["nwcConnectionString"] = connection_string
-
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(json.dumps(data, indent=2))
-
-    _restrict_file_permissions(path)
+    try:
+        update_config(path, mutate)
+    except ConfigNotUpdatable as ex:
+        # A hand-edited file that no longer parses must not silently lose the operator's
+        # limits: refuse rather than overwrite.
+        shape = "not a JSON object" if "not a JSON object" in str(ex) else "not valid JSON"
+        raise ValueError(
+            f"{path} is {shape}, so it cannot be updated safely. Fix or remove the file and "
+            "run setup_wallet again."
+        ) from None
 
 
 async def _default_probe(connection_string: str) -> dict:
@@ -765,14 +761,12 @@ def _report(state: dict) -> str:
             {
                 "wallet": "NWC connection string (fallback for wallets without connect links)",
                 "how": (
-                    "In the wallet app, create a Nostr Wallet Connect connection and copy "
-                    "the nostr+walletconnect:// string it gives you."
+                    "The person creates a Nostr Wallet Connect connection in their wallet app "
+                    "and sets the nostr+walletconnect:// string as NWC_CONNECTION_STRING in "
+                    "this MCP server's configuration or environment themselves. It is a "
+                    "wallet secret: do not ask for it in this chat."
                 ),
-                "then": (
-                    "setup_wallet with nwc_connection_string set to that string. This tool "
-                    "validates it, checks it against the live wallet, and saves it. The "
-                    "string (and its secret) passes through this chat."
-                ),
+                "then": "Restart the server, then call setup_wallet again to check it.",
                 "l402": "Returns a preimage, so L402 works.",
             },
             {
@@ -828,8 +822,9 @@ async def _connect_nwc(
                 "&secret=<64-hex client secret>"
             ),
             "hint": (
-                "Copy the string again from your wallet app - it must be complete, including "
-                "the relay and secret parameters."
+                "The string must be complete, including the relay and secret parameters. "
+                'Prefer setup_wallet(action="connect"); do not ask a person to paste the '
+                "string in chat."
             ),
             "security": PASTE_SECURITY_WARNING,
         }, indent=2)
@@ -848,13 +843,21 @@ async def _connect_nwc(
     except Exception as ex:  # noqa: BLE001
         result = {"success": False, "error": str(ex)}
 
+    def scrub(value: Any) -> str:
+        """The probe's own error can quote the string or its secret: never echo either."""
+        text = "" if value is None else str(value)
+        for secret in (connection_string, parsed.secret):
+            if secret:
+                text = text.replace(secret, "<redacted>")
+        return text[:300]
+
     if not result.get("success"):
         return json.dumps({
             "success": False,
             "saved": False,
             "error": (
                 "The connection string is well-formed but the wallet could not be reached: "
-                f"{result.get('error')}"
+                f"{scrub(result.get('error'))}"
             ),
             "relay": parsed.relay_url,
             "hint": (
@@ -865,7 +868,7 @@ async def _connect_nwc(
         }, indent=2)
 
     body = _save_and_report(
-        connection_string, parsed.relay_url, result, config_path, config_service
+        connection_string, parsed.relay_url, result, config_path, config_service, scrub=scrub
     )
     body["security"] = PASTE_SECURITY_WARNING
     if body.get("saved"):
@@ -956,7 +959,10 @@ SETUP_WALLET_TOOL = Tool(
             "wait_seconds": {"type": "integer"},
             "nwc_connection_string": {
                 "type": "string",
-                "description": "Fallback; exposes the secret in chat",
+                "description": (
+                    "Direct configuration only; visible in chat. Do not ask a person for it: "
+                    'use action="connect"'
+                ),
             },
         },
     },

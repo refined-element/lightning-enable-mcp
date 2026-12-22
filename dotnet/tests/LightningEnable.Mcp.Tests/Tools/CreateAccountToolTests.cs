@@ -11,17 +11,25 @@ namespace LightningEnable.Mcp.Tests.Tools;
 /// <summary>
 /// Tests for the self-bootstrapping create_lightning_enable_account tool.
 /// Mirrors AgentSettleToolTests (L402 fetch) + PayInvoiceToolTests (out-of-band
-/// confirmation): asserts it POSTs the email, honors budget/confirmation, writes
-/// the API key into config, and returns the key.
+/// confirmation): asserts it POSTs the email, honors budget/confirmation, stores the API key
+/// (never overwriting another account's key), and never returns the key
+/// (<c>shared/credential-boundary.json</c>).
 /// </summary>
 public class CreateAccountToolTests : IDisposable
 {
     private readonly Mock<IL402HttpClient> _l402ClientMock = new();
     private readonly Mock<IBudgetService> _budgetServiceMock = new();
     private readonly Mock<IBudgetConfigurationService> _configServiceMock = new();
-    private readonly List<string> _tempFiles = new();
+    private readonly List<string> _tempDirs = new();
+
+    /// <summary>
+    /// The whole environment the tool sees: empty unless a test adds to it, so a
+    /// LIGHTNING_ENABLE_API_KEY (or a container flag) on the test machine never leaks in.
+    /// </summary>
+    private readonly Dictionary<string, string?> _env = new();
 
     private const string TestEmail = "agent@example.com";
+    private const string TestKey = "le_live_abc123";
 
     private const string AccountJson =
         "{\"status\":\"active\",\"merchantId\":\"merch_123\",\"apiKey\":\"le_live_abc123\"," +
@@ -30,16 +38,44 @@ public class CreateAccountToolTests : IDisposable
 
     public CreateAccountToolTests()
     {
-        // Point config writes at a throwaway temp file by default.
+        // Point config writes at a throwaway temp directory by default.
         _configServiceMock.Setup(c => c.ConfigFilePath).Returns(NewTempPath());
     }
 
+    /// <summary>config.json in a fresh temp directory of its own (key files go beside it).</summary>
     private string NewTempPath()
     {
-        var path = Path.Combine(Path.GetTempPath(), $"le-mcp-test-{Guid.NewGuid():N}.json");
-        _tempFiles.Add(path);
-        return path;
+        var dir = Path.Combine(Path.GetTempPath(), $"le-mcp-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        _tempDirs.Add(dir);
+        return Path.Combine(dir, "config.json");
     }
+
+    private string ConfigPath => _configServiceMock.Object.ConfigFilePath;
+
+    /// <summary>The tool, run with this test's environment only.</summary>
+    private async Task<string> CreateAccount(
+        string email, int maxSats = 1000, string? confirmationNonce = null, IL402HttpClient? l402Client = null,
+        IBudgetService? budgetService = null, IBudgetConfigurationService? configService = null)
+    {
+        using var _ = CredentialEnvironment.Use(_env);
+        return await CreateAccountTool.CreateLightningEnableAccount(
+            email, maxSats, confirmationNonce, server: null, l402Client: l402Client, budgetService: budgetService,
+            paymentHistory: null, configService: configService);
+    }
+
+    private static string AccountBody(string apiKey, string merchantId = "merch_123", string planTier = "individual",
+        string dashboardUrl = "https://api.lightningenable.com/dashboard") => new JsonObject
+    {
+        ["status"] = "active",
+        ["merchantId"] = merchantId,
+        ["apiKey"] = apiKey,
+        ["email"] = TestEmail,
+        ["planTier"] = planTier,
+        ["subscriptionStatus"] = "trialing",
+        ["trialEndsAt"] = "2026-08-05T00:00:00Z",
+        ["dashboardUrl"] = dashboardUrl,
+    }.ToJsonString();
 
     private void SetupSuccessfulFetch(long paidSats = 100, string body = AccountJson)
     {
@@ -66,7 +102,7 @@ public class CreateAccountToolTests : IDisposable
     [Fact]
     public async Task CreateAccount_MissingEmail_ReturnsError_DoesNotFetch()
     {
-        var result = await CreateAccountTool.CreateLightningEnableAccount(
+        var result = await CreateAccount(
             email: "", l402Client: _l402ClientMock.Object);
 
         var json = JsonDocument.Parse(result);
@@ -82,7 +118,7 @@ public class CreateAccountToolTests : IDisposable
     [InlineData("@nolocal.com")]
     public async Task CreateAccount_InvalidEmail_ReturnsError(string badEmail)
     {
-        var result = await CreateAccountTool.CreateLightningEnableAccount(
+        var result = await CreateAccount(
             email: badEmail, l402Client: _l402ClientMock.Object);
 
         var json = JsonDocument.Parse(result);
@@ -93,7 +129,7 @@ public class CreateAccountToolTests : IDisposable
     [Fact]
     public async Task CreateAccount_NoClient_ReturnsError()
     {
-        var result = await CreateAccountTool.CreateLightningEnableAccount(
+        var result = await CreateAccount(
             email: TestEmail, l402Client: null);
 
         var json = JsonDocument.Parse(result);
@@ -109,7 +145,7 @@ public class CreateAccountToolTests : IDisposable
         _budgetServiceMock.Setup(b => b.CheckApprovalLevelAsync(It.IsAny<long>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(Approval(ApprovalLevel.Deny, denial: "over session limit"));
 
-        var result = await CreateAccountTool.CreateLightningEnableAccount(
+        var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object,
             budgetService: _budgetServiceMock.Object, configService: _configServiceMock.Object);
 
@@ -132,7 +168,7 @@ public class CreateAccountToolTests : IDisposable
             _budgetServiceMock, channel, "ABC123", 1000, 5.00m, "create_lightning_enable_account");
 
         // No McpServer → elicitation unavailable → out-of-band approval-channel path.
-        var result = await CreateAccountTool.CreateLightningEnableAccount(
+        var result = await CreateAccount(
             email: TestEmail, maxSats: 500, l402Client: _l402ClientMock.Object,
             budgetService: _budgetServiceMock.Object, configService: _configServiceMock.Object);
 
@@ -156,7 +192,7 @@ public class CreateAccountToolTests : IDisposable
             .ReturnsAsync(Approval(ApprovalLevel.FormConfirm, usd: 5.00m));
         ConfirmationTestSetup.SetupRefused(_budgetServiceMock);
 
-        var result = await CreateAccountTool.CreateLightningEnableAccount(
+        var result = await CreateAccount(
             email: TestEmail, maxSats: 500, l402Client: _l402ClientMock.Object,
             budgetService: _budgetServiceMock.Object, configService: _configServiceMock.Object);
 
@@ -178,14 +214,16 @@ public class CreateAccountToolTests : IDisposable
             .Returns(new PendingConfirmation { Nonce = "ABC123", AmountSats = 500, ToolName = "create_lightning_enable_account" });
         SetupSuccessfulFetch();
 
-        var result = await CreateAccountTool.CreateLightningEnableAccount(
+        var result = await CreateAccount(
             email: TestEmail, maxSats: 500, confirmationNonce: "abc123",
             l402Client: _l402ClientMock.Object, budgetService: _budgetServiceMock.Object,
             configService: _configServiceMock.Object);
 
         var json = JsonDocument.Parse(result);
         json.RootElement.GetProperty("success").GetBoolean().Should().BeTrue();
-        json.RootElement.GetProperty("apiKey").GetString().Should().Be("le_live_abc123");
+        json.RootElement.TryGetProperty("apiKey", out _).Should().BeFalse("the key is stored, never returned");
+        result.Should().NotContain(TestKey);
+        json.RootElement.GetProperty("apiKeyStorage").GetProperty("written").GetBoolean().Should().BeTrue();
 
         // Code upcased; bound to amount + tool + signup destination.
         _budgetServiceMock.Verify(b => b.ValidateAndConsumeConfirmation(
@@ -202,7 +240,7 @@ public class CreateAccountToolTests : IDisposable
     {
         SetupSuccessfulFetch();
 
-        await CreateAccountTool.CreateLightningEnableAccount(
+        await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
         _l402ClientMock.Verify(c => c.PostFirstPartyAsync(
@@ -218,16 +256,17 @@ public class CreateAccountToolTests : IDisposable
     }
 
     [Fact]
-    public async Task CreateAccount_Success_ReturnsKeyAndMerchantDetails()
+    public async Task CreateAccount_Success_ReturnsMerchantDetailsAndStorage_NeverTheKey()
     {
         SetupSuccessfulFetch();
 
-        var result = await CreateAccountTool.CreateLightningEnableAccount(
+        var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
         var json = JsonDocument.Parse(result);
         json.RootElement.GetProperty("success").GetBoolean().Should().BeTrue();
-        json.RootElement.GetProperty("apiKey").GetString().Should().Be("le_live_abc123");
+        CredentialBoundary.AssertNoRemovedFields(result);
+        result.Should().NotContain(TestKey);
         json.RootElement.GetProperty("merchantId").GetString().Should().Be("merch_123");
         json.RootElement.GetProperty("planTier").GetString().Should().Be("individual");
         json.RootElement.GetProperty("subscriptionStatus").GetString().Should().Be("trialing");
@@ -242,7 +281,7 @@ public class CreateAccountToolTests : IDisposable
         _configServiceMock.Setup(c => c.ConfigFilePath).Returns(configPath);
         SetupSuccessfulFetch();
 
-        var result = await CreateAccountTool.CreateLightningEnableAccount(
+        var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
         var json = JsonDocument.Parse(result);
@@ -262,7 +301,7 @@ public class CreateAccountToolTests : IDisposable
         _configServiceMock.Setup(c => c.ConfigFilePath).Returns(configPath);
         SetupSuccessfulFetch();
 
-        await CreateAccountTool.CreateLightningEnableAccount(
+        await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
         var saved = JsonNode.Parse(File.ReadAllText(configPath))!.AsObject();
@@ -295,7 +334,7 @@ public class CreateAccountToolTests : IDisposable
                 "Request failed after payment: HTTP 409: {\"error\":\"merchant_exists\",\"message\":\"email already registered\"}",
                 409, paidAmountSats: 100, l402Token: "macaroon:preimage", protocol: "L402"));
 
-        var result = await CreateAccountTool.CreateLightningEnableAccount(
+        var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
         var json = JsonDocument.Parse(result).RootElement;
@@ -331,7 +370,7 @@ public class CreateAccountToolTests : IDisposable
                 "Do not retry it; check its status with the provider.",
                 402, paidAmountSats: 100));
 
-        var result = await CreateAccountTool.CreateLightningEnableAccount(
+        var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
         var json = JsonDocument.Parse(result).RootElement;
@@ -362,7 +401,7 @@ public class CreateAccountToolTests : IDisposable
                 "L402 requires a preimage for verification.",
                 402, paidAmountSats: 100));
 
-        var result = await CreateAccountTool.CreateLightningEnableAccount(
+        var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
         var json = JsonDocument.Parse(result).RootElement;
@@ -388,7 +427,7 @@ public class CreateAccountToolTests : IDisposable
                 "402 Payment Required but NWC wallet not configured. Set NWC_CONNECTION_STRING environment variable.",
                 402, paidAmountSats: 0));
 
-        var result = await CreateAccountTool.CreateLightningEnableAccount(
+        var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
         var json = JsonDocument.Parse(result).RootElement;
@@ -405,7 +444,7 @@ public class CreateAccountToolTests : IDisposable
     {
         SetupSuccessfulFetch(body: "{\"status\":\"active\",\"merchantId\":\"m1\"}");
 
-        var result = await CreateAccountTool.CreateLightningEnableAccount(
+        var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
         var json = JsonDocument.Parse(result);
@@ -418,7 +457,7 @@ public class CreateAccountToolTests : IDisposable
     {
         SetupSuccessfulFetch(body: "<html>gateway error</html>");
 
-        var result = await CreateAccountTool.CreateLightningEnableAccount(
+        var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
         var json = JsonDocument.Parse(result);
@@ -426,95 +465,244 @@ public class CreateAccountToolTests : IDisposable
         json.RootElement.GetProperty("error").GetString().Should().Contain("not valid JSON");
     }
 
-    // ----- Config-merge helper -----
+    // ----- Credential boundary: storage, never output (shared/credential-boundary.json) -----
 
     [Fact]
-    public void MergeApiKeyIntoConfig_CreatesFileWhenMissing()
+    public async Task Success_StoresTheKeyInTheEmptyConfigSlot_ReportsWhere_AndNeverReturnsIt()
     {
-        var path = Path.Combine(Path.GetTempPath(), $"le-mcp-nested-{Guid.NewGuid():N}", "config.json");
-        _tempFiles.Add(path);
+        File.WriteAllText(ConfigPath,
+            "{\"wallets\":{\"nwcConnectionString\":\"nostr+walletconnect://keep-me\"},\"currency\":\"USD\"}");
+        SetupSuccessfulFetch();
 
-        var (ok, err) = CreateAccountTool.MergeApiKeyIntoConfig(path, "le_key");
+        var result = await CreateAccount(
+            email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
-        ok.Should().BeTrue();
-        err.Should().BeNull();
-        var saved = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
-        saved["lightningEnableApiKey"]!.GetValue<string>().Should().Be("le_key");
-    }
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("success").GetBoolean().Should().BeTrue(result);
+        CredentialBoundary.AssertNoRemovedFields(result);
+        result.Should().NotContain(TestKey);
 
-    [Fact]
-    public void MergeApiKeyIntoConfig_OverwritesOnlyTheApiKey()
-    {
-        var path = NewTempPath();
-        File.WriteAllText(path, "{\"lightningEnableApiKey\":\"old\",\"currency\":\"USD\"}");
+        using var contract = CredentialBoundary.Contract();
+        var storage = json.GetProperty("apiKeyStorage");
+        storage.EnumerateObject().Select(p => p.Name).Should().BeEquivalentTo(
+            contract.RootElement.GetProperty("apiKeyStorage").GetProperty("fields").EnumerateArray().Select(e => e.GetString()));
+        storage.GetProperty("written").GetBoolean().Should().BeTrue();
+        storage.GetProperty("location").GetString().Should().Be("config");
+        storage.GetProperty("path").GetString().Should().Be(ConfigPath);
+        storage.GetProperty("active").GetBoolean().Should().BeTrue();
+        storage.GetProperty("host").GetString().Should().Be("mcp_server");
+        storage.GetProperty("error").ValueKind.Should().Be(JsonValueKind.Null);
 
-        CreateAccountTool.MergeApiKeyIntoConfig(path, "new_key");
+        var config = json.GetProperty("config");
+        config.GetProperty("written").GetBoolean().Should().BeTrue();
+        config.GetProperty("path").GetString().Should().Be(ConfigPath);
+        config.GetProperty("key").GetString().Should().Be("lightningEnableApiKey", "the field name, never the value");
 
-        var saved = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
-        saved["lightningEnableApiKey"]!.GetValue<string>().Should().Be("new_key");
+        var note = json.GetProperty("apiKeyNote").GetString()!;
+        note.Should().Contain(ConfigPath).And.Contain("machine running the MCP server").And.Contain("active");
+        note.Should().Contain("they open that file").And.NotContain("read the file", "a person opens the file; the agent is never told to read it");
+        note.Should().Contain("do not read it into this conversation");
+
+        var saved = JsonNode.Parse(File.ReadAllText(ConfigPath))!.AsObject();
+        saved["lightningEnableApiKey"]!.GetValue<string>().Should().Be(TestKey);
+        saved["wallets"]!["nwcConnectionString"]!.GetValue<string>().Should().Be("nostr+walletconnect://keep-me");
         saved["currency"]!.GetValue<string>().Should().Be("USD");
     }
 
-    // ----- Config-clobber protection -----
-
     [Fact]
-    public void MergeApiKeyIntoConfig_MalformedNonEmptyFile_IsNotClobbered()
+    public async Task AnotherAccountsKeyInTheConfig_IsLeftInPlace_AndTheNewKeyIsSavedSeparately_NotActive()
     {
-        var path = NewTempPath();
-        var original = "{ \"wallets\": {\"nwcConnectionString\": \"keep-me\"} THIS IS BROKEN";
-        File.WriteAllText(path, original);
-
-        var (ok, err) = CreateAccountTool.MergeApiKeyIntoConfig(path, "le_new");
-
-        ok.Should().BeFalse();
-        err.Should().Contain("unparseable");
-        File.ReadAllText(path).Should().Be(original, "a malformed non-empty config must never be overwritten");
-    }
-
-    [Fact]
-    public void MergeApiKeyIntoConfig_NonObjectJson_IsNotClobbered()
-    {
-        var path = NewTempPath();
-        File.WriteAllText(path, "[1,2,3]");
-
-        var (ok, err) = CreateAccountTool.MergeApiKeyIntoConfig(path, "le_new");
-
-        ok.Should().BeFalse();
-        err.Should().Contain("not a JSON object");
-        File.ReadAllText(path).Should().Be("[1,2,3]");
-    }
-
-    [Fact]
-    public void MergeApiKeyIntoConfig_WhitespaceOnlyFile_WritesFresh()
-    {
-        var path = NewTempPath();
-        File.WriteAllText(path, "   \n\t ");
-
-        var (ok, err) = CreateAccountTool.MergeApiKeyIntoConfig(path, "le_k");
-
-        ok.Should().BeTrue();
-        JsonNode.Parse(File.ReadAllText(path))!["lightningEnableApiKey"]!.GetValue<string>().Should().Be("le_k");
-    }
-
-    [Fact]
-    public async Task CreateAccount_MalformedConfig_ReturnsKeyWithoutClobber()
-    {
-        var configPath = NewTempPath();
-        var original = "{ this is not valid json wallets keep-me";
-        File.WriteAllText(configPath, original);
-        _configServiceMock.Setup(c => c.ConfigFilePath).Returns(configPath);
+        const string otherKey = "fixture-string-older-account-key";
+        File.WriteAllText(ConfigPath, $"{{\"lightningEnableApiKey\":\"{otherKey}\"}}");
         SetupSuccessfulFetch();
 
-        var result = await CreateAccountTool.CreateLightningEnableAccount(
+        var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
-        var json = JsonDocument.Parse(result);
-        // Signup still succeeds and the key is still returned...
-        json.RootElement.GetProperty("success").GetBoolean().Should().BeTrue();
-        json.RootElement.GetProperty("apiKey").GetString().Should().Be("le_live_abc123");
-        // ...but the malformed file was NOT overwritten.
-        json.RootElement.GetProperty("config").GetProperty("written").GetBoolean().Should().BeFalse();
-        File.ReadAllText(configPath).Should().Be(original);
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("success").GetBoolean().Should().BeTrue(result);
+        result.Should().NotContain(TestKey).And.NotContain(otherKey);
+        var keyFile = Path.Combine(Path.GetDirectoryName(ConfigPath)!, "account-merch-123.key");
+        var storage = json.GetProperty("apiKeyStorage");
+        storage.GetProperty("written").GetBoolean().Should().BeTrue();
+        storage.GetProperty("location").GetString().Should().Be("key_file");
+        storage.GetProperty("path").GetString().Should().Be(keyFile);
+        storage.GetProperty("active").GetBoolean().Should().BeFalse();
+        json.GetProperty("config").GetProperty("written").GetBoolean().Should().BeFalse();
+        json.GetProperty("config").GetProperty("error").GetString()
+            .Should().Be("another account's API key is configured on this server; it was left in place");
+        json.GetProperty("message").GetString().Should().Contain("keeps using the key it already has")
+            .And.Contain("stored separately");
+        json.GetProperty("apiKeyNote").GetString().Should().Contain(keyFile).And.Contain("not active");
+
+        JsonNode.Parse(File.ReadAllText(ConfigPath))!["lightningEnableApiKey"]!.GetValue<string>()
+            .Should().Be(otherKey, "another account's key is never overwritten");
+        File.ReadAllText(keyFile).Trim().Should().Be(TestKey);
+    }
+
+    [Fact]
+    public async Task AKeyInTheEnvironment_CountsAsAnotherAccount()
+    {
+        _env["LIGHTNING_ENABLE_API_KEY"] = "fixture-string-environment-key";
+        SetupSuccessfulFetch();
+
+        var result = await CreateAccount(
+            email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
+
+        var storage = JsonDocument.Parse(result).RootElement.GetProperty("apiKeyStorage");
+        storage.GetProperty("location").GetString().Should().Be("key_file");
+        storage.GetProperty("active").GetBoolean().Should().BeFalse();
+        File.Exists(ConfigPath).Should().BeFalse("the config slot was not touched");
+        result.Should().NotContain("fixture-string-environment-key");
+    }
+
+    [Fact]
+    public async Task MalformedConfig_IsNotOverwritten_AndTheKeyGoesToTheKeyFile()
+    {
+        var original = "{ this is not valid json wallets keep-me";
+        File.WriteAllText(ConfigPath, original);
+        SetupSuccessfulFetch();
+
+        var result = await CreateAccount(
+            email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
+
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("success").GetBoolean().Should().BeTrue(result);
+        result.Should().NotContain(TestKey);
+        json.GetProperty("apiKeyStorage").GetProperty("location").GetString().Should().Be("key_file");
+        json.GetProperty("config").GetProperty("written").GetBoolean().Should().BeFalse();
+        File.ReadAllText(ConfigPath).Should().Be(original);
+    }
+
+    [Fact]
+    public async Task KeyNotSavedAfterPayment_ReportsPaidAndCreated_NamesDashboardRecovery_NeverSuggestsPayingAgain()
+    {
+        // Every place the key can go fails: the config is unparseable (never overwritten) and the
+        // fallback key file's path is occupied by a directory.
+        File.WriteAllText(ConfigPath, "fixture-string-not-json {");
+        Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(ConfigPath)!, "account-merch-123.key"));
+        SetupSuccessfulFetch();
+
+        var result = await CreateAccount(
+            email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
+
+        var json = JsonDocument.Parse(result).RootElement;
+        using var contract = CredentialBoundary.Contract();
+        var spec = contract.RootElement.GetProperty("keyNotSaved");
+        var signup = spec.GetProperty("createAccount");
+        json.GetProperty("success").GetBoolean().Should().BeFalse();
+        json.GetProperty("error").GetString().Should().Be(spec.GetProperty("error").GetString());
+        json.GetProperty("stage").GetString().Should().Be(spec.GetProperty("stage").GetString());
+        json.GetProperty("paid").GetBoolean().Should().Be(spec.GetProperty("paid").GetBoolean());
+        json.GetProperty("accountCreated").GetBoolean().Should().Be(spec.GetProperty("accountCreated").GetBoolean());
+        json.GetProperty("retryable").GetBoolean().Should().Be(signup.GetProperty("retryable").GetBoolean());
+
+        var recovery = json.GetProperty(signup.GetProperty("recoveryField").GetString()!);
+        recovery.GetProperty("method").GetString().Should().Be(signup.GetProperty("recoveryMethod").GetString());
+        recovery.GetProperty("dashboardUrl").GetString().Should().Be("https://api.lightningenable.com/dashboard");
+        recovery.GetProperty("instructions").GetString().Should()
+            .Contain(TestEmail).And.Contain("Settings").And.Contain("regenerate").And.Contain("do not pay again");
+
+        json.GetProperty("merchantId").GetString().Should().Be("merch_123");
+        json.GetProperty("activation").GetProperty("paid").GetBoolean().Should().BeTrue();
+        var storage = json.GetProperty("apiKeyStorage");
+        storage.GetProperty("written").GetBoolean().Should().BeFalse();
+        storage.GetProperty("location").GetString().Should().Be("none");
+        storage.GetProperty("path").ValueKind.Should().Be(JsonValueKind.Null);
+        storage.GetProperty("error").GetString().Should().StartWith("config: ").And.Contain("; key file: ");
+        json.GetProperty("config").GetProperty("written").GetBoolean().Should().BeFalse();
+        json.GetProperty("message").GetString()!.ToLowerInvariant().Should()
+            .Contain("do not pay again").And.Contain("do not run this tool again");
+
+        result.Should().NotContain(TestKey);
+        CredentialBoundary.AssertNoRemovedFields(result);
+        var lower = result.ToLowerInvariant();
+        lower.Replace("do not pay again", "").Should().NotContain("pay again");
+        lower.Should().NotContain("re-run").And.NotContain("try again");
+    }
+
+    [Theory]
+    [InlineData("LIGHTNING_ENABLE_CONTAINER")]
+    [InlineData("LIGHTNING_ENABLE_HOSTED")]
+    public async Task NotDurableStorage_RefusesBeforeAnyPaymentOrBudgetCheck(string flag)
+    {
+        _env[flag] = "1";
+        SetupSuccessfulFetch();
+
+        var result = await CreateAccount(
+            email: TestEmail, l402Client: _l402ClientMock.Object, budgetService: _budgetServiceMock.Object,
+            configService: _configServiceMock.Object);
+
+        var json = JsonDocument.Parse(result).RootElement;
+        using var contract = CredentialBoundary.Contract();
+        var spec = contract.RootElement.GetProperty("preflight");
+        json.GetProperty("success").GetBoolean().Should().BeFalse();
+        json.GetProperty("error").GetString().Should().Be(spec.GetProperty("notDurable").GetString());
+        json.GetProperty("stage").GetString().Should().Be(spec.GetProperty("stage").GetString());
+        json.GetProperty("paid").GetBoolean().Should().BeFalse();
+        json.GetProperty("retryable").GetBoolean().Should().BeTrue();
+        json.GetProperty("message").GetString().Should().Contain("LIGHTNING_ENABLE_PERSISTENT_STORAGE=1");
+        _l402ClientMock.Verify(c => c.PostFirstPartyAsync(
+            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Never);
+        _budgetServiceMock.Verify(b => b.CheckApprovalLevelAsync(It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task DurableStorageDeclared_Proceeds()
+    {
+        _env["LIGHTNING_ENABLE_CONTAINER"] = "1";
+        _env["LIGHTNING_ENABLE_PERSISTENT_STORAGE"] = "1";
+        SetupSuccessfulFetch();
+
+        var result = await CreateAccount(
+            email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
+
+        JsonDocument.Parse(result).RootElement.GetProperty("success").GetBoolean().Should().BeTrue(result);
+    }
+
+    [Fact]
+    public async Task UnwritableConfigDirectory_RefusesBeforeAnyPayment()
+    {
+        var blocker = Path.Combine(Path.GetDirectoryName(ConfigPath)!, "not-a-directory");
+        File.WriteAllText(blocker, "fixture-string-a-file");
+        _configServiceMock.Setup(c => c.ConfigFilePath).Returns(Path.Combine(blocker, "config.json"));
+        SetupSuccessfulFetch();
+
+        var result = await CreateAccount(
+            email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
+
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("error").GetString().Should().Be("storage_not_writable");
+        json.GetProperty("stage").GetString().Should().Be("preflight");
+        json.GetProperty("paid").GetBoolean().Should().BeFalse();
+        _l402ClientMock.Verify(c => c.PostFirstPartyAsync(
+            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ASyntheticKeyPlantedInUpstreamFieldsAndErrors_AppearsNowhere_InTheResultOrStderr()
+    {
+        // A key no pattern scrub knows, echoed by the server in fields the tool passes through,
+        // and carried by the storage error the tool reports.
+        var key = CredentialBoundary.SyntheticKey("signup");
+        SetupSuccessfulFetch(body: AccountBody(key, planTier: "tier " + key,
+            dashboardUrl: "https://api.lightningenable.com/dashboard?k=" + key));
+        File.WriteAllText(ConfigPath, "fixture-string-not-json {");
+
+        string result;
+        using (var stderr = new StderrCapture())
+        using (CredentialFile.Inject(new CredentialFile.Faults
+               { WriteException = new IOException("disk full while writing " + key), AppliesTo = path => !Path.GetFileName(path).StartsWith(".le-write-probe") }))
+        {
+            result = await CreateAccount(
+                email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
+            stderr.Text.Should().NotContain(key);
+        }
+
+        result.Should().NotContain(key);
+        result.Should().NotContain(JsonSerializer.Serialize(key).Trim('"'));
+        CredentialBoundary.AssertNoRemovedFields(result);
+        JsonDocument.Parse(result).RootElement.GetProperty("error").GetString().Should().Be("api_key_not_saved");
     }
 
     // ----- Error scrubbing / truncation -----
@@ -546,7 +734,7 @@ public class CreateAccountToolTests : IDisposable
                 It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(L402FetchResult.Failed("https://x/api/signup/l402", leaky, 500));
 
-        var result = await CreateAccountTool.CreateLightningEnableAccount(
+        var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
         var json = JsonDocument.Parse(result);
@@ -572,7 +760,7 @@ public class CreateAccountToolTests : IDisposable
             .Callback(() => PaymentReceiptScope.Current!.RecordWrite(true))
             .ThrowsAsync(new HttpRequestException("connection reset after paying le_live_leakedkey"));
 
-        var result = await CreateAccountTool.CreateLightningEnableAccount(
+        var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
         var json = JsonDocument.Parse(result).RootElement;
@@ -594,7 +782,7 @@ public class CreateAccountToolTests : IDisposable
                 It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
             .ThrowsAsync(new HttpRequestException("name resolution failed"));
 
-        var result = await CreateAccountTool.CreateLightningEnableAccount(
+        var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
         var json = JsonDocument.Parse(result).RootElement;
@@ -621,7 +809,7 @@ public class CreateAccountToolTests : IDisposable
             "Payment succeeded (100 sats) but the request failed after payment: request failed (connection reset). Do NOT pay again.",
             statusCode: 0, paidAmountSats: 100, l402Token: "macaroon:preimage", protocol: "L402"));
 
-        var result = await CreateAccountTool.CreateLightningEnableAccount(
+        var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
         var json = JsonDocument.Parse(result).RootElement;
@@ -641,7 +829,7 @@ public class CreateAccountToolTests : IDisposable
             .Callback(() => PaymentReceiptScope.Current!.RecordWrite(true))
             .ReturnsAsync(L402FetchResult.Failed("https://x/api/signup/l402", "Request timed out", 0, paidAmountSats: 0));
 
-        var result = await CreateAccountTool.CreateLightningEnableAccount(
+        var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
         var json = JsonDocument.Parse(result).RootElement;
@@ -658,7 +846,7 @@ public class CreateAccountToolTests : IDisposable
     {
         SetupPostFirstParty(L402FetchResult.Failed("https://x/api/signup/l402", "Request timed out"));
 
-        var result = await CreateAccountTool.CreateLightningEnableAccount(
+        var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
         var json = JsonDocument.Parse(result).RootElement;
@@ -684,7 +872,7 @@ public class CreateAccountToolTests : IDisposable
                            "You have ALREADY PAID — do NOT pay again. Retry the redirect target with the returned L402 token."
         });
 
-        var result = await CreateAccountTool.CreateLightningEnableAccount(
+        var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
         var json = JsonDocument.Parse(result).RootElement;
@@ -697,15 +885,9 @@ public class CreateAccountToolTests : IDisposable
 
     public void Dispose()
     {
-        foreach (var f in _tempFiles)
+        foreach (var dir in _tempDirs)
         {
-            try
-            {
-                if (File.Exists(f)) File.Delete(f);
-                var dir = Path.GetDirectoryName(f);
-                if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir) && dir.Contains("le-mcp-nested-"))
-                    Directory.Delete(dir, true);
-            }
+            try { Directory.Delete(dir, recursive: true); }
             catch { /* best-effort cleanup */ }
         }
     }

@@ -12,6 +12,7 @@ namespace LightningEnable.Mcp.Tests.Services;
 /// Server-side analytics attribute MCP traffic by <c>User-Agent</c>, so it must carry the real
 /// package version (<c>LightningEnable-MCP/&lt;version&gt;</c>), never a hand-maintained literal.
 /// </summary>
+[Collection(ProcessEnvironmentCollection.Name)] // LightningEnableApiService reads LIGHTNING_ENABLE_API_KEY/_URL
 public class UserAgentTests
 {
     private static readonly Regex UserAgentShape = new(@"^LightningEnable-MCP/\d+\.\d+\.\d+$");

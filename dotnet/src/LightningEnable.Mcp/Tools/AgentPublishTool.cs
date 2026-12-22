@@ -181,7 +181,7 @@ public static class AgentPublishTool
         var verification = new Dictionary<string, object?>();
         if (!string.IsNullOrEmpty(result.VerificationToken))
         {
-            // Kept like sell_url's API key: shown once here, stored owner-only beside config.json
+            // Kept like sell_url's verification token: shown once here, stored owner-only beside config.json
             // so l402_producer(action="verify") finds it.
             var storage = proxyId is null
                 ? new ProducerVerification.TokenStorage(false, "(no proxy id)", "the server sent no proxy id")

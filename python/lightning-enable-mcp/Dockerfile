@@ -92,6 +92,12 @@ PY
 # Create config directory
 RUN mkdir -p /home/mcpuser/.lightning-enable
 
+# A container's disk does not survive it. The account-creating tools refuse before paying
+# unless the config directory is a mounted volume and that is declared:
+#   docker run -v lightning-enable-config:/home/mcpuser/.lightning-enable \
+#              -e LIGHTNING_ENABLE_PERSISTENT_STORAGE=1 ...
+ENV LIGHTNING_ENABLE_CONTAINER=1
+
 # Environment variables (to be overridden at runtime)
 ENV NWC_CONNECTION_STRING=""
 ENV OPENNODE_API_KEY=""

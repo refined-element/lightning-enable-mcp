@@ -213,7 +213,8 @@ public class AgentService : IAgentService
         _httpClient.DefaultRequestHeaders.Add("User-Agent", UserAgent.Value);
 
         // Read API key: env var -> config file
-        _apiKey = Environment.GetEnvironmentVariable("LIGHTNING_ENABLE_API_KEY");
+        // (Read through CredentialEnvironment so tests can isolate it from the machine's own.)
+        _apiKey = CredentialEnvironment.Get(CredentialEnvironment.ApiKey);
         if (string.IsNullOrEmpty(_apiKey) || _apiKey.StartsWith("${"))
             _apiKey = configService.Configuration?.LightningEnableApiKey;
 

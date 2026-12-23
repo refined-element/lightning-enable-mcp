@@ -32,30 +32,47 @@ recovery (sign in with the signup email, Settings, regenerate the key); it never
 paying again, because signup has no replay.
 """
 
+import asyncio
 import json
 import logging
 import os
 import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
+
+import httpx
 
 from ..credential_store import (
+    CLAIM_LOCK_ACQUIRE_TIMEOUT_SECONDS,
+    CLAIM_LOCK_HEARTBEAT_SECONDS,
+    CLAIM_LOCK_STALE_AFTER_SECONDS,
+    ConfigLockTimeout,
     CredentialWriteError,
+    LockHeartbeat,
+    acquire_lock_file,
     finish_in_thread,
+    not_writable_refusal,
+    release_lock_file,
     redact_secrets,
-    register_secret,
+    register_issued_key,
     register_sensitive_members,
     scrub_text,
     secret_scope,
     server_copy,
     storage_preflight,
+    writability_refusal,
     update_config,
 )
+from ..l402_client import PaymentProgress, _response_error_code
+from . import _signup_state as ss
 from . import sanitize_error
 
 if TYPE_CHECKING:
     from ..budget_service import BudgetService
-    from ..l402_client import L402Client
+    from ..l402_client import L402Challenge, L402Client
+    from ..operation_ledger import OperationLedger
     from ..payment_history_service import PaymentHistoryService
 
 from mcp.types import Tool
@@ -76,13 +93,18 @@ _SIGNUP_PATH = "/api/signup/l402"
 _CONFIG_KEY = "lightningEnableApiKey"
 
 
-def _signup_url() -> str:
-    """Signup endpoint URL. Base is overridable via LIGHTNING_ENABLE_API_URL
-    (same env var the L402 producer API client honors) for dev/sandbox."""
+def _api_base() -> str:
+    """The API base URL, overridable via LIGHTNING_ENABLE_API_URL (same env var the L402
+    producer API client honors) for dev/sandbox; no trailing slash."""
     base = os.getenv("LIGHTNING_ENABLE_API_URL")
     if not base or base.startswith("${"):
         base = _DEFAULT_BASE_URL
-    return f"{base.rstrip('/')}{_SIGNUP_PATH}"
+    return base.rstrip("/")
+
+
+def _signup_url() -> str:
+    """Signup endpoint URL."""
+    return f"{_api_base()}{_SIGNUP_PATH}"
 
 
 class _SlotTaken(CredentialWriteError):
@@ -156,6 +178,8 @@ def _store_and_report(
     receipt_written: "Optional[bool]",
     paid: bool,
     amount_paid: "Optional[int]",
+    paid_this_call: bool = False,
+    payment_hash: "Optional[str]" = None,
 ) -> dict:
     """Store the key (config slot when free, else ``account-<merchantId>.key``) and build the
     result. Never includes the key."""
@@ -201,23 +225,27 @@ def _store_and_report(
         )
     }
 
+    activation = {"paid": paid, "amountSats": int(amount_paid or 0) if paid else 0}
     if not storage["written"]:
         dashboard = _dashboard_url(account)
         return {
             "success": False,
             "error": KEY_NOT_SAVED,
             "stage": KEY_NOT_SAVED_STAGE,
-            "paid": True,
+            "paid": paid,
+            "paidThisCall": paid_this_call,
             "accountCreated": True,
             "retryable": False,
             "receipt_written": receipt_written,
-            **account_fields,
-            "activation": {"paid": paid, "amountSats": amount_paid},
+            "merchantId": account_fields["merchantId"],
+            "email": account_fields["email"],
+            "activation": activation,
             "apiKeyStorage": storage,
             "config": config_block,
             "recovery": {
                 "method": "dashboard",
                 "dashboardUrl": dashboard,
+                "paymentHash": payment_hash,
                 "instructions": (
                     f"The account exists and the activation fee is paid; do not pay again. To get "
                     f"a working API key, a person signs in at {dashboard} with the signup email "
@@ -239,8 +267,9 @@ def _store_and_report(
         "success": True,
         # Top level for consistency with every other payment tool's result shape.
         "receipt_written": receipt_written,
+        "paidThisCall": paid_this_call,
         **account_fields,
-        "activation": {"paid": paid, "amountSats": amount_paid},
+        "activation": activation,
         "apiKeyStorage": storage,
         "config": config_block,
         "apiKeyNote": keys.storage_note(storage, config_error) + keys.HUMAN_ONLY,
@@ -278,6 +307,8 @@ def _key_not_returned(
     receipt_written: "Optional[bool]",
     amount_paid: "Optional[int]",
     payment_receipt: "Optional[dict]",
+    saved_payment_hash: "Optional[str]" = None,
+    paid_this_call: bool = True,
 ) -> dict:
     """The fee is paid and the server answered 2xx, but with no API key: never a success.
     Recovery is the dashboard; running the tool again would pay a second fee."""
@@ -289,7 +320,8 @@ def _key_not_returned(
     reference = payment_receipt.get("reference") if isinstance(payment_receipt, dict) else None
     # The server's receipt when it sent one, else the hash of the invoice this call paid.
     payment_hash = (
-        reference if isinstance(reference, str) and reference else last_paid_payment_hash.get()
+        reference if isinstance(reference, str) and reference
+        else saved_payment_hash or last_paid_payment_hash.get()
     )
     shown_email = _server_value(account.get("email", email))
     return {
@@ -297,12 +329,13 @@ def _key_not_returned(
         "error": KEY_NOT_RETURNED,
         "stage": KEY_NOT_SAVED_STAGE,
         "paid": True,
+        "paidThisCall": paid_this_call,
         "accountCreated": True,
         "retryable": False,
         "phase": "paid",
         "receipt_written": receipt_written,
         "email": shown_email,
-        "activation": {"paid": True, "amountSats": amount_paid},
+        "activation": {"paid": True, "amountSats": int(amount_paid or 0)},
         "apiKeyStorage": keys.storage_result(
             False, keys.LOCATION_NONE, None, False,
             "the server returned no API key for this account, so there was nothing to store",
@@ -323,8 +356,9 @@ def _key_not_returned(
             ),
         },
         "warning": (
-            "The activation fee was paid. Do NOT run this tool again: it would pay a second "
-            "fee. Recover the key as described in recovery.instructions."
+            "The activation fee was paid. Do not run this tool again for this email: it would "
+            "not pay again, but the server returned no key and will not issue one through "
+            "this tool. Recover the key as described in recovery.instructions."
         ),
         "message": (
             "Paid, and the server answered that the account was activated, but it returned no "
@@ -332,6 +366,721 @@ def _key_not_returned(
             "dashboard as described in recovery.instructions."
         ),
     }
+
+
+# ── The signup's pending-payment record (``signupState``) ────────────────────────────
+
+#: ``signupState.lock``: the claim lock's timings.
+SIGNUP_LOCK_ACQUIRE_TIMEOUT_SECONDS = CLAIM_LOCK_ACQUIRE_TIMEOUT_SECONDS
+SIGNUP_BUSY = "signup_busy"
+SIGNUP_LOCK_FAILED = "signup_lock_failed"
+SIGNUP_LOCK_STAGE = "signup_lock"
+ALREADY_ACTIVATED = "already_activated"
+MERCHANT_EXISTS = "merchant_exists"
+INVALID_TOKEN = "invalid_l402_token"
+SIGNUP_INCOMPLETE = "signup_incomplete"
+SIGNUP_RETRY_STAGE = "signup_retry"
+NETWORK_ERROR = "network_error"
+
+#: Serializes calls for the same API URL and email within this process.
+_signup_locks: dict[str, asyncio.Lock] = {}
+
+
+@dataclass
+class _SignupCtx:
+    email: str
+    max_sats: int
+    confirmation_nonce: "Optional[str]"
+    l402_client: "Any"
+    budget_service: "Any"
+    config_path: str
+    api_base: str
+    directory: Path
+    ledger: "Any" = None
+
+
+async def _acquire_signup_lock(path: Path) -> bytes:
+    """The signup lock, waited for off the event loop. A cancelled wait that still acquires
+    the lock releases it at once."""
+    task = asyncio.ensure_future(
+        asyncio.to_thread(
+            acquire_lock_file, path, SIGNUP_LOCK_ACQUIRE_TIMEOUT_SECONDS,
+            CLAIM_LOCK_STALE_AFTER_SECONDS,
+        )
+    )
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        def _release_late(t: "asyncio.Future[bytes]") -> None:
+            if not t.cancelled() and t.exception() is None:
+                release_lock_file(path, t.result())
+
+        task.add_done_callback(_release_late)
+        raise
+
+
+def _ledger_knows(ledger: "Any", invoice: "Optional[str]") -> bool:
+    from ..idempotent_wallet import _derive_operation_id
+
+    return bool(ledger is not None and invoice and ledger.lookup(_derive_operation_id(invoice)))
+
+
+def _save_quietly(state: "ss.SignupState") -> "Optional[str]":
+    """Save; on failure log and return the reason (used where nothing may be hidden)."""
+    try:
+        state.save()
+        return None
+    except Exception as ex:  # noqa: BLE001
+        logger.warning("The signup record could not be updated: %s", type(ex).__name__)
+        return type(ex).__name__
+
+
+def _delete_quietly(path: Path) -> None:
+    try:
+        Path(path).unlink()
+    except OSError:
+        pass
+
+
+def _receipt_hash(receipt: "Optional[dict]") -> "Optional[str]":
+    reference = receipt.get("reference") if isinstance(receipt, dict) else None
+    return reference if isinstance(reference, str) and reference else None
+
+
+def _token_expiry(state: "ss.SignupState") -> "Optional[str]":
+    """The paid token's deadline as the signup 402 stated it (``tokenExpiresAt``), else None
+    (an older server): the wording is then hedged and no timestamp is printed."""
+    return state.token_expires_at or None
+
+
+def signup_retry_deadline_note(token_expires_at: "Optional[str]") -> str:
+    """``retryDeadlineNote`` for a paid signup: the token's own expiry when it can be read,
+    else the hedged window. The invoice's expiry is never named as this deadline."""
+    window = (
+        f"until {token_expires_at} (the tokenExpiresAt the server stated with the challenge)"
+        if token_expires_at
+        else "only for a limited time after the challenge (about an hour on current servers)"
+    )
+    return (
+        f"The server accepts this signup's paid token {window}. The invoice's expiry is not "
+        "this deadline. Call "
+        "create_lightning_enable_account again with the same email before then: it retries "
+        "with the saved payment and pays nothing. After that the server refuses the token "
+        "(invalid_l402_token): the payment is not lost and the account may already exist, but "
+        "the API key can no longer be issued through this tool. Recovery is then the "
+        "dashboard: sign in with this email and regenerate the API key; if no account exists, "
+        "write to support@lightningenable.com with the payment hash. Never pay again for this "
+        "email."
+    )
+
+
+_NEVER_AGAIN = (
+    " The activation is already paid: do not pay again, and do not start the signup over for "
+    "this email."
+)
+
+
+def _dashboard_recovery(state: "ss.SignupState", dashboard: str, lead: str = "") -> dict:
+    """``signupState.resultParity.finalPaidAnswers``: {method, dashboardUrl, paymentHash,
+    instructions}."""
+    return {
+        "method": "dashboard",
+        "dashboardUrl": dashboard,
+        "paymentHash": state.payment_hash,
+        "instructions": (
+            (f"{lead} " if lead else "")
+            + f"A person signs in at {dashboard} with the signup email ({state.email}) using the "
+            "emailed sign-in link, opens Settings, and regenerates the API key, then puts it in "
+            "this MCP server's configuration (LIGHTNING_ENABLE_API_KEY, or lightningEnableApiKey "
+            "in its config file) and restarts the server. If no account exists for that email, "
+            f"write to support@lightningenable.com with the payment hash ({state.payment_hash}), "
+            "never the saved signup file's contents." + _NEVER_AGAIN
+        ),
+    }
+
+
+def _support_recovery(state: "ss.SignupState") -> dict:
+    """A refusal right after paying (the account was not created): support, with the hash."""
+    return {
+        "method": "support",
+        "paymentHash": state.payment_hash,
+        "instructions": (
+            f"Write to support@lightningenable.com with the payment hash ({state.payment_hash}) "
+            "and this email, never the saved signup file's contents." + _NEVER_AGAIN
+        ),
+    }
+
+
+def _retry_recovery(state: "ss.SignupState") -> dict:
+    """``signupState.resultParity.retryablePaidAnswers``: the claim's recovery block
+    (``paidClaimRecovery``), with tokenExpiresAt and retryDeadlineNote by the
+    ``retryDeadline`` rule."""
+    spent: Any = True if state.preimage else "unknown"
+    return {
+        "paymentSpent": spent,
+        "paymentHash": state.payment_hash,
+        "stateFile": os.path.abspath(str(state.file_path)),
+        "tokenExpiresAt": _token_expiry(state),
+        "retryDeadlineNote": signup_retry_deadline_note(_token_expiry(state)),
+        "instructions": (
+            "The activation fee is spent; do not pay again. The saved signup state lets this "
+            "tool finish the signup without paying: do not open, edit or share it. To retry, "
+            "call create_lightning_enable_account again with the same email promptly (see "
+            "retryDeadlineNote); it skips the payment and retries with the paid token. If it "
+            "keeps failing, contact support@lightningenable.com with the payment hash only."
+            if spent is True
+            else "No proof of payment was saved, and the wallet may have paid. Do not pay "
+            "again; calling create_lightning_enable_account again with the same email answers "
+            "from the saved signup and never pays it again. Check the wallet's payment history "
+            "for the payment hash, then contact support@lightningenable.com with the payment "
+            "hash only. Keep the saved signup state: do not open, edit or share it."
+        ),
+    }
+
+
+def _do_not_pay_again(state: "ss.SignupState") -> str:
+    return (
+        f"Do NOT pay again. Calling create_lightning_enable_account again for {state.email} "
+        "answers from the saved signup and never pays it twice; if the payment cannot be "
+        "confirmed, contact support@lightningenable.com with the payment hash in "
+        "recovery.paymentHash."
+    )
+
+
+def _default_dashboard() -> str:
+    return f"{_api_base()}/dashboard"
+
+
+def _activation(state: "ss.SignupState", amount: "Optional[int]" = None) -> dict:
+    return {"paid": True, "amountSats": int(amount if amount is not None else state.price_sats or 0)}
+
+
+def _unpaid_activation() -> dict:
+    return {"paid": False, "amountSats": 0}
+
+
+#: The hint of an answer to the first request that failed before anything was paid.
+_UNPAID_HINT_402 = (
+    "The L402 activation challenge could not be completed and no payment was made. Check the "
+    "wallet's balance and configuration, then call create_lightning_enable_account again with "
+    "the same email: it reuses the saved challenge while it is valid."
+)
+_UNPAID_HINT_HTTP = (
+    "The signup endpoint returned an error before any payment was made. The email may already "
+    "have an account, or the service is unavailable."
+)
+_UNPAID_HINT_TRANSPORT = (
+    "The signup endpoint could not be reached, so nothing was requested or paid. Check the "
+    "network connection and LIGHTNING_ENABLE_API_URL, then call create_lightning_enable_account again."
+)
+
+
+def _unpaid_failure(
+    code: str, message: str, status: int, hint: "Optional[str]", stage: str = "signup_request"
+) -> dict:
+    """A failure before anything was paid (contract keyNotReturned: no phase)."""
+    result: dict = {
+        "success": False,
+        "error": code,
+        "stage": stage,
+        "message": message,
+        "statusCode": status,
+        "paid": False,
+        "paidThisCall": False,
+        "activation": _unpaid_activation(),
+    }
+    if hint is not None:
+        result["hint"] = hint
+    return result
+
+
+def _already_activated(state: "ss.SignupState", config_path: str) -> dict:
+    """Phase ``done``: nothing requested, nothing paid."""
+    from . import _api_key_storage as keys
+
+    stored = (
+        state.key_location in (keys.LOCATION_CONFIG, keys.LOCATION_KEY_FILE)
+        and bool(state.key_path)
+    )
+    if stored:
+        storage = keys.storage_result(
+            True, state.key_location, state.key_path,
+            keys.is_active(state.key_location, True, state.key_sha256, config_path), None,
+        )
+    else:
+        storage = keys.storage_result(
+            False, keys.LOCATION_NONE, None, False,
+            "no API key was stored for this signup (the server answered that the account "
+            "already exists, or no key came back)",
+        )
+    result: dict = {
+        "success": stored,
+        "stage": ALREADY_ACTIVATED,
+        "alreadyActivated": True,
+        "paid": True,
+        "paidThisCall": False,
+        "email": state.email,
+        "paymentHash": state.payment_hash,
+        "completedAt": state.completed_at,
+        "apiKeyStorage": storage,
+    }
+    if stored:
+        result["message"] = (
+            f"The account for {state.email} was already activated by an earlier call "
+            f"(completed {state.completed_at}). Nothing was requested or paid again. Its API "
+            f"key was stored on the machine running the MCP server, in {state.key_path}, and is "
+            "never shown."
+        )
+    else:
+        result["error"] = ALREADY_ACTIVATED
+        result["recovery"] = _dashboard_recovery(state, _default_dashboard())
+        result["message"] = (
+            f"The signup for {state.email} was already completed (completed "
+            f"{state.completed_at}). Nothing was requested or paid again. No API key was stored "
+            "by this tool for it (the server answered that the account exists, or no key came "
+            "back); recover it as described in recovery.instructions."
+        )
+    return result
+
+
+def _signup_busy() -> dict:
+    """``signupState.lock``: no lock file path; the ten-minute expiry of an abandoned lock."""
+    return {
+        "success": False,
+        "stage": SIGNUP_LOCK_STAGE,
+        "error": SIGNUP_BUSY,
+        "retryable": True,
+        "paid": "unknown",
+        "paidThisCall": False,
+        "message": (
+            "Another create_lightning_enable_account call for this email is still running (in "
+            "this or another MCP server process on this machine), so this call did nothing: it "
+            "requested and paid nothing. Whether the fee is paid is up to that other call. Wait "
+            "for it to finish, then call again with the same email: it answers from the saved "
+            "signup and never pays twice. A lock left by a stopped process expires after ten "
+            "minutes."
+        ),
+    }
+
+
+def _signup_lock_failed(ctx: "_SignupCtx", error: Exception) -> dict:
+    """The lock cannot be created at all: answered from the saved state as ``claimLock``
+    says. Done: already activated. No state: the storage refusal. Otherwise
+    ``signup_lock_failed`` with ``paid`` from the state (an unreadable state: 'unknown').
+    Nothing requested or paid."""
+    reason = sanitize_error(str(error) or type(error).__name__, 300)
+    unreadable = False
+    try:
+        saved = ss.SignupState.load(ctx.directory, ctx.api_base, ctx.email)
+    except OSError:
+        saved, unreadable = None, True
+    if saved is not None and saved.phase == ss.DONE:
+        return _already_activated(saved, ctx.config_path)
+    if saved is None and not unreadable:
+        refusal = storage_preflight([Path(ctx.config_path).parent], Path(ctx.config_path).parent)
+        return {
+            "success": False, **(refusal or not_writable_refusal(ctx.directory, reason)),
+            "paidThisCall": False,
+        }
+    paid: Any = (
+        "unknown" if saved is None
+        else {ss.PAID: True, ss.CHALLENGE: False}.get(saved.phase, "unknown")
+    )
+    result: dict = {
+        "success": False,
+        "stage": SIGNUP_LOCK_STAGE,
+        "error": SIGNUP_LOCK_FAILED,
+        "retryable": True,
+        "paid": paid,
+        "paidThisCall": False,
+        "detail": reason,
+        "message": (
+            "The signup's lock file could not be created, so this call requested and paid "
+            "nothing. "
+            + (
+                "The activation fee is paid; do not pay again. Make the signup directory "
+                "writable, then call again with the same email promptly (see "
+                "recovery.retryDeadlineNote)."
+                if paid is True
+                else "Make the signup directory writable, then call again with the same email."
+                if paid is False
+                else "The activation fee may have been paid; do not pay again. Make the signup "
+                "directory writable, then call again with the same email: it answers from the "
+                "saved signup."
+            )
+        ),
+    }
+    if paid is True:
+        result["recovery"] = _retry_recovery(saved)
+    return result
+
+
+def _state_unreadable(ctx: "_SignupCtx") -> dict:
+    return {
+        "success": False,
+        "stage": "signup_state",
+        "error": "signup_state_unreadable",
+        "retryable": False,
+        "paid": "unknown",
+        "paidThisCall": False,
+        "stateFile": os.path.abspath(
+            str(ctx.directory / ss.state_file_name(ctx.api_base, ctx.email))
+        ),
+        "message": (
+            "A saved signup record for this email exists but could not be read, so this call "
+            "requested and paid nothing: an earlier call may already have paid the activation "
+            "fee. Do not pay again. Check the wallet's payment history, then contact "
+            "support@lightningenable.com with the payment hash if a payment was made."
+        ),
+    }
+
+
+def _signup_unknown(
+    state: "ss.SignupState", paid_this_call: Any = False, detail: "Optional[str]" = None
+) -> dict:
+    """Phase ``paying`` the ledger cannot clear: the payment-state-unknown answer.
+    ``paidThisCall`` is 'unknown' only on the call that asked the wallet."""
+    result: dict = {
+        "success": False,
+        "error": "payment_state_unknown",
+        "stage": "payment",
+        "message": (
+            "The activation fee may have been paid: the attempt did not finish cleanly after "
+            "the wallet may have been asked. Do NOT pay again. Check the wallet's payment "
+            "history for the payment hash, then contact support@lightningenable.com with it."
+        ),
+        "retryable": False,
+        "paid": "unknown",
+        "paidThisCall": paid_this_call,
+        "recovery": _retry_recovery(state),
+        "warning": _do_not_pay_again(state),
+    }
+    if detail:
+        result["detail"] = detail
+    return result
+
+
+def _payment_unproven(
+    state: "ss.SignupState", receipt_written: "Optional[bool]", detail: "Optional[str]"
+) -> dict:
+    """The wallet reports the payment pending, or returned no preimage: the money left (or is
+    leaving) the wallet, but there is no proof to finish the signup with."""
+    result: dict = {
+        "success": False,
+        "error": "payment_unproven",
+        "stage": "payment",
+        "message": (
+            "The activation payment left the wallet (or is in flight), but the wallet returned "
+            "no proof of payment, so the signup cannot be finished yet. Do NOT pay again."
+        ),
+        "retryable": False,
+        "paid": True,
+        # resultParity.paidThisCall: the wallet was asked and the outcome is not proven.
+        "paidThisCall": "unknown",
+        "receipt_written": receipt_written,
+        "activation": _activation(state),
+        "recovery": _retry_recovery(state),
+        "warning": _do_not_pay_again(state),
+    }
+    if detail:
+        result["detail"] = detail
+    return result
+
+
+def _merchant_exists(
+    state: "ss.SignupState", receipt_written: "Optional[bool]", paid_this_call: bool
+) -> dict:
+    return {
+        "success": False,
+        "error": MERCHANT_EXISTS,
+        "stage": SIGNUP_RETRY_STAGE,
+        "httpStatus": 409,
+        "paid": True,
+        "paidThisCall": paid_this_call,
+        "retryable": False,
+        "accountCreated": True,
+        "receipt_written": receipt_written,
+        "activation": _activation(state),
+        "recovery": _dashboard_recovery(
+            state, _default_dashboard(),
+            "The account exists (an earlier request got through, or the email already had an "
+            "account) and the activation fee is paid.",
+        ),
+        "message": (
+            f"An account already exists for {state.email}. The activation fee is paid; nothing "
+            "more will be paid for this email. The API key was not issued to this call: recover "
+            "it as described in recovery.instructions."
+        ),
+        "warning": "Do NOT pay again. Do NOT re-run this tool for this email.",
+    }
+
+
+def _invalid_token(
+    state: "ss.SignupState",
+    receipt_written: "Optional[bool]",
+    paid_this_call: bool,
+    detail: "Optional[str]",
+) -> dict:
+    """401 on the paid request. On the call that paid, the account was not created:
+    support. On a resumed paid state an earlier retry may have got through: the dashboard."""
+    return {
+        "success": False,
+        "error": INVALID_TOKEN,
+        "stage": SIGNUP_RETRY_STAGE,
+        "httpStatus": 401,
+        "paid": True,
+        "paidThisCall": paid_this_call,
+        "retryable": False,
+        "detail": detail,
+        "receipt_written": receipt_written,
+        "activation": _activation(state),
+        "recovery": (
+            _support_recovery(state) if paid_this_call
+            else _dashboard_recovery(
+                state, _default_dashboard(),
+                "If an earlier call reported success or api_key_not_saved, the account exists.",
+            )
+        ),
+        "message": (
+            "The activation fee was paid, but the server no longer accepts the paid token (it "
+            "is accepted only for a limited time after the challenge), so this tool cannot "
+            "finish the signup. Do not pay again. Recover as described in "
+            "recovery.instructions."
+        ),
+    }
+
+
+def _paid_retryable(
+    state: "ss.SignupState",
+    code: str,
+    status: "Optional[int]",
+    receipt_written: "Optional[bool]",
+    paid_this_call: bool,
+    detail: "Optional[str]",
+    lead: str,
+) -> dict:
+    """Paid, the retry failed for a reason that may pass (5xx, 429, network): retry with the
+    same arguments. The state stays ``paid``."""
+    result: dict = {
+        "success": False,
+        "error": code,
+        "stage": SIGNUP_RETRY_STAGE,
+        "paid": True,
+        "paidThisCall": paid_this_call,
+        "retryable": True,
+    }
+    if status:
+        result["httpStatus"] = status
+    if detail:
+        result["detail"] = detail
+    result["receipt_written"] = receipt_written
+    result["activation"] = _activation(state)
+    result["recovery"] = _retry_recovery(state)
+    result["message"] = (
+        f"{lead} Do not pay again. Call create_lightning_enable_account again with the same "
+        "email promptly (see recovery.retryDeadlineNote): it retries with the saved paid token "
+        "and pays nothing."
+    )
+    return result
+
+
+def _paid_5xx_code(code: "Optional[str]", status: int) -> str:
+    """The error code of a paid request the server could not finish (5xx or 429)."""
+    return SIGNUP_INCOMPLETE
+
+
+def _paid_error_answer(
+    state: "ss.SignupState",
+    ctx: "_SignupCtx",
+    status: int,
+    error_code: "Optional[str]",
+    receipt_written: "Optional[bool]",
+    paid_this_call: bool,
+    detail: "Optional[str]",
+) -> str:
+    """``signupState.paidRetryAnswers`` for a non-2xx answer to the paid request."""
+    if status == 409 and error_code == MERCHANT_EXISTS:
+        result = _merchant_exists(state, receipt_written, paid_this_call)
+        try:
+            state.mark_done()
+        except Exception as ex:  # noqa: BLE001
+            logger.warning("The signup record could not be finished: %s", type(ex).__name__)
+            result["stateNote"] = (
+                "The saved signup state could not be marked finished; a later call retries the "
+                "paid token and never pays again."
+            )
+        return json.dumps(result, indent=2)
+    if status == 401:
+        return json.dumps(
+            _invalid_token(state, receipt_written, paid_this_call, detail), indent=2
+        )
+    if status == 429 or status >= 500:
+        return json.dumps(_paid_retryable(
+            state, _paid_5xx_code(error_code, status), status, receipt_written, paid_this_call,
+            detail, "The activation fee is paid, but the server could not finish the signup "
+            "right now.",
+        ), indent=2)
+    if 300 <= status < 400:
+        return json.dumps(
+            _paid_redirect_answer(state, status, receipt_written, paid_this_call), indent=2
+        )
+    return json.dumps({
+        "success": False,
+        # A stable name; the server's own code or text is in ``detail``.
+        "error": "signup_refused",
+        "stage": SIGNUP_RETRY_STAGE,
+        "httpStatus": status,
+        "paid": True,
+        "paidThisCall": paid_this_call,
+        "retryable": False,
+        "detail": detail,
+        "receipt_written": receipt_written,
+        "activation": _activation(state),
+        "recovery": _support_recovery(state),
+        "message": (
+            f"The activation fee is paid, but the server refused the signup ({status}). Do not "
+            "pay again: contact support@lightningenable.com with the payment hash in "
+            "recovery.paymentHash."
+        ),
+    }, indent=2)
+
+
+def _paid_redirect_answer(
+    state: "ss.SignupState",
+    status: "Optional[int]",
+    receipt_written: "Optional[bool]",
+    paid_this_call: bool,
+) -> dict:
+    return {
+        "success": False,
+        "error": "unexpected_redirect",
+        "stage": SIGNUP_RETRY_STAGE,
+        "httpStatus": int(status or 0),
+        "paid": True,
+        "paidThisCall": paid_this_call,
+        "retryable": False,
+        "receipt_written": receipt_written,
+        "activation": _activation(state),
+        "recovery": _support_recovery(state),
+        "message": (
+            "The account activation was paid, but the server answered with a redirect instead "
+            "of returning the account. Do NOT pay again; contact support@lightningenable.com "
+            "with the payment hash in recovery.paymentHash."
+        ),
+    }
+
+
+async def _send_with_authorization(
+    client: "Any", url: str, body: str, authorization: str
+) -> "tuple[int, str, Optional[dict]]":
+    sender = getattr(client, "send_with_authorization", None) if client is not None else None
+    if sender is not None:
+        return await sender(
+            url, "POST", {"Content-Type": "application/json"}, body, authorization,
+            first_party_write=True,
+        )
+    from ..l402_client import L402RedirectError, parse_payment_receipt, resolve_redirect_location
+
+    async with httpx.AsyncClient(follow_redirects=False, timeout=30.0) as http:
+        response = await http.post(
+            url, content=body.encode(),
+            headers={"Content-Type": "application/json", "Authorization": authorization},
+        )
+    redirect = resolve_redirect_location(url, response)
+    if redirect is not None:
+        raise L402RedirectError(redirect, response.status_code)
+    return (
+        response.status_code, response.text,
+        parse_payment_receipt(response.headers.get("Payment-Receipt")),
+    )
+
+
+def _invoice_facts(invoice: str) -> "tuple[Optional[str], Optional[str]]":
+    """(payment hash, expiry) read from the BOLT11 itself, when it decodes."""
+    try:
+        from bolt11 import decode as _decode
+
+        decoded = _decode(invoice.strip().lower())
+    except Exception:  # noqa: BLE001
+        return None, None
+    payment_hash = getattr(decoded, "payment_hash", None)
+    expires = None
+    try:
+        expires = ss.utc_now_z(datetime.fromtimestamp(
+            int(decoded.date) + int(getattr(decoded, "expiry", None) or 3600), tz=timezone.utc
+        ))
+    except Exception:  # noqa: BLE001
+        expires = None
+    return (payment_hash if isinstance(payment_hash, str) else None), expires
+
+
+def _progress_kwargs(fetch: "Any", progress: "PaymentProgress", reuse: "Any") -> dict:
+    """The progress hooks for a ``fetch`` that takes them (every :class:`L402Client`); a
+    client without them pays as before and the state records the payment afterwards. A
+    saved challenge can be reused only through hooks."""
+    import inspect
+
+    try:
+        params = inspect.signature(fetch).parameters
+    except (TypeError, ValueError):
+        return {}
+    takes_all = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if takes_all or ("progress" in params and "saved_challenge" in params):
+        return {"progress": progress, "saved_challenge": reuse}
+    return {}
+
+
+class _SignupProgress(PaymentProgress):
+    """Writes the phases through the one writer as :meth:`L402Client.fetch` reaches them;
+    every write is finished even if the call is cancelled."""
+
+    def __init__(self, state: "ss.SignupState") -> None:
+        self.state = state
+        self.paid_saved = state.phase == ss.PAID and bool(state.preimage)
+        #: Whether the client took the hooks (so the phases below are known).
+        self.hooked = False
+        #: Whether a 402 was received this call.
+        self.challenged = False
+        #: The status of a 2xx that needed no payment.
+        self.unpaid_status = 200
+
+    async def on_challenge(self, challenge: "L402Challenge", response_text: "Optional[str]") -> None:
+        self.challenged = True
+        st = self.state
+        if st.invoice != challenge.invoice:
+            body: Any = None
+            try:
+                body = json.loads(response_text or "")
+            except (ValueError, TypeError):
+                body = None
+            body = body if isinstance(body, dict) else {}
+            hash_from_invoice, expiry_from_invoice = _invoice_facts(challenge.invoice)
+            body_hash = body.get("paymentHash")
+            body_expiry = body.get("expiresAt")
+            token_expiry = body.get("tokenExpiresAt")
+            st.token_expires_at = ss.normalize_timestamp(token_expiry)
+            st.invoice, st.macaroon = challenge.invoice, challenge.macaroon
+            st.payment_hash = hash_from_invoice or (
+                body_hash if isinstance(body_hash, str) else None
+            )
+            st.expires_at = (body_expiry if isinstance(body_expiry, str) else None) or (
+                expiry_from_invoice
+            )
+            st.price_sats = int(challenge.amount_sats or 0)
+            st.challenged_at = ss.utc_now_z()
+            st.preimage = None
+        st.phase = ss.CHALLENGE
+        await finish_in_thread(st.save, True)
+
+    async def on_paying(self, challenge: "L402Challenge") -> None:
+        self.state.phase = ss.PAYING
+        await finish_in_thread(self.state.save)
+
+    async def on_paid(self, challenge: "L402Challenge", preimage: str) -> None:
+        self.state.preimage = preimage
+        self.state.phase = ss.PAID
+        await finish_in_thread(self.state.save)
+        self.paid_saved = True
 
 
 async def create_lightning_enable_account(
@@ -342,6 +1091,7 @@ async def create_lightning_enable_account(
     budget_service: "BudgetService | None" = None,
     payment_history_service: "PaymentHistoryService | None" = None,
     config_path: "Optional[str]" = None,
+    operation_ledger: "OperationLedger | None" = None,
 ) -> str:
     """
     Create (activate) a Lightning Enable account with a Lightning micropayment, store the
@@ -360,16 +1110,160 @@ async def create_lightning_enable_account(
         payment_history_service: PaymentHistoryService for the session audit trail.
         config_path: Override for the config file path (testing). Defaults to
             ~/.lightning-enable/config.json.
+        operation_ledger: The wallet's durable operation ledger, which decides whether a
+            signup left in phase ``paying`` may be paid (``signupState``).
 
     Returns:
         JSON string with the merchant details and ``apiKeyStorage``, or an error.
     """
     with secret_scope():
-        result = await _create_account(
-            email, max_sats, confirmation_nonce, l402_client, budget_service,
-            payment_history_service, config_path,
-        )
+        try:
+            result = await _create_account(
+                email, max_sats, confirmation_nonce, l402_client, budget_service,
+                payment_history_service, config_path, operation_ledger,
+            )
+        except Exception as e:  # noqa: BLE001 — whatever escaped, the saved state decides
+            logger.warning("create_lightning_enable_account stopped: %s", type(e).__name__)
+            result = _stopped_answer(e, email, config_path)
         return redact_secrets(result)
+
+
+def _stopped_answer(e: Exception, email: str, config_path: "Optional[str]") -> str:
+    """An unexpected failure: the saved state says whether money may have moved."""
+    saved = None
+    try:
+        if email and email.strip():
+            resolved = Path(config_path) if config_path else _default_config_path()
+            saved = ss.SignupState.load(ss.state_directory(resolved), _api_base(), email.strip())
+    except Exception:  # noqa: BLE001
+        saved = None
+    if saved is not None and saved.phase == ss.PAID:
+        return json.dumps(_paid_retryable(
+            saved, "signup_failed", None, None, False, sanitize_error(str(e), 300),
+            "create_lightning_enable_account stopped after the activation fee was paid.",
+        ), indent=2)
+    if saved is not None and saved.phase == ss.PAYING:
+        # This call may have been the one that asked the wallet.
+        return json.dumps(
+            _signup_unknown(saved, "unknown", sanitize_error(str(e), 300)), indent=2
+        )
+    if saved is not None and saved.phase == ss.DONE:
+        resolved = Path(config_path) if config_path else _default_config_path()
+        return json.dumps(_already_activated(saved, str(resolved)), indent=2)
+    return _legacy_error_answer(e, None)
+
+
+async def _gate_payment(
+    budget_service: "BudgetService | None",
+    max_sats: int,
+    confirmation_nonce: "Optional[str]",
+    email: str,
+    signup_url: str,
+    policy: list,
+) -> "Optional[str]":
+    """The budget and out-of-band confirmation gate, before anything is paid. Returns an
+    answer when the payment may not go ahead; ``policy[0]`` receives the approval label."""
+    # Budget gating BEFORE payment (mirrors settle_agent_service / pay_l402_challenge).
+    # We gate on max_sats (the ceiling) because the exact fee isn't known until the
+    # 402 challenge is minted inside fetch — the confirmation is bound to max_sats,
+    # this tool, and the signup URL, so a code can't be redirected or reused.
+    # NOTE: the destination bound to the confirmation is the (constant) signup URL,
+    # NOT the email — every activation POSTs to the same endpoint.
+    if budget_service is not None:
+        from ..config import ApprovalLevel
+        approval = await budget_service.check_approval_level(max_sats)
+        policy[0] = policy_label(approval.level)
+
+        if approval.level == ApprovalLevel.DENY:
+            return json.dumps({
+                "success": False,
+                "error": f"Account activation denied by budget policy: {approval.denial_reason}",
+                "details": {
+                    "requestedSats": max_sats,
+                    "maxUsd": float(approval.amount_usd),
+                    "remainingSessionUsd": float(approval.remaining_session_budget_usd),
+                },
+                "hint": "The activation fee ceiling exceeds your budget policy. Lower max_sats, wait out any "
+                        "cooldown, or raise your limits in ~/.lightning-enable/config.json.",
+            })
+
+        if approval.requires_confirmation:
+            if confirmation_nonce:
+                confirmation = budget_service.validate_and_consume_confirmation(
+                    confirmation_nonce.strip().upper(), max_sats, "create_lightning_enable_account", signup_url
+                )
+                if confirmation is None:
+                    return json.dumps({
+                        "success": False,
+                        "error": (
+                            "Confirmation code is invalid, expired, already used, or does not match THIS "
+                            "activation's amount, tool, and destination. Codes are bound to the exact amount, "
+                            "tool, and destination approved — a code cannot be redirected."
+                        ),
+                        "message": (
+                            "Ask the human operator for the code shown in the server console, then call "
+                            "create_lightning_enable_account again with confirmation_nonce set to it."
+                        ),
+                    })
+                # Human-relayed code validated — fall through and activate.
+            else:
+                # OUT-OF-BAND CONFIRMATION: the code goes to the human on the CONFIGURED
+                # approval channel (stderr locally; webhook/file/refuse when hosted) and
+                # never into this result, so an injected agent can't self-approve.
+                dispatch = await budget_service.request_confirmation(
+                    ConfirmationRequest(
+                        amount_sats=max_sats,
+                        amount_usd=approval.amount_usd,
+                        tool_name="create_lightning_enable_account",
+                        description=f"activation for {email}",
+                        destination=signup_url,
+                        title="ACCOUNT ACTIVATION CONFIRMATION REQUIRED",
+                        summary=(
+                            f"create_lightning_enable_account — up to ${approval.amount_usd:.2f} "
+                            f"({max_sats:,} sats), email {email}"
+                        ),
+                    )
+                )
+                if not dispatch.delivered:
+                    return json.dumps({
+                        "success": False,
+                        "requiresConfirmation": False,
+                        "confirmationChannel": dispatch.channel_name,
+                        "error": dispatch.refusal_reason,
+                        "message": (
+                            "The activation was REFUSED, not queued for approval — no human can be asked "
+                            "for a code on this server. Retrying will not help until the operator "
+                            "changes the configuration."
+                        ),
+                        "amount": {"maxSats": max_sats, "maxUsd": float(approval.amount_usd)},
+                    })
+                return json.dumps({
+                    "success": False,
+                    "requiresConfirmation": True,
+                    "confirmationChannel": dispatch.channel_name,
+                    "approvalLevel": approval.level.value,
+                    "error": "Account activation requires human confirmation",
+                    "message": (
+                        f"Activating this account may cost up to ${approval.amount_usd:.2f} ({max_sats:,} sats), "
+                        f"above the auto-approve threshold. A confirmation code was {dispatch.operator_hint} "
+                        "— visible to the human operator, NOT to you. Ask the human to read that "
+                        "code and give it to you."
+                    ),
+                    "howToConfirm": (
+                        "Ask the human operator for the confirmation code, then call "
+                        'create_lightning_enable_account(email="...", confirmation_nonce="<code-from-human>").'
+                    ),
+                    "amount": {"maxSats": max_sats, "maxUsd": float(approval.amount_usd)},
+                    "expiresInSeconds": dispatch.expires_in_seconds,
+                })
+
+        if approval.level == ApprovalLevel.LOG_AND_APPROVE:
+            logger.info(
+                "Log-and-approve account activation: up to %s sats ($%.2f) for %s",
+                max_sats, float(approval.amount_usd), email,
+            )
+
+    return None
 
 
 async def _create_account(
@@ -380,292 +1274,477 @@ async def _create_account(
     budget_service: "BudgetService | None",
     payment_history_service: "PaymentHistoryService | None",
     config_path: "Optional[str]",
+    operation_ledger: "OperationLedger | None" = None,
 ) -> str:
-    # Captured for the durable receipt; overwritten with the real approval tier
-    # once the budget check runs (parity with access_l402_resource).
-    payment_policy = "auto (no budget check)"
-    # Declared outside the try so the except handler can report whether a durable
-    # receipt landed when the client raises AFTER the activation fee settled.
-    receipt_scope = None
+    # Validate email BEFORE minting any invoice.
+    if not email or not email.strip():
+        return json.dumps({
+            "success": False,
+            "error": "Email is required to create a Lightning Enable account.",
+        })
+    email = email.strip()
+    if not _EMAIL_RE.match(email):
+        return json.dumps({
+            "success": False,
+            "error": f"'{email}' is not a valid email address. Provide a real email — the account and API key are tied to it.",
+        })
+
+    resolved_config = Path(config_path) if config_path else _default_config_path()
+    api_base = _api_base()
+    directory = ss.state_directory(resolved_config)
+    ctx = _SignupCtx(
+        email=email, max_sats=max_sats, confirmation_nonce=confirmation_nonce,
+        l402_client=l402_client, budget_service=budget_service,
+        config_path=str(resolved_config), api_base=api_base, directory=directory,
+        ledger=operation_ledger,
+    )
+
+    # One call per API URL and email at a time: in this process, then across processes
+    # (``signupState.lock``, the claim lock's protocol and timings), around the whole resume,
+    # pay, retry and store sequence.
+    key = os.path.normcase(os.path.abspath(directory / ss.state_file_name(api_base, email)))
+    in_process = _signup_locks.setdefault(key, asyncio.Lock())
+    async with in_process:
+        lock_file = ss.lock_path(directory, api_base, email)
+        try:
+            token = await _acquire_signup_lock(lock_file)
+        except ConfigLockTimeout:
+            return json.dumps(_signup_busy(), indent=2)
+        except (CredentialWriteError, OSError) as ex:
+            return json.dumps(_signup_lock_failed(ctx, ex), indent=2)
+        heartbeat = LockHeartbeat(lock_file, token, CLAIM_LOCK_HEARTBEAT_SECONDS).start()
+        try:
+            return await _signup_locked(ctx)
+        finally:
+            heartbeat.stop()
+            release_lock_file(lock_file, token)
+
+
+async def _signup_locked(ctx: "_SignupCtx") -> str:
+    from ..l402_client import L402Challenge
+
     try:
-        # Validate email BEFORE minting any invoice.
-        if not email or not email.strip():
-            return json.dumps({
-                "success": False,
-                "error": "Email is required to create a Lightning Enable account.",
-            })
-        email = email.strip()
-        if not _EMAIL_RE.match(email):
-            return json.dumps({
-                "success": False,
-                "error": f"'{email}' is not a valid email address. Provide a real email — the account and API key are tied to it.",
-            })
+        saved = ss.SignupState.load(ctx.directory, ctx.api_base, ctx.email)
+    except OSError as ex:
+        # Unreadable, unparseable, another signup's, or an unknown phase: money may have
+        # moved, so nothing is paid on top of it.
+        logger.warning("The saved signup record could not be read: %s", type(ex).__name__)
+        return json.dumps(_state_unreadable(ctx), indent=2)
+    if saved is not None and saved.phase == ss.DONE:
+        return json.dumps(_already_activated(saved, ctx.config_path), indent=2)
 
-        if l402_client is None:
-            return json.dumps({
-                "success": False,
-                "error": "No wallet configured. Account activation pays a tiny Lightning fee (~100 sats), "
-                         "so a preimage-capable wallet (LND, NWC, or Strike) is required. Connect one "
-                         "with setup_wallet(action=\"connect\"), or have the operator set "
-                         "LND_REST_HOST+LND_MACAROON_HEX, NWC_CONNECTION_STRING, or STRIKE_API_KEY "
-                         "in the server's environment.",
-            })
+    if ctx.l402_client is None and not (saved is not None and saved.phase == ss.PAID):
+        return json.dumps({
+            "success": False,
+            "error": "No wallet configured. Account activation pays a tiny Lightning fee (~100 sats), "
+                     "so a preimage-capable wallet (LND, NWC, or Strike) is required. Connect one "
+                     "with setup_wallet(action=\"connect\"), or have the operator set "
+                     "LND_REST_HOST+LND_MACAROON_HEX, NWC_CONNECTION_STRING, or STRIKE_API_KEY "
+                     "in the server's environment.",
+        })
 
-        # Storage preflight BEFORE any confirmation, invoice or payment: the key is never
-        # printed, so a key that cannot be kept would be a paid-for account nobody can use.
-        resolved_config = Path(config_path) if config_path else _default_config_path()
-        refusal = storage_preflight([resolved_config.parent], resolved_config.parent)
-        if refusal is not None:
-            return json.dumps({"success": False, **refusal}, indent=2)
+    # Storage preflight BEFORE any confirmation, invoice or payment: the key is never
+    # printed, so a key that cannot be kept would be a paid-for account nobody can use.
+    if saved is not None and saved.phase == ss.PAID:
+        # ``paidStateStorage``: a paid state finishes even in a container without persistent
+        # storage (the key is written and named, nothing is paid), but a directory where
+        # nothing can be written stops it: a key issued then would be lost.
+        refusal = writability_refusal([Path(ctx.config_path).parent, ctx.directory])
+    else:
+        refusal = storage_preflight([Path(ctx.config_path).parent], Path(ctx.config_path).parent)
+    if refusal is not None:
+        answer: dict = {"success": False, **refusal, "paidThisCall": False}
+        if saved is not None and saved.phase in (ss.PAID, ss.PAYING):
+            # Not redeemed on purpose: a key issued now could not be kept, and the token is
+            # still good after the storage is fixed (see recovery.retryDeadlineNote).
+            answer["paid"] = True if saved.phase == ss.PAID else "unknown"
+            answer["recovery"] = _retry_recovery(saved)
+            answer["message"] = (
+                f"{answer.get('message', '')} The activation fee for this email is already paid "
+                "(or may be). Do not pay again: fix the storage, then call again with the same "
+                "email promptly (see recovery.retryDeadlineNote); it pays nothing again."
+            ).strip()
+        return json.dumps(answer, indent=2)
 
-        signup_url = _signup_url()
+    if saved is not None and saved.phase == ss.PAID:
+        # Paid: retry with the saved token. Nothing is paid, so no budget gate.
+        return await _retry_paid(saved, ctx)
 
-        # Budget gating BEFORE payment (mirrors settle_agent_service / pay_l402_challenge).
-        # We gate on max_sats (the ceiling) because the exact fee isn't known until the
-        # 402 challenge is minted inside fetch — the confirmation is bound to max_sats,
-        # this tool, and the signup URL, so a code can't be redirected or reused.
-        # NOTE: the destination bound to the confirmation is the (constant) signup URL,
-        # NOT the email — every activation POSTs to the same endpoint.
-        if budget_service is not None:
-            from ..config import ApprovalLevel
-            approval = await budget_service.check_approval_level(max_sats)
-            payment_policy = policy_label(approval.level)
+    if saved is not None and saved.phase == ss.PAYING:
+        # The wallet may have been asked. Only the ledger can prove it was not (sell_url's rule).
+        if ctx.ledger is not None and not _ledger_knows(ctx.ledger, saved.invoice):
+            saved.phase = ss.CHALLENGE
+            await finish_in_thread(saved.save, True)
+        else:
+            return json.dumps(_signup_unknown(saved), indent=2)
 
-            if approval.level == ApprovalLevel.DENY:
-                return json.dumps({
-                    "success": False,
-                    "error": f"Account activation denied by budget policy: {approval.denial_reason}",
-                    "details": {
-                        "requestedSats": max_sats,
-                        "maxUsd": float(approval.amount_usd),
-                        "remainingSessionUsd": float(approval.remaining_session_budget_usd),
-                    },
-                    "hint": "The activation fee ceiling exceeds your budget policy. Lower max_sats, wait out any "
-                            "cooldown, or raise your limits in ~/.lightning-enable/config.json.",
-                })
-
-            if approval.requires_confirmation:
-                if confirmation_nonce:
-                    confirmation = budget_service.validate_and_consume_confirmation(
-                        confirmation_nonce.strip().upper(), max_sats, "create_lightning_enable_account", signup_url
-                    )
-                    if confirmation is None:
-                        return json.dumps({
-                            "success": False,
-                            "error": (
-                                "Confirmation code is invalid, expired, already used, or does not match THIS "
-                                "activation's amount, tool, and destination. Codes are bound to the exact amount, "
-                                "tool, and destination approved — a code cannot be redirected."
-                            ),
-                            "message": (
-                                "Ask the human operator for the code shown in the server console, then call "
-                                "create_lightning_enable_account again with confirmation_nonce set to it."
-                            ),
-                        })
-                    # Human-relayed code validated — fall through and activate.
-                else:
-                    # OUT-OF-BAND CONFIRMATION: the code goes to the human on the CONFIGURED
-                    # approval channel (stderr locally; webhook/file/refuse when hosted) and
-                    # never into this result, so an injected agent can't self-approve.
-                    dispatch = await budget_service.request_confirmation(
-                        ConfirmationRequest(
-                            amount_sats=max_sats,
-                            amount_usd=approval.amount_usd,
-                            tool_name="create_lightning_enable_account",
-                            description=f"activation for {email}",
-                            destination=signup_url,
-                            title="ACCOUNT ACTIVATION CONFIRMATION REQUIRED",
-                            summary=(
-                                f"create_lightning_enable_account — up to ${approval.amount_usd:.2f} "
-                                f"({max_sats:,} sats), email {email}"
-                            ),
-                        )
-                    )
-                    if not dispatch.delivered:
-                        return json.dumps({
-                            "success": False,
-                            "requiresConfirmation": False,
-                            "confirmationChannel": dispatch.channel_name,
-                            "error": dispatch.refusal_reason,
-                            "message": (
-                                "The activation was REFUSED, not queued for approval — no human can be asked "
-                                "for a code on this server. Retrying will not help until the operator "
-                                "changes the configuration."
-                            ),
-                            "amount": {"maxSats": max_sats, "maxUsd": float(approval.amount_usd)},
-                        })
-                    return json.dumps({
-                        "success": False,
-                        "requiresConfirmation": True,
-                        "confirmationChannel": dispatch.channel_name,
-                        "approvalLevel": approval.level.value,
-                        "error": "Account activation requires human confirmation",
-                        "message": (
-                            f"Activating this account may cost up to ${approval.amount_usd:.2f} ({max_sats:,} sats), "
-                            f"above the auto-approve threshold. A confirmation code was {dispatch.operator_hint} "
-                            "— visible to the human operator, NOT to you. Ask the human to read that "
-                            "code and give it to you."
-                        ),
-                        "howToConfirm": (
-                            "Ask the human operator for the confirmation code, then call "
-                            'create_lightning_enable_account(email="...", confirmation_nonce="<code-from-human>").'
-                        ),
-                        "amount": {"maxSats": max_sats, "maxUsd": float(approval.amount_usd)},
-                        "expiresInSeconds": dispatch.expires_in_seconds,
-                    })
-
-            if approval.level == ApprovalLevel.LOG_AND_APPROVE:
-                logger.info(
-                    "Log-and-approve account activation: up to %s sats ($%.2f) for %s",
-                    max_sats, float(approval.amount_usd), email,
+    reuse: "Optional[L402Challenge]" = None
+    if saved is not None and saved.phase == ss.CHALLENGE:
+        if not saved.is_expired(datetime.now(timezone.utc)) and saved.invoice and saved.macaroon:
+            amount_msat = None
+            reader = getattr(ctx.l402_client, "_get_invoice_amount_msat", None)
+            if callable(reader):
+                try:
+                    amount_msat = reader(saved.invoice)
+                except Exception:  # noqa: BLE001 — an unreadable invoice is never paid
+                    amount_msat = None
+            if isinstance(amount_msat, int) and amount_msat > 0:
+                reuse = L402Challenge(
+                    macaroon=saved.macaroon, invoice=saved.invoice, amount_msat=amount_msat
                 )
+        if reuse is None:
+            # A challenge the wallet never saw: worth nothing once expired.
+            await finish_in_thread(_delete_quietly, saved.file_path)
+            saved = None
 
-        # Execute the L402 signup flow: POST {email} -> 402 -> pay -> retry POST.
-        # Ambient payment intent: the durable receipt is written at the wallet seam
-        # (ReceiptRecordingWallet) when the activation fee is paid inside
-        # l402_client.fetch; this scope enriches it and returns the honest signal.
-        receipt_scope = PaymentReceiptScope(
-            "l402", context="l402_fastlane_signup", policy=payment_policy
-        )
-        body = json.dumps({"email": email})
-        from ..l402_client import last_paid_payment_hash
+    signup_url = ctx.api_base + _SIGNUP_PATH
+    policy = ["auto (no budget check)"]
+    gate = await _gate_payment(
+        ctx.budget_service, ctx.max_sats, ctx.confirmation_nonce, ctx.email, signup_url, policy
+    )
+    if gate is not None:
+        return gate
 
-        last_paid_payment_hash.set(None)  # only a payment made by THIS call is named
+    state = saved or ss.SignupState(
+        directory=ctx.directory, api_url=ctx.api_base, email=ctx.email
+    )
+    return await _pay_and_activate(ctx, state, reuse, policy[0], signup_url)
+
+
+async def _pay_and_activate(
+    ctx: "_SignupCtx",
+    state: "ss.SignupState",
+    reuse: "Optional[L402Challenge]",
+    payment_policy: str,
+    signup_url: str,
+) -> str:
+    # Ambient payment intent: the durable receipt is written at the wallet seam
+    # (ReceiptRecordingWallet) when the activation fee is paid inside l402_client.fetch;
+    # this scope enriches it and returns the honest signal.
+    receipt_scope = PaymentReceiptScope(
+        "l402", context="l402_fastlane_signup", policy=payment_policy
+    )
+    progress = _SignupProgress(state)
+    body = json.dumps({"email": ctx.email})
+    from ..l402_client import last_paid_payment_hash
+
+    hooks = _progress_kwargs(ctx.l402_client.fetch, progress, reuse)
+    progress.hooked = bool(hooks)
+    last_paid_payment_hash.set(None)  # only a payment made by THIS call is named
+    try:
         with receipt_scope:
-            response_text, amount_paid, _payment_receipt = await l402_client.fetch(
+            fetched = await ctx.l402_client.fetch(
                 url=signup_url,
                 method="POST",
                 headers={"Content-Type": "application/json"},
                 body=body,
-                max_sats=max_sats,
+                max_sats=ctx.max_sats,
                 # Generic paid HTTP is GET/HEAD only (A3). This is the one first-party
                 # write — a fixed signup origin, never a model-chosen URL — so it uses
                 # the internal keyword-only allowance instead of widening the rule.
                 first_party_write=True,
+                **hooks,
             )
-
-        # PASSIVE: the client (l402_client.fetch) already recorded the spend +
-        # payment history + cooldown EXACTLY ONCE inside the payment leg
-        # (_record_settled_payment) — recording again here double-counted every
-        # activation against the session budget and wrote a duplicate history
-        # entry. Same delegation contract as access_l402_resource / settle.
-
-        # The fee was paid whenever amount_paid > 0 — the paid marker + receipt
-        # signal must survive even a garbled or incomplete response body.
-        paid = amount_paid is not None and amount_paid > 0
-        receipt_written = (receipt_scope.receipt_written or False) if paid else None
-
-        # Parse the account payload the server returned after payment.
-        try:
-            account = json.loads(response_text)
-        except Exception:
-            return json.dumps({
-                "success": False,
-                "error": "Account activation paid but the server response was not valid JSON.",
-                "receipt_written": receipt_written,
-                "activation": {"paid": paid, "amountSats": amount_paid},
-            })
-
-        # Before anything is built from the body: every string under a sensitive member name
-        # (apiKey, any *secret*, *token*, ...) at any depth is redacted from here on.
-        register_sensitive_members(account)
-        api_key = account.get("apiKey") if isinstance(account, dict) else None
-        if not isinstance(api_key, str) or not api_key:
-            # Never echo the server body: it could carry a credential in a shape the scrub
-            # does not know.
-            if paid:
-                return json.dumps(
-                    _key_not_returned(
-                        account if isinstance(account, dict) else {}, email, receipt_written,
-                        amount_paid, _payment_receipt,
-                    ),
-                    indent=2,
-                )
-            return json.dumps({
-                "success": False,
-                "error": "Account activation completed but no apiKey was returned by the server.",
-                "receipt_written": receipt_written,
-                "activation": {"paid": paid, "amountSats": amount_paid},
-            })
-        # From here on the literal key is redacted from every result and log record.
-        register_secret(api_key)
-
-        # Off the event loop: the config lock can be waited for (up to its timeout) and the
-        # permission change on Windows runs a subprocess.
-        # Finished even if this call is cancelled (``finish_in_thread``).
-        result = await finish_in_thread(
-            _store_and_report, account, api_key, email, config_path, receipt_written, paid,
-            amount_paid,
-        )
-        return json.dumps(result, indent=2)
-
-    except Exception as e:
+            response_text, amount_paid, payment_receipt = fetched
+    except Exception as e:  # noqa: BLE001
         logger.warning(
             "Error creating Lightning Enable account (%s): %s",
             type(e).__name__, sanitize_error(str(e)),
         )
+        return _pay_failure_answer(e, state, progress, receipt_scope)
 
-        # Paid-but-retry-failed: L402Client.fetch raises an L402Error carrying
-        # `.amount_paid` when the activation invoice SETTLED (money left the wallet)
-        # but the authorized retry returned >=400. Record that real spend so the
-        # budget/history/receipt don't silently omit it, and surface the settled sats
-        # so the human knows a payment went through (and won't re-run and double-pay).
-        # Best-effort; never mask the original error. Mirrors access_l402_resource.
-        amount_paid = getattr(e, "amount_paid", None)
-        if amount_paid:
-            from ..l402_client import L402RedirectError
+    # PASSIVE: the client (l402_client.fetch) already recorded the spend + payment history +
+    # cooldown EXACTLY ONCE inside the payment leg (_record_settled_payment).
+    paid = amount_paid is not None and amount_paid > 0
+    receipt_written = (receipt_scope.receipt_written or False) if paid else None
+    answered = getattr(fetched, "status_code", None)
+    progress.unpaid_status = answered if isinstance(answered, int) else 200
+    if paid and state.phase not in (ss.PAID, ss.DONE):
+        # A payment the hooks did not see (a client without them): recorded now.
+        state.phase = ss.PAID
+        state.price_sats = state.price_sats or int(amount_paid or 0)
+        state.payment_hash = state.payment_hash or _receipt_hash(payment_receipt)
+    return await _handle_success_body(
+        ctx, state, response_text, payment_receipt, receipt_written, paid, amount_paid,
+        paid_this_call=paid, http_status=progress.unpaid_status,
+    )
 
-            # PASSIVE: the client recorded the spend (+ cooldown) once before raising
-            # — recording again here would double-count. The tool only surfaces the
-            # settled amount so the human knows money moved and won't re-run.
-            # The durable receipt was already written at the wallet seam inside the
-            # client's payment leg; surface a definite boolean for the moved money.
-            #
-            # A paid redirect's own text says "call this tool again with that URL" — this
-            # tool never returns the token, so that advice would only buy a second fee.
-            paid_redirect = isinstance(e, L402RedirectError)
+
+def _pay_failure_answer(
+    e: Exception,
+    state: "ss.SignupState",
+    progress: "_SignupProgress",
+    receipt_scope: "PaymentReceiptScope",
+) -> str:
+    """A call that paid (or tried to) and raised: the saved phase decides."""
+    from ..l402_client import L402Error, L402RedirectError
+
+    receipt_written = receipt_scope.receipt_written or False
+    amount_paid = getattr(e, "amount_paid", None)
+    if progress.paid_saved:
+        # The preimage is on disk: the paid-retry answers (``signupState.paidRetryAnswers``).
+        if isinstance(e, L402RedirectError):
+            return json.dumps(_paid_redirect_answer(
+                state, getattr(e, "status_code", None), receipt_written, True
+            ), indent=2)
+        if isinstance(e, L402Error) and getattr(e, "status_code", None) is not None:
+            return _paid_error_answer(
+                state, None, e.status_code, getattr(e, "error_code", None), receipt_written,
+                True, getattr(e, "error_detail", None),
+            )
+        if isinstance(e, (httpx.HTTPError, asyncio.TimeoutError)):
+            return json.dumps(_paid_retryable(
+                state, NETWORK_ERROR, None, receipt_written, True, None,
+                "The activation fee is paid, but the connection failed before the server's "
+                "answer arrived.",
+            ), indent=2)
+        return json.dumps(_paid_retryable(
+            state, "signup_failed", None, receipt_written, True, sanitize_error(str(e), 300),
+            "create_lightning_enable_account stopped after the activation fee was paid.",
+        ), indent=2)
+    if progress.hooked and state.phase == ss.PAYING:
+        # The wallet was asked. Money left without a proof (pending, or no preimage), or
+        # the outcome is not known: never an unpaid answer.
+        detail = sanitize_error(str(e), 300)
+        if amount_paid or receipt_scope.receipt_written is not None:
+            return json.dumps(_payment_unproven(state, receipt_written, detail), indent=2)
+        return json.dumps(_signup_unknown(state, "unknown", detail), indent=2)
+    if progress.hooked and not amount_paid and receipt_scope.receipt_written is None:
+        # Nothing was paid: the first request failed, or a refusal before the wallet.
+        from ..l402_client import L402BudgetExceededError
+
+        text = sanitize_error(str(e) or type(e).__name__, 200)
+        status = getattr(e, "unpaid_status_code", None)
+        if isinstance(e, L402RedirectError):
+            status = getattr(e, "status_code", None)
+        if isinstance(e, (httpx.HTTPError, asyncio.TimeoutError)) and not progress.challenged:
+            answer = _unpaid_failure(
+                NETWORK_ERROR, f"Request failed: {text}", 0, _UNPAID_HINT_TRANSPORT
+            )
+        elif isinstance(status, int):
+            answer = _unpaid_failure(
+                "signup_rejected", text, status,
+                _UNPAID_HINT_402 if status == 402 else _UNPAID_HINT_HTTP,
+            )
+        elif progress.challenged or isinstance(e, L402BudgetExceededError):
+            # Refused before the wallet was asked (the amount ceiling, the budget, an
+            # amountless invoice): the saved challenge stays reusable.
+            answer = _unpaid_failure("payment_refused", text, 402, _UNPAID_HINT_402, "payment")
+        elif isinstance(e, L402Error):
+            # A 402 this client could not use (no usable challenge in it).
+            answer = _unpaid_failure("signup_rejected", text, 402, _UNPAID_HINT_402)
+        else:
+            # Any other failure before a challenge arrived: no HTTP status to name.
+            answer = _unpaid_failure("signup_rejected", text, 0, _UNPAID_HINT_HTTP)
+        return json.dumps(answer, indent=2)
+    return _legacy_error_answer(e, receipt_scope)
+
+
+async def _retry_paid(state: "ss.SignupState", ctx: "_SignupCtx") -> str:
+    """Phase ``paid``: send the signup request again with the saved token; pays nothing."""
+    from ..l402_client import L402RedirectError
+
+    signup_url = ctx.api_base + _SIGNUP_PATH
+    authorization = f"L402 {state.macaroon}:{state.preimage}"
+    try:
+        status, text, receipt = await _send_with_authorization(
+            ctx.l402_client, signup_url, json.dumps({"email": ctx.email}), authorization
+        )
+    except L402RedirectError as e:
+        return json.dumps(
+            _paid_redirect_answer(state, getattr(e, "status_code", None), None, False), indent=2
+        )
+    except (httpx.HTTPError, asyncio.TimeoutError) as e:
+        logger.warning("The paid signup retry did not complete: %s", type(e).__name__)
+        return json.dumps(_paid_retryable(
+            state, NETWORK_ERROR, None, None, False, None,
+            "The activation fee is paid, but the connection failed before the server's answer "
+            "arrived.",
+        ), indent=2)
+    if 200 <= status < 300:
+        return await _handle_success_body(
+            ctx, state, text, receipt, None, True, state.price_sats or None,
+            paid_this_call=False, http_status=status,
+        )
+    from ..l402_client import _response_error_detail
+
+    return await finish_in_thread(
+        _paid_error_answer, state, ctx, status, _response_error_code(text), None, False,
+        _response_error_detail(text),
+    )
+
+
+async def _handle_success_body(
+    ctx: "_SignupCtx",
+    state: "ss.SignupState",
+    response_text: str,
+    payment_receipt: "Optional[dict]",
+    receipt_written: "Optional[bool]",
+    paid: bool,
+    amount_paid: "Optional[int]",
+    paid_this_call: bool,
+    http_status: int = 200,
+) -> str:
+    """A 2xx signup answer: store the key (phase ``done``), or report what is missing (the
+    state stays ``paid``)."""
+    try:
+        account = json.loads(response_text)
+    except Exception:  # noqa: BLE001
+        account = None
+    if not isinstance(account, dict):
+        if paid:
             return json.dumps({
                 "success": False,
-                "error": (
-                    "The account activation was paid, but the server answered with a redirect instead "
-                    "of returning the account. Do NOT pay again; contact support@lightningenable.com "
-                    "with the payment hash from your wallet's payment record."
-                    if paid_redirect
-                    else sanitize_error(str(e))
+                "error": "invalid_response",
+                "stage": SIGNUP_RETRY_STAGE,
+                "httpStatus": http_status,
+                "message": (
+                    "Account activation paid but the server response was not valid JSON. Do "
+                    "not pay again. Call create_lightning_enable_account again with the same "
+                    "email promptly (see recovery.retryDeadlineNote): it retries with the saved "
+                    "paid token and pays nothing."
                 ),
-                "receipt_written": (
-                    (receipt_scope.receipt_written if receipt_scope else None) or False
-                ),
-                "activation": {"paid": True, "amountSats": amount_paid},
-                "warning": (
-                    f"A payment of {amount_paid} sats SETTLED but account activation did not complete. "
-                    "Do NOT re-run this tool or you may pay again — contact support@lightningenable.com "
-                    "with this email to recover the account."
-                ),
-            }, indent=2)
-
-        # The wallet seam observed a payment under this call but the exception carries no
-        # amount: still flag it, so the agent does not read a bare error as retryable.
-        receipt_written = receipt_scope.receipt_written if receipt_scope else None
-        if receipt_written is not None:
-            return json.dumps({
-                "success": False,
+                "paid": True,
+                "paidThisCall": paid_this_call,
+                "retryable": True,
                 "receipt_written": receipt_written,
-                "error": sanitize_error(str(e)),
-                "activation": {"paid": True},
-                "warning": (
-                    "A payment may have been taken from your wallet before this error. Do NOT re-run "
-                    "this tool or you may pay again — contact support@lightningenable.com with this "
-                    "email and the time of this call."
-                ),
+                "activation": _activation(state, amount_paid),
+                "recovery": _retry_recovery(state),
             }, indent=2)
+        account = {}
 
-        # null = nothing was paid.
+    # Before anything is built from the body: every string under a sensitive member name
+    # (apiKey, any *secret*, *token*, ...) at any depth is redacted from here on.
+    register_sensitive_members(account)
+    api_key = account.get("apiKey")
+    if not isinstance(api_key, str) or not api_key:
+        # Never echo the server body: it could carry a credential in a shape the scrub
+        # does not know.
+        if paid:
+            result = _key_not_returned(
+                account, ctx.email, receipt_written, amount_paid, payment_receipt,
+                state.payment_hash, paid_this_call,
+            )
+            if state.phase == ss.PAID and state.preimage:
+                await finish_in_thread(_save_quietly, state)
+            return json.dumps(result, indent=2)
+        # Contract keyNotReturned: with nothing paid this is an ordinary error, no phase.
+        return json.dumps(_unpaid_failure(
+            "signup_no_key",
+            "The signup endpoint answered without an API key and without asking for the "
+            "activation fee. Nothing was paid.", http_status, None,
+        ), indent=2)
+    # From here on the literal key is redacted from every result and log record.
+    register_issued_key(api_key)
+
+    # Off the event loop: the config lock can be waited for (up to its timeout) and the
+    # permission change on Windows runs a subprocess. Finished even if this call is
+    # cancelled (``finish_in_thread``).
+    result = await finish_in_thread(
+        _store_record_and_report, state, account, api_key, ctx.email, ctx.config_path,
+        receipt_written if paid_this_call else None, paid, amount_paid, paid_this_call,
+    )
+    return json.dumps(result, indent=2)
+
+
+def _store_record_and_report(
+    state: "ss.SignupState",
+    account: dict,
+    api_key: str,
+    email: str,
+    config_path: str,
+    receipt_written: "Optional[bool]",
+    paid: bool,
+    amount_paid: "Optional[int]",
+    paid_this_call: bool = False,
+) -> dict:
+    """Store the key with the claim's rules: ``pendingKeySha256`` before the write, ``key*``
+    only for a key actually written, then phase ``done`` with the secrets removed. A key the
+    server issued without asking for the fee has no signup record."""
+    from . import _api_key_storage as keys
+
+    tracked = paid or state.invoice is not None
+    if tracked:
+        state.pending_key_sha256 = keys.fingerprint(api_key)
+        _save_quietly(state)
+    result = _store_and_report(
+        account, api_key, email, config_path, receipt_written, paid, amount_paid,
+        paid_this_call, state.payment_hash if paid else None,
+    )
+    if not tracked:
+        return result
+    storage = result.get("apiKeyStorage") or {}
+    if storage.get("written"):
+        state.key_location, state.key_path = storage["location"], storage["path"]
+        state.key_sha256 = keys.fingerprint(api_key)
+        state.pending_key_sha256 = None
+        try:
+            state.mark_done()
+        except Exception as ex:  # noqa: BLE001 — the key is stored; never hidden
+            logger.warning("The signup record could not be finished: %s", type(ex).__name__)
+            result["stateNote"] = (
+                "The key is handled as described, but the saved signup state could not be "
+                "marked finished. Do not call create_lightning_enable_account again for this "
+                "email unless the stored key is lost: it would only retry the paid token."
+            )
+    else:
+        # api_key_not_saved: the state stays paid, its pending fingerprint kept.
+        _save_quietly(state)
+    return result
+
+
+def _legacy_error_answer(e: Exception, receipt_scope: "Optional[PaymentReceiptScope]") -> str:
+    """The answers for a failure with no saved preimage (unchanged)."""
+    amount_paid = getattr(e, "amount_paid", None)
+    if amount_paid:
+        from ..l402_client import L402RedirectError
+
+        # PASSIVE: the client recorded the spend (+ cooldown) once before raising.
+        # A paid redirect's own text says "call this tool again with that URL" — this
+        # tool never returns the token, so that advice would only buy a second fee.
+        paid_redirect = isinstance(e, L402RedirectError)
         return json.dumps({
             "success": False,
-            "receipt_written": None,
+            "error": (
+                "The account activation was paid, but the server answered with a redirect instead "
+                "of returning the account. Do NOT pay again; contact support@lightningenable.com "
+                "with the payment hash from your wallet's payment record."
+                if paid_redirect
+                else sanitize_error(str(e))
+            ),
+            "receipt_written": (
+                (receipt_scope.receipt_written if receipt_scope else None) or False
+            ),
+            "activation": {"paid": True, "amountSats": amount_paid},
+            "warning": (
+                f"A payment of {amount_paid} sats SETTLED but account activation did not complete. "
+                "Do NOT re-run this tool or you may pay again — contact support@lightningenable.com "
+                "with this email to recover the account."
+            ),
+        }, indent=2)
+
+    # The wallet seam observed a payment under this call but the exception carries no
+    # amount: still flag it, so the agent does not read a bare error as retryable.
+    receipt_written = receipt_scope.receipt_written if receipt_scope else None
+    if receipt_written is not None:
+        return json.dumps({
+            "success": False,
+            "receipt_written": receipt_written,
             "error": sanitize_error(str(e)),
-        })
+            "activation": {"paid": True},
+            "warning": (
+                "A payment may have been taken from your wallet before this error. Do NOT re-run "
+                "this tool or you may pay again — contact support@lightningenable.com with this "
+                "email and the time of this call."
+            ),
+        }, indent=2)
+
+    # null = nothing was paid.
+    return json.dumps({
+        "success": False,
+        "receipt_written": None,
+        "error": sanitize_error(str(e)),
+    })
 
 
 # MCP tool schema (lives beside its handler; registered in tools/registry.py).

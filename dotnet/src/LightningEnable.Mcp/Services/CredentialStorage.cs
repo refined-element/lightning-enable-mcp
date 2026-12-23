@@ -719,6 +719,23 @@ internal static class CredentialRedaction
 
     public static bool IsSensitiveName(string name) => SensitiveName.IsMatch(name);
 
+    private static readonly System.Text.RegularExpressions.Regex IsoTimestamp =
+        new(@"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})$",
+            System.Text.RegularExpressions.RegexOptions.Compiled | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>An ISO 8601 date-time with a zone ('Z' or an offset), whole or fractional seconds.</summary>
+    public static bool IsIsoTimestamp(string? value) =>
+        value is { Length: <= 40 } && IsoTimestamp.IsMatch(value);
+
+    /// <summary>
+    /// Contract <c>redaction.scope.timestampsAreNotSecrets</c>: a member is sensitive when its name
+    /// matches the pattern, unless its value is an ISO 8601 timestamp (for example
+    /// <c>tokenExpiresAt</c>), which is neither registered nor dropped.
+    /// </summary>
+    public static bool IsSensitiveMember(string name, JsonNode? value) =>
+        IsSensitiveName(name)
+        && !(value is JsonValue v && v.GetValueKind() == JsonValueKind.String && IsIsoTimestamp(v.GetValue<string>()));
+
     /// <summary>
     /// Contract <c>redaction.scope</c> (B): the same shape as <see cref="MerchantKeyPattern"/>
     /// written with JSON escapes (<c>\u002B</c>, <c>\u002F</c>, <c>\/</c>, <c>\u003D</c>) or URL
@@ -737,6 +754,17 @@ internal static class CredentialRedaction
         new(@"(?:(?<![A-Za-z0-9+/])|(?<=%[0-9A-Fa-f]{2})(?<!%2[BbFf]|%3[Dd]))(?:[A-Za-z0-9+/]|%2[BbFf]){43}(?:=|%3[Dd])(?![A-Za-z0-9+/=]|%2[BbFf]|%3[Dd])",
             System.Text.RegularExpressions.RegexOptions.Compiled),
     };
+
+    private static readonly System.Text.RegularExpressions.Regex GluedKeyPattern =
+        new(@"[A-Za-z0-9+/]{43}=", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>
+    /// Contract <c>redaction.scope.serverDetailText</c>: free text copied from a server error into a
+    /// result's detail or message also gets an UNANCHORED key-shape pass, so a key glued to other
+    /// base64 characters is removed. Only for that text: it is never a verification block, path,
+    /// id or hash.
+    /// </summary>
+    public static string ScrubGluedKeys(string text) => GluedKeyPattern.Replace(text, SecretRedactor.Marker);
 
     /// <summary>Contract <c>redaction.scope</c> (B): <see cref="MerchantKeyPattern"/>, then <see cref="EncodedKeyPatterns"/>.</summary>
     public static string ScrubKeys(string text)
@@ -784,7 +812,7 @@ internal static class CredentialRedaction
             case JsonObject obj:
                 var copy = new JsonObject();
                 foreach (var (k, v) in obj)
-                    if (!IsSensitiveName(k)) copy[k] = WithoutSensitiveMembers(v);
+                    if (!IsSensitiveMember(k, v)) copy[k] = WithoutSensitiveMembers(v);
                 return copy;
             case JsonArray arr:
                 var list = new JsonArray();
@@ -1116,6 +1144,17 @@ internal static class CredentialPreflight
                 configDirectory);
         }
 
+        return CheckWritable(directories);
+    }
+
+    /// <summary>
+    /// Only the writability half of <see cref="Check"/>. A saved PAID state is not refused for
+    /// durability (it finishes), but it IS refused, token not sent, when the directory cannot be
+    /// written (contract signupState.resultParity.paidStateStorage): redeeming would issue a key
+    /// nothing can store.
+    /// </summary>
+    public static PreflightRefusal? CheckWritable(params string[] directories)
+    {
         foreach (var raw in directories)
         {
             var directory = Path.GetFullPath(raw);
@@ -1198,6 +1237,20 @@ internal sealed class SecretRedactor
         string? unescaped;
         try { unescaped = Uri.UnescapeDataString(match.Groups[1].Value); } catch { unescaped = null; }
         AddAnyCase(unescaped);
+    }
+
+    /// <summary>
+    /// The merchant key the server issued: registered as a literal (contract
+    /// <c>redaction.scope</c> (A)) with and without its trailing '=' padding, each in every
+    /// spelling <see cref="Add"/> covers. Literal removal of one known value, not a pattern, so
+    /// no verification token or other unpadded value is touched.
+    /// </summary>
+    public void AddIssuedKey(string? key)
+    {
+        if (string.IsNullOrEmpty(key)) return;
+        Add(key);
+        var unpadded = key.TrimEnd('=');
+        if (unpadded.Length >= 12 && unpadded.Length != key.Length) Add(unpadded);
     }
 
     public void Add(string? secret)
@@ -1283,7 +1336,7 @@ internal sealed class SecretRedactor
             case JsonObject obj:
                 foreach (var (name, value) in obj)
                 {
-                    if (CredentialRedaction.IsSensitiveName(name)) RegisterAllStrings(value);
+                    if (CredentialRedaction.IsSensitiveMember(name, value)) RegisterAllStrings(value);
                     else RegisterSensitive(value);
                 }
                 break;

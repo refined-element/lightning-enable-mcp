@@ -510,7 +510,11 @@ For an operator with no account who wants to charge for an API they already run:
    new key replaces this claim's old one where it was stored (the config slot, or this claim's
    own key file), but only while that place still holds a key of this claim (the last one
    stored, or one a stopped run was writing; a claim started by the other port counts too);
-   `replacedRotatedKey` is then true. Another account's key is never replaced. A person who needs the key itself opens that file on the server's machine.
+   `replacedRotatedKey` is then true. A key a stopped run was writing is recognised in the config
+   slot or in the default `claim-<proxyId>.key` only, not in a suffixed key file. A claim state
+   with no record of its earlier key (written by 2.6.1 or earlier) replaces nothing: the rotated
+   key goes to the claim's key file. Another account's key is never replaced. A person who needs
+   the key itself opens that file on the server's machine.
 
 `name` defaults to the target's hostname, and `default_price_sats` (the per-call price buyers
 pay) defaults to the server's. The claim body is written once and sent twice; the payment is
@@ -522,7 +526,10 @@ The tool keeps one state file per claim in a `claim/` folder beside your `config
 (owner-only), written before paying. Calling `sell_url` again with the same arguments is
 always safe:
 
-- **Paid but not yet redeemed:** it redeems the saved token without paying again.
+- **Paid but not yet redeemed:** it redeems the saved token without paying again. If the
+  directory beside `config.json` cannot be written, it answers `storage_not_writable` (paid,
+  retryable) and does not send the token, because the new key could not be stored; fix the
+  directory and call again with the same arguments.
 - **Already claimed:** it answers from a marker with the proxy URL and where the key is
   stored. It does not mint or pay a second claim.
 - **Payment outcome unknown** (the wallet may have paid but gave no answer): it reports
@@ -557,6 +564,19 @@ No dashboard, no REST client, no human in the loop. Each step is one tool call:
    `~/.lightning-enable/config.json`, or in its own `account-<merchantId>.key` file when
    another key is already configured). The key is never shown in the chat; the result says
    where it is. Restart the server so the gated tools unlock. *(Skip if you already have a key.)*
+   The tool keeps an owner-only record of the payment in progress
+   (`signup/signup-<hash>.json` beside the config, one per API URL and email), so calling it
+   again after a crash or a lost answer never pays a second fee: a paid signup is retried with the
+   saved payment, and a finished one answers `already_activated` without sending anything. Two
+   calls for the same email at once: one answers `signup_busy`. A paid signup that can be retried
+   says until when in `recovery.retryDeadlineNote`; the .NET and Python servers give the same
+   error codes and fields for every signup outcome. The fee goes through the same budget,
+   confirmation and receipt path as `pay_l402_challenge`. Only a `409 merchant_exists` finishes
+   a signup; a request that never reached the server says that nothing was requested or paid;
+   a paid signup is not redeemed into a directory that cannot be written
+   (`storage_not_writable`), so the paid record stays and a later call finishes it.
+   `paidThisCall` says whether this call paid (`true`), may have paid (`"unknown"`) or did not
+   (`false`).
 2. **Point payouts at your own wallet.**
    `l402_producer(action="configure_receive")` — with no argument it reuses the NWC wallet
    this server already pays with (connect one first with `setup_wallet(action="connect")`),

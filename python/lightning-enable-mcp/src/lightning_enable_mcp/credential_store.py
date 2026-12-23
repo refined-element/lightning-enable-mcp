@@ -800,6 +800,18 @@ def storage_preflight(directories: Sequence[Path], config_dir: Path) -> Optional
     return None
 
 
+def writability_refusal(directories: Sequence[Path]) -> Optional[dict]:
+    """``signupState.resultParity.paidStateStorage``: the ``storage_not_writable`` refusal for
+    the first directory that cannot be written, else ``None``. Durability is not checked: a
+    saved paid state finishes in a non-durable deployment, but is never redeemed into a
+    directory where the key it would issue cannot be stored."""
+    for directory in directories:
+        reason = probe_writable(Path(directory))
+        if reason is not None:
+            return not_writable_refusal(Path(directory), reason)
+    return None
+
+
 def not_writable_refusal(directory: Path, reason: str) -> dict:
     """The ``storage_not_writable`` preflight refusal for ``directory``."""
     return {
@@ -856,19 +868,44 @@ def register_secret(value: Optional[str]) -> None:
         _secret_values.set(tuple(current) + (value,))
 
 
+def register_issued_key(api_key: Optional[str]) -> None:
+    """Register the issued merchant key for literal redaction, with and without its trailing
+    '=' padding (a key written without its padding is still that key)."""
+    register_secret(api_key)
+    if isinstance(api_key, str) and api_key.endswith("="):
+        register_secret(api_key.rstrip("="))
+
+
 def is_sensitive_member_name(name: Any) -> bool:
     return isinstance(name, str) and SENSITIVE_MEMBER_NAME_PATTERN.search(name) is not None
+
+
+#: An ISO 8601 date-time (``redaction.scope.timestampsAreNotSecrets``): whole or fractional
+#: seconds, ``Z`` or an offset.
+_ISO_TIMESTAMP = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|z|[+-]\d{2}:?\d{2})?$"
+)
+
+
+def is_timestamp(value: Any) -> bool:
+    return isinstance(value, str) and _ISO_TIMESTAMP.match(value.strip()) is not None
+
+
+def is_sensitive_member(name: Any, value: Any) -> bool:
+    """A member to treat as sensitive: its name matches the pattern and its value is not an
+    ISO 8601 timestamp (``tokenExpiresAt`` holds a deadline, not a credential)."""
+    return is_sensitive_member_name(name) and not is_timestamp(value)
 
 
 def register_sensitive_members(value: Any, _under_sensitive: bool = False) -> None:
     """Walk a parsed server body and register, for literal redaction, every string found
     under a member whose name matches :data:`SENSITIVE_MEMBER_NAME_PATTERN`, at any depth."""
     if isinstance(value, str):
-        if _under_sensitive:
+        if _under_sensitive and not is_timestamp(value):
             register_secret(value)
     elif isinstance(value, dict):
         for k, v in value.items():
-            register_sensitive_members(v, _under_sensitive or is_sensitive_member_name(k))
+            register_sensitive_members(v, _under_sensitive or is_sensitive_member(k, v))
     elif isinstance(value, (list, tuple)):
         for v in value:
             register_sensitive_members(v, _under_sensitive)
@@ -886,11 +923,13 @@ def register_sensitive_members(value: Any, _under_sensitive: bool = False) -> No
 _B_CHAR = r"(?:[A-Za-z0-9+/]|\\u002[BbFf]|\\/|%2[BbFf])"
 _B_PAD = r"(?:=|\\u003[Dd]|%3[Dd])"
 #: (B): :data:`MERCHANT_KEY_PATTERN` and its JSON-escaped and URL-encoded forms, padding
-#: required. Not preceded by a base64 character, ``%`` or ``\`` (so it never starts in the
-#: middle of an escape), and not followed by another base64 character, padding, or an
-#: escaped one.
+#: required. Not preceded by a base64 character (the same lookbehind as the contract
+#: pattern, so a key after ``\`` or ``%`` is caught as in the .NET port) unless that character
+#: ends a JSON escape such as ``\u0022`` (an escaped quote: what decoded text would see), and
+#: not followed by another base64 character, padding, or an escaped one.
 MERCHANT_KEY_FORMS_PATTERN = re.compile(
-    rf"(?<![A-Za-z0-9+/%\\]){_B_CHAR}{{43}}{_B_PAD}"
+    r"(?:(?<![A-Za-z0-9+/])|(?<=\\u[0-9A-Fa-f]{4})(?<!\\u002[BbFf]))"
+    rf"{_B_CHAR}{{43}}{_B_PAD}"
     r"(?![A-Za-z0-9+/=]|%2[BbFf]|%3[Dd]|\\u002[BbFf]|\\u003[Dd]|\\/)"
 )
 
@@ -912,6 +951,16 @@ def _char_forms(ch: str) -> str:
     for escaped in (json.dumps(ch)[1:-1], json.dumps(ch, ensure_ascii=False)[1:-1]):
         if escaped != ch:
             forms.add(re.escape(escaped))
+    # ``\uXXXX`` in either hex case for ANY character (ASP.NET writes ``\u003C``,
+    # ``\u0026``, ``\u00E9``; Python writes lower case); a surrogate pair beyond the BMP.
+    code = ord(ch)
+    units = (
+        [code] if code <= 0xFFFF
+        else [0xD800 + ((code - 0x10000) >> 10), 0xDC00 + ((code - 0x10000) & 0x3FF)]
+    )
+    forms.add("".join(
+        r"\\u" + "".join(_hex_class(d) for d in f"{unit:04x}") for unit in units
+    ))
     encoded = quote(ch, safe="")
     if encoded != ch:
         forms.add("".join(
@@ -930,7 +979,8 @@ def scrub_text(text: Any) -> Any:
     """(A) then (B) on one string. No truncation."""
     if not isinstance(text, str):
         return text
-    return MERCHANT_KEY_FORMS_PATTERN.sub(REDACTED, redact_secrets(text))
+    text = MERCHANT_KEY_PATTERN.sub(REDACTED, redact_secrets(text))
+    return MERCHANT_KEY_FORMS_PATTERN.sub(REDACTED, text)
 
 
 def server_copy(value: Any, drop_sensitive: bool = False) -> Any:
@@ -943,11 +993,26 @@ def server_copy(value: Any, drop_sensitive: bool = False) -> Any:
         return {
             k: server_copy(v, drop_sensitive)
             for k, v in value.items()
-            if not (drop_sensitive and is_sensitive_member_name(k))
+            if not (drop_sensitive and is_sensitive_member(k, v))
         }
     if isinstance(value, (list, tuple)):
         return [server_copy(v, drop_sensitive) for v in value]
     return value
+
+
+_GLUED_KEY_SHAPE = re.compile(r"[A-Za-z0-9+/]{43}=")
+
+
+def scrub_server_text(text: Any) -> Any:
+    """``redaction.scope.serverDetailText``: free text copied from a server error into a
+    result's ``detail`` or ``message``. Registered values and anchored key shapes are
+    redacted (``scrub_text``), then an UNANCHORED key-shape pass catches a key glued to other
+    characters on either side. Only for server error text, which is never a verification
+    block, path, id or hash (a hex hash, a BOLT11, a path or an id has no '=' after 43
+    base64 characters). Cut the result only after this."""
+    if not isinstance(text, str) or not text:
+        return text
+    return _GLUED_KEY_SHAPE.sub(REDACTED, scrub_text(text))
 
 
 def describe_response_body(text: Any, limit: int = 200) -> str:
@@ -968,7 +1033,8 @@ def describe_response_body(text: Any, limit: int = 200) -> str:
         register_sensitive_members(parsed)
         shown = json.dumps(server_copy(parsed, drop_sensitive=True), ensure_ascii=False)
     else:
-        shown = scrub_text(text)
+        shown = text
+    shown = scrub_server_text(shown)
     return shown if len(shown) <= limit else shown[:limit] + "..."
 
 
@@ -999,7 +1065,10 @@ def _needs_redaction(text: Optional[str]) -> bool:
         return False
     if any(_literal_pattern(value).search(text) for value in tuple(_secret_values.get())):
         return True
-    return MERCHANT_KEY_FORMS_PATTERN.search(text) is not None
+    return (
+        MERCHANT_KEY_PATTERN.search(text) is not None
+        or MERCHANT_KEY_FORMS_PATTERN.search(text) is not None
+    )
 
 
 def _install_log_redaction() -> None:

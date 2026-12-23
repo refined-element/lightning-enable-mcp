@@ -1,0 +1,11 @@
+{
+  "success": false,
+  "stage": "preflight",
+  "error": "storage_not_writable",
+  "message": "The MCP server cannot create the signup's lock file in C:\\fixture-dir\\signup (cannot create the lock file in C:\\fixture-dir\\signup: a directory is in the lock file's place. Nothing was changed. A person can fix that directory's permissions on the machine running the MCP server.), so a new signup could not be tracked safely. Nothing was paid or requested. A person can fix that directory on the machine running the MCP server, then call again.",
+  "paid": false,
+  "retryable": true,
+  "directory": "C:\\fixture-dir\\signup",
+  "host": "mcp_server",
+  "paidThisCall": false
+}

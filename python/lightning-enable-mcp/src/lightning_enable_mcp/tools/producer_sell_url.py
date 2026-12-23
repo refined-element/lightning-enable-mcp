@@ -54,6 +54,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from .._version import USER_AGENT_PYTHON
+from ._signup_state import normalize_timestamp
 from ..credential_store import (
     CLAIM_LOCK_ACQUIRE_TIMEOUT_SECONDS,
     CLAIM_LOCK_HEARTBEAT_SECONDS,
@@ -65,13 +66,15 @@ from ..credential_store import (
     acquire_lock_file,
     ensure_private_directory,
     redact_secrets,
-    register_secret,
+    register_issued_key,
     register_sensitive_members,
     release_lock_file,
     secret_scope,
     server_copy,
     not_writable_refusal,
+    scrub_server_text,
     storage_preflight,
+    writability_refusal,
     write_credential_file,
 )
 from ..idempotent_wallet import _derive_operation_id
@@ -226,15 +229,24 @@ REPLAY_ROTATED_NOTE = (
 #: Recovery results of a paid claim: the retry is not open-ended. The server checks a claim
 #: token's expiry before it looks for a receipt, and claim tokens live about an hour from the
 #: challenge (server-set). The 402's ``expiresAt`` (``tokenExpiresAt``) is the INVOICE expiry.
-def retry_deadline_note(challenged_at: Optional[str]) -> str:
-    """``retryDeadlineNote``: the same words in every recovery block of a paid claim. The time
-    the challenge arrived is named when the state recorded it (older state files did not)."""
-    when = f" (the challenge was issued at {challenged_at})" if challenged_at else ""
+def retry_deadline_note(
+    challenged_at: Optional[str], token_expires_at: Optional[str] = None
+) -> str:
+    """``retryDeadlineNote``: the same words in every recovery block of a paid claim. The
+    deadline is the server's own ``tokenExpiresAt`` from the 402 when it sent one; an older
+    server sends none, and then no timestamp is printed (the invoice's ``expiresAt`` is never
+    this deadline)."""
+    when = f"; the challenge was issued at {challenged_at}" if challenged_at else ""
+    window = (
+        f"until {token_expires_at} (the tokenExpiresAt the server stated with the challenge)"
+        if token_expires_at
+        else "only for a limited time after the challenge (about an hour on current servers"
+        f"{when})"
+    )
     return (
-        "The server accepts this claim's paid token only for a limited time after the "
-        f"challenge was issued: about an hour, set by the server{when}. tokenExpiresAt is the "
-        "invoice's expiry, not this deadline. Fix the problem and call sell_url again with "
-        "exactly the same arguments promptly. After that window the server refuses the replay "
+        f"The server accepts this claim's paid token {window}. The invoice's expiry is not "
+        "this deadline. Fix the problem and call sell_url again with exactly the same "
+        "arguments before then. After that the server refuses the replay "
         "(invalid_l402_token): the payment is not lost and the account may already exist, but "
         "the API key can no longer be re-issued through this tool. Recovery is then the "
         "dashboard: sign in with the claim's recovery email and regenerate the API key; with no "
@@ -243,16 +255,24 @@ def retry_deadline_note(challenged_at: Optional[str]) -> str:
     )
 
 
-RETRY_WINDOW_SENTENCE = (
-    " The retry works only for about an hour after the challenge (set by the server), so fix "
-    "the location and call again promptly; after that, see keyRecovery.retryDeadlineNote."
-)
+def retry_window_sentence(state: "ClaimState") -> str:
+    """The retry promise in a paid claim's messages, with the same deadline as the note."""
+    window = (
+        f"until {state.token_expires_at} (the server's tokenExpiresAt)"
+        if state.token_expires_at
+        else "only for a limited time after the challenge (about an hour on current servers)"
+    )
+    return (
+        f" The retry works {window}, so fix the location and call again promptly; after that, "
+        "see keyRecovery.retryDeadlineNote."
+    )
+
 
 #: ``invalid_l402_token`` on a claim already in phase ``paid``: the token is no longer accepted.
 PAID_TOKEN_REFUSED_MESSAGE = (
     "The claim payment was made, and if an earlier call reported success or api_key_not_saved, "
     "the account and endpoint exist. The paid token is no longer accepted by the server (it is "
-    "valid for about an hour after the challenge), so the API key cannot be re-issued through "
+    "accepted only for a limited time after the challenge), so the API key cannot be re-issued through "
     "this tool. Recover as described in recovery.instructions. Do not pay again and do not "
     "start a new claim for the same URL."
 )
@@ -370,6 +390,7 @@ _STATE_FIELDS = {
     "macaroon": "macaroon",
     "paymentHash": "payment_hash",
     "expiresAt": "expires_at",
+    "tokenExpiresAt": "token_expires_at",
     "preimage": "preimage",
     "proxyId": "proxy_id",
     "proxyUrl": "proxy_url",
@@ -412,6 +433,9 @@ class ClaimState:
     #: (about an hour, server-set) runs from about then.
     challenged_at: Optional[str] = None
     redeemed_at: Optional[str] = None
+    #: The paid token's deadline as the server stated it in the 402 (``tokenExpiresAt``);
+    #: None from a server that does not send it. Never derived from the invoice's expiry.
+    token_expires_at: Optional[str] = None
     _file: Path = field(init=False)
 
     def __post_init__(self) -> None:
@@ -461,6 +485,7 @@ class ClaimState:
             state.key_location = data.get("storedKeyLocation")
             state.key_path = data.get("storedKeyPath")
             state.key_sha256 = data.get("storedKeySha256")
+        state.token_expires_at = normalize_timestamp(data.get("tokenExpiresAt"))
         state.price_sats = int(data.get("priceSats") or 0)
         state.phase = data.get("phase") or CHALLENGE
         return state
@@ -653,8 +678,7 @@ def _recovery_block(state: ClaimState) -> dict:
             "The claim payment is spent; do not pay again. The saved claim state lets this tool "
             "finish the claim without paying: do not open, edit or share it. To retry, call "
             "l402_producer(action=\"sell_url\") again with exactly the same arguments promptly "
-            "(see retryDeadlineNote: the server accepts the paid claim for only about an hour "
-            "after the challenge). The tool skips the payment and finishes the paid claim. If it "
+            "(see retryDeadlineNote for how long the server accepts the paid claim). The tool skips the payment and finishes the paid claim. If it "
             "keeps failing, contact support@lightningenable.com with the payment hash only."
         )
     else:
@@ -669,9 +693,9 @@ def _recovery_block(state: ClaimState) -> dict:
         "paymentSpent": True if state.preimage else "unknown",
         "paymentHash": state.payment_hash,
         "stateFile": state.file_path,
-        "tokenExpiresAt": state.expires_at,
+        "tokenExpiresAt": state.token_expires_at,
         "instructions": instructions,
-        "retryDeadlineNote": retry_deadline_note(state.challenged_at),
+        "retryDeadlineNote": retry_deadline_note(state.challenged_at, state.token_expires_at),
     }
 
 
@@ -868,7 +892,7 @@ def _problem_result(
         detail = problem.get("detail") or problem.get("message")
     if isinstance(detail, str) and detail:
         # sanitize_error redacts before it truncates.
-        result["detail"] = sanitize_error(detail, 300)
+        result["detail"] = sanitize_error(scrub_server_text(detail), 300)
     # The final answer for an expired paid token carries no retry hint and no pass-through
     # extras: nothing there for the caller to act on.
     if retry_after is not None and not token_refused:
@@ -879,7 +903,7 @@ def _problem_result(
         extras = {
             k: _scrub_problem_value(v)
             for k, v in problem.items()
-            if k not in _PROBLEM_CORE and v is not None and not _is_sensitive(k)
+            if k not in _PROBLEM_CORE and v is not None and not _is_sensitive(k, v)
         }
         if extras:
             result["problem"] = extras
@@ -894,10 +918,10 @@ def _problem_result(
     return _dumps(result)
 
 
-def _is_sensitive(name: Any) -> bool:
-    from ..credential_store import is_sensitive_member_name
+def _is_sensitive(name: Any, value: Any = None) -> bool:
+    from ..credential_store import is_sensitive_member
 
-    return is_sensitive_member_name(name)
+    return is_sensitive_member(name, value)
 
 
 def _scrub_problem_value(value: Any) -> Any:
@@ -905,11 +929,11 @@ def _scrub_problem_value(value: Any) -> Any:
     sensitive name dropped, registered values and merchant-key-shaped text redacted, THEN
     capped at 500 characters."""
     if isinstance(value, str):
-        return sanitize_error(value, 500)
+        return sanitize_error(scrub_server_text(value), 500)
     if isinstance(value, list):
         return [_scrub_problem_value(v) for v in value]
     if isinstance(value, dict):
-        return {k: _scrub_problem_value(v) for k, v in value.items() if not _is_sensitive(k)}
+        return {k: _scrub_problem_value(v) for k, v in value.items() if not _is_sensitive(k, v)}
     return value
 
 
@@ -1062,7 +1086,7 @@ def keys_store(
 
 def _store_claim_key(
     state: ClaimState, config_path: str, proxy_id: Optional[str], api_key: str, key_rotated: bool
-) -> tuple[dict, bool, Optional[str], bool]:
+) -> tuple[dict, bool, Optional[str], Optional[str]]:
     """Store a key the server returned, before anything else can fail, and record it in the
     state's last-stored fields only once it is on disk (``claimState``). A key that could not
     be stored stays recorded as ``pendingKeySha256`` only (written before the attempt).
@@ -1072,17 +1096,19 @@ def _store_claim_key(
     claim's own key file only while the file still holds one (recognised by ``keySha256`` or
     ``pendingKeySha256``), never another account's key.
 
-    Returns ``(apiKeyStorage, replacedRotatedKey, config error, own file)``: the config error
-    is why a planned config write failed (``configFallback``); own file is True when the key
-    went to this claim's own key file although the config slot holds no different key (so
-    no note may say it does)."""
+    Returns ``(apiKeyStorage, replacedRotatedKey, config error, separate)``: the config error
+    is why a planned config write failed (``configFallback``); separate says why the key went
+    to a key file although the config slot holds no different key (so no note may say it
+    does): :data:`keys.SEPARATE_OWN_KEY_FILE` or :data:`keys.SEPARATE_EARLIER_UNRECOGNISED`."""
     # This claim's own keys (``claimState``): the last one recorded as written, and one that
     # was being written when a run stopped (it may be on disk). Only these may be replaced.
     own = frozenset(f for f in (state.key_sha256, state.pending_key_sha256) if f)
-    # A state written before fingerprints existed keeps the earlier behaviour for its slot.
-    legacy_config = key_rotated and state.key_location == keys.LOCATION_CONFIG and not own
+    # ``claimState``: a state with neither fingerprint (2.6.1 recorded keyLocation as a PLAN,
+    # before the write) authorizes replacing NOTHING. A rotated key then goes to the claim's
+    # key file, so a slot that now holds another account's key is never overwritten.
+    unrecognised_earlier = key_rotated and not own
     current = keys.read_config_key(config_path) if own else None
-    replace_config = legacy_config or (current is not None and keys.fingerprint(current) in own)
+    replace_config = current is not None and keys.fingerprint(current) in own
     default_file = _key_file_path(config_path, proxy_id)
     own_key_file: Optional[Path] = None
     if not replace_config and own:
@@ -1091,7 +1117,7 @@ def _store_claim_key(
         elif any(keys.holds_fingerprint(default_file, f) for f in own):
             own_key_file = default_file
     key_file = own_key_file or default_file
-    if own_key_file is not None:
+    if own_key_file is not None or unrecognised_earlier:
         location = keys.LOCATION_KEY_FILE
     else:
         location, _ = keys.plan_key_target(config_path, key_file, api_key, replace_config)
@@ -1100,7 +1126,7 @@ def _store_claim_key(
     if replace_config:
         def may_replace(slot_key: str) -> bool:
             # Asked under the config lock, only when the slot holds a DIFFERENT key.
-            allowed = legacy_config or keys.fingerprint(slot_key) in own
+            allowed = keys.fingerprint(slot_key) in own
             if allowed:
                 replaced_config.append(True)
             return allowed
@@ -1135,11 +1161,16 @@ def _store_claim_key(
         state.pending_key_sha256 = None
     config_error = keys.config_error_from(attempts) if location == keys.LOCATION_CONFIG else None
     slot = keys.env_api_key() or keys.read_config_key(config_path)
-    own_file = (
-        own_key_file is not None and stored["written"]
-        and stored["location"] == keys.LOCATION_KEY_FILE and (slot is None or slot == api_key)
-    )
-    return stored, replaced, config_error, own_file
+    separate: Optional[str] = None
+    if (
+        stored["written"] and stored["location"] == keys.LOCATION_KEY_FILE
+        and (slot is None or slot == api_key)
+    ):
+        if own_key_file is not None:
+            separate = keys.SEPARATE_OWN_KEY_FILE
+        elif unrecognised_earlier:
+            separate = keys.SEPARATE_EARLIER_UNRECOGNISED
+    return stored, replaced, config_error, separate
 
 
 def _save_quietly(state: ClaimState) -> Optional[str]:
@@ -1256,7 +1287,7 @@ def _success_result(
     api_key = claimed.get("apiKey")
     has_key = isinstance(api_key, str) and bool(api_key)
     if has_key:
-        register_secret(api_key)
+        register_issued_key(api_key)
 
     raw_proxy = claimed.get("proxy")
     proxy = server_copy(raw_proxy) if isinstance(raw_proxy, dict) else {}
@@ -1273,7 +1304,7 @@ def _success_result(
     config_error: Optional[str] = None
     state_error: Optional[str] = None
     if has_key:
-        stored, replaced, config_error, own_file = _store_claim_key(
+        stored, replaced, config_error, separate = _store_claim_key(
             state, config_path, real_proxy_id, api_key, key_rotated
         )
         # Written: the last-stored fields. Not written: only pendingKeySha256.
@@ -1326,10 +1357,10 @@ def _success_result(
                 f"({stored['error']}) and is not shown here. The claim stays open: make the "
                 "location writable, then call sell_url again with exactly the same arguments. "
                 "That replays the paid claim without paying, the server rotates the key, and the "
-                "new key is stored." + RETRY_WINDOW_SENTENCE
+                "new key is stored." + retry_window_sentence(state)
             )
         else:
-            note = keys.storage_note(stored, config_error, own_key_file=own_file)
+            note = keys.storage_note(stored, config_error, separate=separate)
             if replaced:
                 note += " It replaced this claim's earlier key, which no longer works."
             note += keys.HUMAN_ONLY
@@ -1382,7 +1413,7 @@ def _success_result(
                 "so the claim is not finished. Do not pay again and do not change the arguments. "
                 "Make the key location writable, then call sell_url again with exactly the same "
                 "arguments: it replays the paid claim without paying and stores the new key."
-                + RETRY_WINDOW_SENTENCE
+                + retry_window_sentence(state)
             ),
         )
         return _dumps(result)
@@ -1722,6 +1753,31 @@ def _preflight(ctx: "_Ctx") -> Optional[str]:
     return _dumps({"success": False, "action": "sell_url", **refusal})
 
 
+def _paid_claim_not_writable(state: "ClaimState", ctx: "_Ctx") -> Optional[str]:
+    """The token is not sent when the key it would issue could not be stored; the claim
+    stays paid and the retryable recovery block says until when it can be finished."""
+    config_dir = Path(ctx.config_path).parent
+    refusal = writability_refusal([config_dir, config_dir / "claim"])
+    if refusal is None:
+        return None
+    result = {"success": False, "action": "sell_url", **refusal}
+    result.update({
+        "paid": True,
+        "paidThisCall": False,
+        "retryable": True,
+        "message": (
+            f"The claim is already paid, but the MCP server cannot write to "
+            f"{refusal['directory']}, so the paid token was not sent: the API key it would issue "
+            "could not be stored. Do not pay again and do not change the arguments. A person can "
+            "fix that directory's permissions on the machine running the MCP server; then call "
+            "sell_url again with exactly the same arguments promptly (see "
+            "recovery.retryDeadlineNote)."
+        ),
+        "recovery": _recovery_block(state),
+    })
+    return _dumps(result)
+
+
 async def _run(
     ctx: _Ctx,
     state_dir: Path,
@@ -1736,7 +1792,11 @@ async def _run(
             if saved.phase == REDEEMED:
                 return _already_claimed(saved, ctx.config_path)
             if saved.phase == PAID:
-                # Paid: always allowed to finish, whatever the storage environment says.
+                # Paid: allowed to finish in a non-durable deployment, but never redeemed into
+                # a directory that cannot be written (``paidStateStorage``).
+                not_writable = _paid_claim_not_writable(saved, ctx)
+                if not_writable is not None:
+                    return not_writable
                 return await _redeem(saved, ctx)
             if saved.phase == PAYING:
                 # The wallet may have been asked. Only the ledger can prove it was not.
@@ -1823,6 +1883,7 @@ async def _run(
         macaroon=macaroon,
         payment_hash=challenge.get("paymentHash"),
         expires_at=str(challenge.get("expiresAt")) if challenge.get("expiresAt") else None,
+        token_expires_at=normalize_timestamp(challenge.get("tokenExpiresAt")),
         price_sats=challenge_sats,
         phase=CHALLENGE,
         challenged_at=ctx.clock().astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

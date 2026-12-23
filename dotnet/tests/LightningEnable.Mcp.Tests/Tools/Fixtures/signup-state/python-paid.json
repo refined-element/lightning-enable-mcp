@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "apiUrl": "https://api.lightningenable.com",
+  "email": "agent@example.test",
+  "paymentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "expiresAt": "2026-12-22T05:00:00Z",
+  "tokenExpiresAt": "2026-12-29T04:04:48Z",
+  "priceSats": 100,
+  "phase": "paid",
+  "invoice": "lnbc1000n1fixturesignupinvoice",
+  "macaroon": "fixture-string-signup-macaroon",
+  "preimage": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+  "challengedAt": "2026-12-22T04:04:48Z"
+}

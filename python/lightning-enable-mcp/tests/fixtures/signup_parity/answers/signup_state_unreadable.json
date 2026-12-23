@@ -1,0 +1,10 @@
+{
+  "success": false,
+  "stage": "signup_state",
+  "error": "signup_state_unreadable",
+  "retryable": false,
+  "paid": "unknown",
+  "paidThisCall": false,
+  "stateFile": "C:\\fixture-dir\\signup\\signup-a3be3f55d5d4d722.json",
+  "message": "A saved signup state for this email exists but could not be read, so this call requested and paid nothing: an earlier call may already have paid the activation fee. Do not pay again. Check the wallet's payment history, then contact support@lightningenable.com with the payment hash if a payment was made."
+}

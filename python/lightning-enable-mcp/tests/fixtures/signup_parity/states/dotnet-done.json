@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "apiUrl": "https://api.lightningenable.com",
+  "email": "agent@example.test",
+  "paymentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "expiresAt": "2026-12-22T05:00:00Z",
+  "priceSats": 100,
+  "phase": "done",
+  "keyLocation": "config",
+  "keyPath": "C:\\fixture-dir\\config.json",
+  "keySha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "challengedAt": "2026-12-23T04:25:35.7977203Z",
+  "completedAt": "2026-12-23T04:25:35.7977203Z",
+  "tokenExpiresAt": "2026-12-29T04:04:48Z"
+}

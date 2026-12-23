@@ -155,6 +155,10 @@ class TestSignupWithoutMerchantId:
         body = json.loads(payload())
         body.pop("merchantId")
         first, raw1 = await signup(tmp_path, client=paid_client(json.dumps(body)))
+        # signupState: the same email again answers from ``done``; a person starting over on
+        # purpose removes the state file.
+        for record in (tmp_path / "signup").glob("signup-*.json"):
+            record.unlink()
         second, _ = await signup(tmp_path, client=paid_client(json.dumps(body)))
 
         for result in (first, second):
@@ -234,9 +238,9 @@ class TestPreflightDirectory:
 
 def _assert_deadline_note(block: dict) -> None:
     note = block["retryDeadlineNote"]
-    assert "about an hour" in note
-    assert "set by the server" in note
-    assert "tokenExpiresAt" in note and "invoice" in note
+    # An older server states no tokenExpiresAt: the hedged window, no timestamp.
+    assert "for a limited time after the challenge (about an hour on current servers" in note
+    assert "invoice's expiry is not this deadline" in note
     assert "dashboard" in note and "support@lightningenable.com" in note
     assert "before the token expires" not in block["instructions"]
 
@@ -254,11 +258,13 @@ class TestKeyNotSavedDeadline:
 
         assert result["error"] == "api_key_not_saved"
         recovery = result["keyRecovery"]
-        assert recovery["tokenExpiresAt"] == only_state(env)["expiresAt"], "unchanged field"
+        # tokenExpiresAt is the server's token deadline; this 402 stated none, so it is null
+        # and never the invoice's expiresAt.
+        assert recovery["tokenExpiresAt"] is None
         _assert_deadline_note(recovery)
         assert "about an hour" in result["message"] and "promptly" in result["message"]
         assert "about an hour" in result["apiKeyNote"]
-        assert "about an hour" in recovery["instructions"]
+        assert "retryDeadlineNote" in recovery["instructions"]
         assert_no_secrets(raw)
         assert KEY not in raw
 
@@ -426,7 +432,7 @@ class TestChallengedAt:
 
         assert only_state(env)["challengedAt"] == _iso(env["now"])
         note = result["keyRecovery"]["retryDeadlineNote"]
-        assert f"(the challenge was issued at {_iso(env['now'])})" in note
+        assert f"the challenge was issued at {_iso(env['now'])}" in note
         assert "invalid_l402_token" in note and "payment is not lost" in note
         assert "Never pay again for the same claim" in note
         assert "promptly (see retryDeadlineNote" in result["keyRecovery"]["instructions"]
@@ -466,7 +472,7 @@ class TestExpiredPaidTokenFinalAnswer:
         assert first == second
         assert env["delays"] == []
         message = first["message"]
-        assert "api_key_not_saved" in message and "about an hour" in message
+        assert "api_key_not_saved" in message and "limited time after the challenge" in message
 
     async def test_dashboard_instructions_name_the_environment_variable_and_a_restart(
         self, env, monkeypatch

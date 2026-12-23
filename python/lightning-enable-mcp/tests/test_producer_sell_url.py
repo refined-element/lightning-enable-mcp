@@ -494,19 +494,21 @@ class TestHappyPath:
         assert json.loads(env["config"].read_text())["lightningEnableApiKey"] == "le_other_account"
         assert_no_secrets(raw)
 
-    async def test_replay_with_key_rotated_replaces_this_claims_own_dead_key_in_config(self, env):
-        # The first redeem stored this claim's key in config, then the result was lost before the
-        # marker landed: the state still says 'paid', and records where the key went.
+    async def test_replay_with_key_rotated_and_a_fingerprintless_state_replaces_nothing(self, env):
+        # A state with no keySha256 and no pendingKeySha256 (2.6.1 recorded keyLocation as a
+        # plan, before the write) authorizes replacing NOTHING (``claimState``): the config
+        # slot may hold another account's key by now. The rotated key goes to the key file.
         env["config"].write_text(json.dumps({"lightningEnableApiKey": "le_this_claims_old_key"}))
         save_state(env, sell.PAID, PREIMAGE, key_location="config", key_path=str(env["config"]))
         env["stub"].posts.append((200, claimed_json(replayed=True, key_rotated=True), None))
 
         result, _ = await call(env)
 
-        assert result["apiKeyStorage"]["location"] == "config"
-        assert result["apiKeyStorage"]["replacedRotatedKey"] is True
-        assert json.loads(env["config"].read_text())["lightningEnableApiKey"] == FRESH_KEY
-        assert not (env["dir"] / "claim-claimed-weather-api.key").exists()
+        assert result["apiKeyStorage"]["location"] == "key_file"
+        assert result["apiKeyStorage"]["replacedRotatedKey"] is False
+        assert json.loads(env["config"].read_text())["lightningEnableApiKey"] == "le_this_claims_old_key"
+        key_file = env["dir"] / "claim-claimed-weather-api.key"
+        assert key_file.read_text().strip() == FRESH_KEY
         env["wallet"].pay_invoice.assert_not_called()
 
     async def test_replay_without_a_key_and_none_stored_is_api_key_not_returned(self, env):

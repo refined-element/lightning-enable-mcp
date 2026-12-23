@@ -377,7 +377,9 @@ class TestClaimLockAcrossProcesses:
         win, lose = json.loads(winner["raw"]), json.loads(loser["raw"])
         assert win["success"] is True and win["apiKeyStorage"]["written"] is True
         assert lose["success"] is True and lose.get("alreadyClaimed") is True, loser["raw"]
-        stored = json.loads(env["config"].read_text(encoding="utf-8"))["lightningEnableApiKey"]
+        # The state has no fingerprint, so it authorizes replacing nothing (``claimState``):
+        # the rotated key goes to the claim's own key file.
+        stored = (env["dir"] / "claim-claimed-weather-api.key").read_text(encoding="utf-8").strip()
         assert stored == live_key, "the stored key is the one the server rotated to last"
         for r in results:
             assert key_a not in r["raw"] and key_b not in r["raw"]

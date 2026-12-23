@@ -614,12 +614,26 @@ class ConfigurationService:
         return self._config_file_exists
 
     def reload(self) -> None:
-        """Reloads configuration from disk."""
-        self._configuration = self._load_configuration()
+        """Reloads configuration from disk.
 
-    def _load_configuration(self) -> UserBudgetConfiguration:
-        """Load configuration from file or create default."""
+        A file that has become unreadable, unparseable or missing since the last good load
+        keeps the configuration loaded then: a reload never loosens a limit, switches a
+        setting back to a default, or drops an approval requirement. One warning names the
+        file, never its contents."""
+        self._configuration = self._load_configuration(keep=self._configuration)
+
+    def _load_configuration(
+        self, keep: "UserBudgetConfiguration | None" = None
+    ) -> UserBudgetConfiguration:
+        """Load configuration from file or create default (``keep``: see :meth:`reload`)."""
         try:
+            if keep is not None and not self._config_file_path.exists():
+                print(
+                    f"[Lightning Enable] Warning: {self._config_file_path} is missing; keeping "
+                    "the configuration loaded earlier.",
+                    file=sys.stderr,
+                )
+                return keep
             if self._config_file_path.exists():
                 self._config_file_exists = True
                 # A leading UTF-8 byte-order mark is accepted; empty content is {}
@@ -638,6 +652,14 @@ class ConfigurationService:
                 self._config_file_exists = False
                 self._create_default_config_file()
         except Exception as e:
+            if keep is not None:
+                print(
+                    f"[Lightning Enable] Warning: Could not reload config from "
+                    f"{self._config_file_path} ({type(e).__name__}); keeping the configuration "
+                    "loaded earlier.",
+                    file=sys.stderr,
+                )
+                return keep
             print(
                 f"[Lightning Enable] Warning: Could not load config from {self._config_file_path}: {e}",
                 file=sys.stderr,

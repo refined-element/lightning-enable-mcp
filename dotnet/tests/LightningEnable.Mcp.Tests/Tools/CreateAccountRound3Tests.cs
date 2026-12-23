@@ -64,9 +64,9 @@ public partial class CreateAccountToolTests
         var at = probe.IndexOf(JsonSerializer.Serialize(other).Trim('"')[..9], StringComparison.Ordinal);
         var body = AspNetStyleBody(issued, other, new string('n', Math.Max(0, 185 - at)));
         body.Should().Contain("\\u002B", "the server escapes '+' the ASP.NET way");
-        SetupPostFirstParty(L402FetchResult.Failed("https://x/api/signup/l402",
-            $"Request failed after payment: HTTP {status}: {body}", statusCode: status, paidAmountSats: 100,
-            l402Token: "macaroon:preimage", protocol: "L402"));
+        _signup.Enqueue(402, ChallengeBody());
+        _signup.Enqueue(status, body);
+        SetupPay();
 
         var (result, logs) = await CreateAccountCapturingStderr();
 
@@ -82,30 +82,30 @@ public partial class CreateAccountToolTests
     {
         var issued = CredentialBoundary.RealShapeKey(2);
         var other = CredentialBoundary.RealShapeKey(12);
-        var body = AspNetStyleBody(issued, other);
-        SetupPostFirstParty(L402FetchResult.Failed("https://x/api/signup/l402",
-            $"Request failed after payment: HTTP 500: {body}", statusCode: 500, paidAmountSats: 100,
-            l402Token: "macaroon:preimage", protocol: "L402", failureBody: body));
+        var body = JsonSerializer.Serialize(new
+        {
+            apiKey = issued,
+            message = $"Your key {issued} was issued; an older key {other} is revoked.",
+        });
+        _signup.Enqueue(402, ChallengeBody());
+        _signup.Enqueue(500, body);
+        SetupPay();
 
         var (result, _) = await CreateAccountCapturingStderr();
 
         AssertKeyAbsent(result, issued, "the issued key never reaches the result");
         AssertKeyAbsent(result, other, "a never-issued key-shaped value is scrubbed too");
-        var error = JsonDocument.Parse(result).RootElement.GetProperty("error").GetString()!;
-        error.Should().NotContain("apiKey", "a sensitive member of a server body is never copied");
-        error.Should().Contain("note");
+        var json = JsonDocument.Parse(result).RootElement;
+        json.TryGetProperty("apiKey", out _).Should().BeFalse("a sensitive member of a server body is never copied");
+        json.GetProperty("detail").GetString().Should().Contain("was issued").And.Contain(SecretRedactor.Marker);
     }
 
     [Fact]
     public async Task R3_3f_APaidSignupAnswered2xxWithoutAKey_IsApiKeyNotReturned_WithDashboardRecovery()
     {
-        var preimage = new string('7', 64);
-        var expectedHash = Convert.ToHexString(SHA256.HashData(Convert.FromHexString(preimage))).ToLowerInvariant();
-        _l402ClientMock
-            .Setup(c => c.PostFirstPartyAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync((string url, string _, long __, CancellationToken ___) =>
-                L402FetchResult.Succeeded(url, "{\"status\":\"active\",\"merchantId\":123}", 200, "application/json",
-                    paidAmountSats: 100, l402Token: "fixture-string-macaroon:" + preimage, protocol: "L402"));
+        _signup.Enqueue(402, ChallengeBody());
+        _signup.Enqueue(200, "{\"status\":\"active\",\"merchantId\":123}");
+        SetupPay();
 
         var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
@@ -123,12 +123,13 @@ public partial class CreateAccountToolTests
         var recovery = json.GetProperty(spec.GetProperty("recoveryField").GetString()!);
         recovery.GetProperty("method").GetString().Should().Be("dashboard");
         recovery.GetProperty("dashboardUrl").GetString().Should().StartWith("https://");
-        recovery.GetProperty("paymentHash").GetString().Should().Be(expectedHash);
+        recovery.GetProperty("paymentHash").GetString().Should().Be(SignupPaymentHash);
         recovery.GetProperty("instructions").GetString().Should().Contain("do not pay again");
         json.GetProperty("warning").GetString().Should().Contain("Do NOT re-run");
         json.GetProperty("apiKeyStorage").GetProperty("location").GetString().Should().Be("none");
         json.TryGetProperty("paymentHash", out _).Should().BeFalse("no top-level paymentHash");
-        result.Should().NotContain(preimage);
+        result.Should().NotContain(SignupPreimage);
+        PayCount.Should().Be(1);
     }
 
     [Fact]
@@ -175,23 +176,21 @@ public partial class CreateAccountToolTests
     }
 
     [Fact]
-    public async Task R4_5a_A2xxWithoutAKey_WhenNothingWasPaid_SaysPaidFalse()
+    public async Task R5_A_A2xxWithoutAKey_WhenNothingWasPaid_IsAnOrdinaryError_WithNoPhase()
     {
-        _l402ClientMock
-            .Setup(c => c.PostFirstPartyAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync((string url, string _, long __, CancellationToken ___) =>
-                L402FetchResult.Succeeded(url, "{\"status\":\"active\",\"merchantId\":123}", 200, "application/json",
-                    paidAmountSats: 0, l402Token: null, protocol: null));
+        // Contract keyNotReturned: nothing paid by this call or a saved state is not that result.
+        _signup.Enqueue(200, "{\"status\":\"active\",\"merchantId\":123}");
 
         var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
         var json = JsonDocument.Parse(result).RootElement;
-        json.GetProperty("error").GetString().Should().Be("api_key_not_returned", result);
-        json.GetProperty("paid").GetBoolean().Should().BeFalse("contract keyNotReturned: paid only when an amount was paid");
+        json.GetProperty("success").GetBoolean().Should().BeFalse(result);
+        json.GetProperty("error").GetString().Should().NotBe("api_key_not_returned");
+        json.GetProperty("paid").GetBoolean().Should().BeFalse();
         json.GetProperty("activation").GetProperty("paid").GetBoolean().Should().BeFalse();
-        json.GetProperty("phase").GetString().Should().Be("paid");
-        json.GetProperty("apiKeyStorage").GetProperty("location").GetString().Should().Be("none");
+        json.TryGetProperty("phase", out _).Should().BeFalse("an unpaid error has no phase");
         result.Should().NotContain("already paid");
+        PayCount.Should().Be(0);
     }
 }

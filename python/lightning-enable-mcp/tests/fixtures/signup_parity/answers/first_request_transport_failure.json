@@ -1,0 +1,14 @@
+{
+  "success": false,
+  "error": "network_error",
+  "stage": "signup_request",
+  "message": "Request failed: fixture-string connection refused",
+  "statusCode": 0,
+  "paid": false,
+  "paidThisCall": false,
+  "activation": {
+    "paid": false,
+    "amountSats": 0
+  },
+  "hint": "The signup endpoint could not be reached, so nothing was requested or paid. Check the network connection and LIGHTNING_ENABLE_API_URL, then call create_lightning_enable_account again."
+}

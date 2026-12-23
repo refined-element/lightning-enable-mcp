@@ -241,7 +241,9 @@ class TestCreateAccountSignupFlow:
             config_path=str(tmp_path / "config.json"),
         ))
         assert result["success"] is False
-        assert "not valid JSON" in result["error"]
+        # Stable name since 5b; the text is in ``message`` (``signupState.resultParity``).
+        assert result["error"] == "invalid_response" and result["paid"] is True
+        assert "not valid JSON" in result["message"]
 
     @pytest.mark.asyncio
     async def test_fetch_exception_is_handled(self, tmp_path):
@@ -252,7 +254,9 @@ class TestCreateAccountSignupFlow:
             config_path=str(tmp_path / "config.json"),
         ))
         assert result["success"] is False
-        assert "wallet down" in result["error"]
+        assert result["error"] == "signup_rejected" and result["paid"] is False
+        assert result["statusCode"] == 0
+        assert "wallet down" in result["message"]
 
 
 class TestCreateAccountPaidButRetryFailed:
@@ -300,7 +304,9 @@ class TestCreateAccountPaidButRetryFailed:
         ))
 
         assert result["success"] is False
-        assert "activation" not in result  # nothing settled
+        # Nothing settled (the .NET port's unpaid shape, ``signupState.resultParity``).
+        assert result["paid"] is False
+        assert result["activation"] == {"paid": False, "amountSats": 0}
         budget.record_spend.assert_not_called()
 
     @pytest.mark.asyncio

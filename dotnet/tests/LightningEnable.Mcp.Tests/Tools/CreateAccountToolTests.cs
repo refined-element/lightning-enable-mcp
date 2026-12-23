@@ -53,15 +53,76 @@ public partial class CreateAccountToolTests : IDisposable
 
     private string ConfigPath => _configServiceMock.Object.ConfigFilePath;
 
+    // The signup endpoint, faked: queued answers, every request recorded. Nothing is sent anywhere.
+    private readonly FakeSignupClient _signup = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> _locks = new();
+    private DateTimeOffset _now = DateTimeOffset.UtcNow;
+    private Action<string>? _crash;
+    private TimeSpan _lockTimeout = TimeSpan.FromSeconds(2);
+    private Mock<IOperationLedger>? _ledger;
+
+    private const string SignupMacaroon = "fixture-string-signup-macaroon";
+    private const string SignupInvoice = "lnbc1000n1fixturesignupinvoice";
+    private static readonly string SignupPreimage = string.Concat(Enumerable.Repeat("a1", 32));
+    private static readonly string SignupPaymentHash = Convert.ToHexString(
+        System.Security.Cryptography.SHA256.HashData(Convert.FromHexString(SignupPreimage))).ToLowerInvariant();
+
+    internal sealed class FakeSignupClient : ISignupClient
+    {
+        public Queue<Func<ClaimHttpResponse>> Responses { get; } = new();
+        public List<(string Body, string? Authorization)> Posts { get; } = new();
+        public string SignupUrl => FirstPartyOrigin.ResolveApiBaseUrl() + "/api/signup/l402";
+
+        public void Enqueue(int status, string body) => Responses.Enqueue(() => new ClaimHttpResponse(status, body));
+        public void EnqueueThrow(Exception ex) => Responses.Enqueue(() => throw ex);
+
+        public Task<ClaimHttpResponse> PostAsync(string jsonBody, string? authorization, CancellationToken cancellationToken)
+        {
+            Posts.Add((jsonBody, authorization));
+            if (Responses.Count == 0)
+                throw new InvalidOperationException("fixture-string: no signup answer queued");
+            return Task.FromResult(Responses.Dequeue()());
+        }
+    }
+
+    private static string ChallengeBody(long sats = 100) => new JsonObject
+    {
+        ["invoice"] = SignupInvoice,
+        ["macaroon"] = SignupMacaroon,
+        ["paymentHash"] = SignupPaymentHash,
+        ["expiresAt"] = DateTimeOffset.UtcNow.AddMinutes(10).UtcDateTime.ToString("O"),
+        ["priceSats"] = sats,
+        ["instructions"] = "Pay the Lightning invoice, then retry.",
+    }.ToJsonString();
+
+    /// <summary>The wallet pays and returns the preimage (counted in <see cref="PayCount"/>).</summary>
+    private void SetupPay() =>
+        _l402ClientMock
+            .Setup(c => c.PayChallengeAsync(It.IsAny<string?>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string? macaroon, string _, long __, CancellationToken ___) => $"{macaroon}:{SignupPreimage}");
+
+    /// <summary>How many times the wallet was asked to pay.</summary>
+    private int PayCount => _l402ClientMock.Invocations.Count(i => i.Method.Name == nameof(IL402HttpClient.PayChallengeAsync));
+
     /// <summary>The tool, run with this test's environment only.</summary>
     private async Task<string> CreateAccount(
         string email, int maxSats = 1000, string? confirmationNonce = null, IL402HttpClient? l402Client = null,
         IBudgetService? budgetService = null, IBudgetConfigurationService? configService = null)
     {
         using var _ = CredentialEnvironment.Use(_env);
-        return await CreateAccountTool.CreateLightningEnableAccount(
+        return await CreateAccountTool.RunAsync(
             email, maxSats, confirmationNonce, server: null, l402Client: l402Client, budgetService: budgetService,
-            paymentHistory: null, configService: configService);
+            paymentHistory: null, configService: configService, signupClient: _signup, operationLedger: _ledger?.Object,
+            options: new SignupOptions
+            {
+                // Never the real home directory, whatever the test passes.
+                ConfigPath = configService?.ConfigFilePath ?? ConfigPath,
+                UtcNow = () => _now,
+                CrashPoint = _crash,
+                ProcessLocks = _locks,
+                LockTimeout = _lockTimeout,
+            },
+            cancellationToken: default);
     }
 
     private static string AccountBody(string apiKey, long merchantId = 123, string planTier = "individual",
@@ -79,12 +140,9 @@ public partial class CreateAccountToolTests : IDisposable
 
     private void SetupSuccessfulFetch(long paidSats = 100, string body = AccountJson)
     {
-        _l402ClientMock
-            .Setup(c => c.PostFirstPartyAsync(
-                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync((string url, string _, long __, CancellationToken ___) =>
-                L402FetchResult.Succeeded(url, body, 200, "application/json", paidAmountSats: paidSats,
-                    l402Token: "macaroon:preimage", protocol: "L402"));
+        _signup.Enqueue(402, ChallengeBody(paidSats));
+        _signup.Enqueue(200, body);
+        SetupPay();
     }
 
     private static ApprovalCheckResult Approval(ApprovalLevel level, long sats = 1000, decimal usd = 0.05m, string? denial = null) =>
@@ -108,8 +166,8 @@ public partial class CreateAccountToolTests : IDisposable
         var json = JsonDocument.Parse(result);
         json.RootElement.GetProperty("success").GetBoolean().Should().BeFalse();
         json.RootElement.GetProperty("error").GetString().Should().Contain("Email is required");
-        _l402ClientMock.Verify(c => c.PostFirstPartyAsync(
-            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Never);
+        _signup.Posts.Should().BeEmpty("nothing was requested");
+        PayCount.Should().Be(0);
     }
 
     [Theory]
@@ -152,8 +210,8 @@ public partial class CreateAccountToolTests : IDisposable
         var json = JsonDocument.Parse(result);
         json.RootElement.GetProperty("success").GetBoolean().Should().BeFalse();
         json.RootElement.GetProperty("error").GetString().Should().Contain("denied by budget policy");
-        _l402ClientMock.Verify(c => c.PostFirstPartyAsync(
-            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Never);
+        _signup.Posts.Should().BeEmpty("nothing was requested");
+        PayCount.Should().Be(0);
     }
 
     [Theory]
@@ -181,8 +239,8 @@ public partial class CreateAccountToolTests : IDisposable
         result.Should().NotContain("ABC123", "the confirmation code must not leak into the model-visible result");
         json.RootElement.GetProperty("expiresInSeconds").GetInt32().Should().Be(120);
 
-        _l402ClientMock.Verify(c => c.PostFirstPartyAsync(
-            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Never);
+        _signup.Posts.Should().BeEmpty("nothing was requested");
+        PayCount.Should().Be(0);
     }
 
     [Fact]
@@ -200,8 +258,8 @@ public partial class CreateAccountToolTests : IDisposable
         json.RootElement.GetProperty("success").GetBoolean().Should().BeFalse();
         json.RootElement.GetProperty("requiresConfirmation").GetBoolean().Should().BeFalse();
         json.RootElement.GetProperty("confirmationChannel").GetString().Should().Be("refuse");
-        _l402ClientMock.Verify(c => c.PostFirstPartyAsync(
-            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Never);
+        _signup.Posts.Should().BeEmpty("nothing was requested");
+        PayCount.Should().Be(0);
     }
 
     [Fact]
@@ -229,8 +287,8 @@ public partial class CreateAccountToolTests : IDisposable
         _budgetServiceMock.Verify(b => b.ValidateAndConsumeConfirmation(
             "ABC123", 500, "create_lightning_enable_account",
             It.Is<string>(u => u.EndsWith("/api/signup/l402"))), Times.Once);
-        _l402ClientMock.Verify(c => c.PostFirstPartyAsync(
-            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Once);
+        _signup.Posts.Should().HaveCount(2, "the 402, then the paid retry");
+        PayCount.Should().Be(1);
     }
 
     // ----- Signup flow -----
@@ -243,16 +301,20 @@ public partial class CreateAccountToolTests : IDisposable
         await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
-        _l402ClientMock.Verify(c => c.PostFirstPartyAsync(
-            It.Is<string>(u => u.EndsWith("/api/signup/l402")),
-            It.Is<string>(b => b.Contains(TestEmail)),
-            1000L,
-            It.IsAny<CancellationToken>()), Times.Once);
+        _signup.Posts.Should().HaveCount(2);
+        _signup.Posts[0].Body.Should().Contain(TestEmail);
+        _signup.Posts[0].Authorization.Should().BeNull("the first request asks for the 402");
+        _signup.Posts[1].Body.Should().Be(_signup.Posts[0].Body);
+        _signup.Posts[1].Authorization.Should().Be($"L402 {SignupMacaroon}:{SignupPreimage}");
+        _l402ClientMock.Verify(c => c.PayChallengeAsync(SignupMacaroon, SignupInvoice, 1000L, It.IsAny<CancellationToken>()),
+            Times.Once);
 
-        // A3: bootstrap must NOT go through the generic GET/HEAD-only path.
+        // A3: bootstrap must NOT go through the generic GET/HEAD-only path, nor the self-paying POST.
         _l402ClientMock.Verify(c => c.FetchWithL402Async(
             It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string?>(),
             It.IsAny<string?>(), It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Never);
+        _l402ClientMock.Verify(c => c.PostFirstPartyAsync(
+            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
@@ -326,20 +388,16 @@ public partial class CreateAccountToolTests : IDisposable
     [Fact]
     public async Task CreateAccount_PaidButDuplicateEmail_SurfacesPaidSignal_AndSaysDoNotRetry()
     {
-        _l402ClientMock
-            .Setup(c => c.PostFirstPartyAsync(
-                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(L402FetchResult.Failed(
-                "https://x/api/signup/l402",
-                "Request failed after payment: HTTP 409: {\"error\":\"merchant_exists\",\"message\":\"email already registered\"}",
-                409, paidAmountSats: 100, l402Token: "macaroon:preimage", protocol: "L402"));
+        _signup.Enqueue(402, ChallengeBody());
+        _signup.Enqueue(409, "{\"error\":\"merchant_exists\",\"message\":\"email already registered\"}");
+        SetupPay();
 
         var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
         var json = JsonDocument.Parse(result).RootElement;
         json.GetProperty("success").GetBoolean().Should().BeFalse();
-        json.GetProperty("error").GetString().Should().Contain("already registered");
+        json.GetProperty("error").GetString().Should().Be("merchant_exists");
 
         // The signal that stops the retry loop: money moved.
         var activation = json.GetProperty("activation");
@@ -347,59 +405,55 @@ public partial class CreateAccountToolTests : IDisposable
         activation.GetProperty("amountSats").GetInt64().Should().Be(100);
 
         // The agent must be told, unambiguously, not to pay again.
-        json.GetProperty("warning").GetString().Should().Contain("Do NOT re-run");
+        json.GetProperty("warning").GetString().Should().Contain("Do NOT pay again").And.Contain("Do NOT re-run");
 
         // ...and must NOT be told the service might just be down (that invites a retry).
         result.Should().NotContain("service is unavailable");
+        PayCount.Should().Be(1);
     }
 
     /// <summary>
-    /// Pending payment (Strike/OpenNode in flight). The client explicitly says
-    /// "Do not retry it" — the tool's hint must not contradict that with
-    /// "check wallet balance and configuration".
+    /// Pending payment (Strike/OpenNode in flight): the client commits the spend, writes the
+    /// receipt and throws. The tool's hint must not contradict "do not retry it".
     /// </summary>
     [Fact]
     public async Task CreateAccount_PaidButPending_SurfacesPaidSignal_AndDoesNotBlameWallet()
     {
+        _signup.Enqueue(402, ChallengeBody());
         _l402ClientMock
-            .Setup(c => c.PostFirstPartyAsync(
-                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(L402FetchResult.Failed(
-                "https://x/api/signup/l402",
+            .Setup(c => c.PayChallengeAsync(It.IsAny<string?>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
+            .Callback(() => PaymentReceiptScope.Current!.RecordWrite(true))
+            .ThrowsAsync(new InvalidOperationException(
                 "Payment has not settled yet (tracking ID: strike-123) — it may still succeed or fail. " +
-                "Do not retry it; check its status with the provider.",
-                402, paidAmountSats: 100));
+                "Do not retry it; check its status with the provider."));
 
         var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
         var json = JsonDocument.Parse(result).RootElement;
         json.GetProperty("success").GetBoolean().Should().BeFalse();
+        json.GetProperty("error").GetString().Should().Be("payment_unproven");
 
         var activation = json.GetProperty("activation");
         activation.GetProperty("paid").GetBoolean().Should().BeTrue();
-        activation.GetProperty("amountSats").GetInt64().Should().Be(100);
-        json.GetProperty("warning").GetString().Should().Contain("Do NOT re-run");
+        activation.GetProperty("amountSats").GetInt64().Should().Be(100, "the invoice amount");
+        json.GetProperty("warning").GetString().Should().Contain("Do NOT pay again");
 
         // Direct contradiction of the client's own "do not retry" guidance.
         result.Should().NotContain("Check wallet balance");
     }
 
-    /// <summary>
-    /// Settled-without-preimage (Strike/OpenNode). The money left the wallet but no
-    /// proof exists; the client returns 402 after RecordSpend. Same invariant.
-    /// </summary>
+    /// <summary>Settled-without-preimage: the money left the wallet but no proof exists.</summary>
     [Fact]
     public async Task CreateAccount_PaidButNoPreimage_SurfacesPaidSignal()
     {
+        _signup.Enqueue(402, ChallengeBody());
         _l402ClientMock
-            .Setup(c => c.PostFirstPartyAsync(
-                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(L402FetchResult.Failed(
-                "https://x/api/signup/l402",
+            .Setup(c => c.PayChallengeAsync(It.IsAny<string?>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
+            .Callback(() => PaymentReceiptScope.Current!.RecordWrite(true))
+            .ThrowsAsync(new InvalidOperationException(
                 "Payment succeeded (tracking ID: strike-456) but wallet did not return a usable preimage. " +
-                "L402 requires a preimage for verification.",
-                402, paidAmountSats: 100));
+                "L402 requires a preimage for verification."));
 
         var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
@@ -412,20 +466,17 @@ public partial class CreateAccountToolTests : IDisposable
     }
 
     /// <summary>
-    /// The inverse guard: a genuinely UNPAID failure (no wallet / budget refusal —
-    /// the client bails before paying) must NOT claim money moved, and here the
-    /// wallet/config hint is correct and should survive.
+    /// The inverse guard: a genuinely UNPAID failure (no wallet / budget refusal — the client bails
+    /// before the wallet is asked) must NOT claim money moved; the wallet hint is correct here.
     /// </summary>
     [Fact]
     public async Task CreateAccount_UnpaidFailure_DoesNotClaimPaid()
     {
+        _signup.Enqueue(402, ChallengeBody());
         _l402ClientMock
-            .Setup(c => c.PostFirstPartyAsync(
-                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(L402FetchResult.Failed(
-                "https://x/api/signup/l402",
-                "402 Payment Required but NWC wallet not configured. Set NWC_CONNECTION_STRING environment variable.",
-                402, paidAmountSats: 0));
+            .Setup(c => c.PayChallengeAsync(It.IsAny<string?>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException(
+                "NWC wallet not configured. Set NWC_CONNECTION_STRING environment variable."));
 
         var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
@@ -462,7 +513,10 @@ public partial class CreateAccountToolTests : IDisposable
 
         var json = JsonDocument.Parse(result);
         json.RootElement.GetProperty("success").GetBoolean().Should().BeFalse();
-        json.RootElement.GetProperty("error").GetString().Should().Contain("not valid JSON");
+        // Round 5b: a stable code (resultParity); the explanation is in the message.
+        json.RootElement.GetProperty("error").GetString().Should().Be("invalid_response");
+        json.RootElement.GetProperty("message").GetString().Should().Contain("not valid JSON");
+        json.RootElement.GetProperty("paid").GetBoolean().Should().BeTrue();
     }
 
     // ----- Credential boundary: storage, never output (shared/credential-boundary.json) -----
@@ -642,8 +696,8 @@ public partial class CreateAccountToolTests : IDisposable
         json.GetProperty("paid").GetBoolean().Should().BeFalse();
         json.GetProperty("retryable").GetBoolean().Should().BeTrue();
         json.GetProperty("message").GetString().Should().Contain("LIGHTNING_ENABLE_PERSISTENT_STORAGE=1");
-        _l402ClientMock.Verify(c => c.PostFirstPartyAsync(
-            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Never);
+        _signup.Posts.Should().BeEmpty("nothing was requested");
+        PayCount.Should().Be(0);
         _budgetServiceMock.Verify(b => b.CheckApprovalLevelAsync(It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
@@ -675,8 +729,8 @@ public partial class CreateAccountToolTests : IDisposable
         json.GetProperty("error").GetString().Should().Be("storage_not_writable");
         json.GetProperty("stage").GetString().Should().Be("preflight");
         json.GetProperty("paid").GetBoolean().Should().BeFalse();
-        _l402ClientMock.Verify(c => c.PostFirstPartyAsync(
-            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Never);
+        _signup.Posts.Should().BeEmpty("nothing was requested");
+        PayCount.Should().Be(0);
     }
 
     [Fact]
@@ -692,7 +746,9 @@ public partial class CreateAccountToolTests : IDisposable
         string result;
         using (var stderr = new StderrCapture())
         using (CredentialFile.Inject(new CredentialFile.Faults
-               { WriteException = new IOException("disk full while writing " + key), AppliesTo = path => !Path.GetFileName(path).StartsWith(".le-write-probe") }))
+               { WriteException = new IOException("disk full while writing " + key), AppliesTo = path => !Path.GetFileName(path).StartsWith(".le-write-probe")
+                                    // The signup state still saves: this test is about the key write.
+                                    && Path.GetFileName(Path.GetDirectoryName(path)) != "signup" }))
         {
             result = await CreateAccount(
                 email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
@@ -729,18 +785,18 @@ public partial class CreateAccountToolTests : IDisposable
     {
         // Key appears early so we prove redaction runs BEFORE truncation.
         var leaky = "le_live_leakedkey :: " + new string('y', 400);
-        _l402ClientMock
-            .Setup(c => c.PostFirstPartyAsync(
-                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(L402FetchResult.Failed("https://x/api/signup/l402", leaky, 500));
+        _signup.Enqueue(500, leaky);
 
         var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
         var json = JsonDocument.Parse(result);
-        var error = json.RootElement.GetProperty("error").GetString()!;
+        json.RootElement.GetProperty("error").GetString().Should().Be("signup_rejected");
+        var error = json.RootElement.GetProperty("message").GetString()!;
+        error.Should().Contain("HTTP 500");
         error.Should().NotContain("leakedkey", "the API-key-shaped token must be redacted");
         error.Length.Should().BeLessThanOrEqualTo(203, "the server body must be truncated");
+        PayCount.Should().Be(0);
     }
 
     [Fact]
@@ -762,12 +818,11 @@ public partial class CreateAccountToolTests : IDisposable
     public async Task B1_ARealShapeKeyInAPaidFailure_IsRedactedBeforeTruncation()
     {
         var canary = CredentialBoundary.RealShapeKey(7);
-        // The key straddles the 200-character cut: redacting after truncation would leave a fragment.
-        var leaky = new string('y', 180) + " " + canary + " tail";
-        _l402ClientMock
-            .Setup(c => c.PostFirstPartyAsync(
-                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(L402FetchResult.Failed("https://x/api/signup/l402", leaky, 500, paidAmountSats: 100));
+        // The key straddles the 300-character detail cut: redacting after truncation would leave a fragment.
+        var leaky = JsonSerializer.Serialize(new { message = new string('y', 280) + " " + canary + " tail" });
+        _signup.Enqueue(402, ChallengeBody());
+        _signup.Enqueue(500, leaky);
+        SetupPay();
 
         string result;
         using (var stderr = new StderrCapture())
@@ -778,6 +833,7 @@ public partial class CreateAccountToolTests : IDisposable
         }
 
         result.Should().NotContain(canary).And.NotContain(canary[..12]);
+        JsonDocument.Parse(result).RootElement.GetProperty("paid").GetBoolean().Should().BeTrue(result);
     }
 
     [Fact]
@@ -807,9 +863,9 @@ public partial class CreateAccountToolTests : IDisposable
     [Fact]
     public async Task CreateAccount_ClientThrowsAfterPayment_SurfacesPaidSignal_AndSaysDoNotRetry()
     {
+        _signup.Enqueue(402, ChallengeBody());
         _l402ClientMock
-            .Setup(c => c.PostFirstPartyAsync(
-                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
+            .Setup(c => c.PayChallengeAsync(It.IsAny<string?>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
             .Callback(() => PaymentReceiptScope.Current!.RecordWrite(true))
             .ThrowsAsync(new HttpRequestException("connection reset after paying le_live_leakedkey"));
 
@@ -820,20 +876,16 @@ public partial class CreateAccountToolTests : IDisposable
         json.GetProperty("success").GetBoolean().Should().BeFalse();
         json.GetProperty("receipt_written").GetBoolean().Should().BeTrue();
         json.GetProperty("activation").GetProperty("paid").GetBoolean().Should().BeTrue();
-        json.GetProperty("warning").GetString().Should().Contain("Do NOT re-run")
+        json.GetProperty("warning").GetString().Should().Contain("Do NOT pay again")
             .And.Contain("support@lightningenable.com")
             .And.Contain(TestEmail);
-        json.GetProperty("error").GetString().Should().StartWith("Error creating Lightning Enable account:")
-            .And.NotContain("leakedkey");
+        json.GetProperty("detail").GetString().Should().NotContain("leakedkey");
     }
 
     [Fact]
     public async Task CreateAccount_ClientThrowsBeforePayment_KeepsPlainErrorShape()
     {
-        _l402ClientMock
-            .Setup(c => c.PostFirstPartyAsync(
-                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new HttpRequestException("name resolution failed"));
+        _signup.EnqueueThrow(new InvalidOperationException("fixture-string unexpected failure"));
 
         var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
@@ -841,46 +893,43 @@ public partial class CreateAccountToolTests : IDisposable
         var json = JsonDocument.Parse(result).RootElement;
         json.GetProperty("success").GetBoolean().Should().BeFalse();
         json.GetProperty("receipt_written").ValueKind.Should().Be(JsonValueKind.Null);
-        json.GetProperty("error").GetString().Should().Be("Error creating Lightning Enable account: name resolution failed");
+        json.GetProperty("error").GetString().Should().Be("Error creating Lightning Enable account: fixture-string unexpected failure");
         json.TryGetProperty("activation", out _).Should().BeFalse("nothing was paid, so no paid claim");
         json.TryGetProperty("warning", out _).Should().BeFalse();
+        PayCount.Should().Be(0);
     }
 
-    // ----- Paid, then the retry failed in transport (the shape L402HttpClient now returns) -----
-
-    private void SetupPostFirstParty(L402FetchResult result) =>
-        _l402ClientMock
-            .Setup(c => c.PostFirstPartyAsync(
-                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(result);
+    // ----- Paid, then the retry failed in transport -----
 
     [Fact]
-    public async Task CreateAccount_PaidThenRetryTransportFailure_SurfacesPaidSignal_AndSaysDoNotRetry()
+    public async Task CreateAccount_PaidThenRetryTransportFailure_SurfacesPaidSignal_AndRetriesWithTheSavedToken()
     {
-        SetupPostFirstParty(L402FetchResult.Failed(
-            "https://x/api/signup/l402",
-            "Payment succeeded (100 sats) but the request failed after payment: request failed (connection reset). Do NOT pay again.",
-            statusCode: 0, paidAmountSats: 100, l402Token: "macaroon:preimage", protocol: "L402"));
+        _signup.Enqueue(402, ChallengeBody());
+        _signup.EnqueueThrow(new HttpRequestException("connection reset"));
+        SetupPay();
 
         var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
         var json = JsonDocument.Parse(result).RootElement;
         json.GetProperty("success").GetBoolean().Should().BeFalse();
+        json.GetProperty("paid").GetBoolean().Should().BeTrue();
+        json.GetProperty("retryable").GetBoolean().Should().BeTrue();
         json.GetProperty("activation").GetProperty("paid").GetBoolean().Should().BeTrue();
         json.GetProperty("activation").GetProperty("amountSats").GetInt64().Should().Be(100);
-        json.GetProperty("warning").GetString().Should().Contain("Do NOT re-run").And.Contain(TestEmail);
+        json.GetProperty("message").GetString().Should().Contain("Do not pay again").And.Contain("pays nothing");
         result.Should().NotContain("before any payment was made");
+        PayCount.Should().Be(1);
     }
 
     [Fact]
-    public async Task CreateAccount_FailedWithNoAmountButReceiptRecorded_FlagsPaid_WithoutClaimingAnAmount()
+    public async Task CreateAccount_FailedWithAReceiptRecorded_FlagsPaid()
     {
+        _signup.Enqueue(402, ChallengeBody());
         _l402ClientMock
-            .Setup(c => c.PostFirstPartyAsync(
-                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
+            .Setup(c => c.PayChallengeAsync(It.IsAny<string?>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
             .Callback(() => PaymentReceiptScope.Current!.RecordWrite(true))
-            .ReturnsAsync(L402FetchResult.Failed("https://x/api/signup/l402", "Request timed out", 0, paidAmountSats: 0));
+            .ThrowsAsync(new TimeoutException("Request timed out"));
 
         var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
@@ -888,52 +937,42 @@ public partial class CreateAccountToolTests : IDisposable
         var json = JsonDocument.Parse(result).RootElement;
         json.GetProperty("success").GetBoolean().Should().BeFalse();
         json.GetProperty("receipt_written").GetBoolean().Should().BeTrue();
-        var activation = json.GetProperty("activation");
-        activation.GetProperty("paid").GetBoolean().Should().BeTrue();
-        activation.TryGetProperty("amountSats", out _).Should().BeFalse("the amount is unknown, so none is claimed");
-        json.GetProperty("warning").GetString().Should().Contain("may have been taken").And.Contain("Do NOT re-run");
+        json.GetProperty("activation").GetProperty("paid").GetBoolean().Should().BeTrue();
+        json.GetProperty("warning").GetString().Should().Contain("Do NOT pay again");
     }
 
     [Fact]
     public async Task CreateAccount_UnpaidTransportError_HintIsNeutral()
     {
-        SetupPostFirstParty(L402FetchResult.Failed("https://x/api/signup/l402", "Request timed out"));
+        _signup.EnqueueThrow(new TaskCanceledException("Request timed out"));
 
         var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
         var json = JsonDocument.Parse(result).RootElement;
         json.GetProperty("activation").GetProperty("paid").GetBoolean().Should().BeFalse();
-        json.GetProperty("hint").GetString().Should().Contain("transport or wallet error")
-            .And.Contain("payment history")
-            .And.NotContain("before any payment was made");
+        // Contract firstRequestFailure: no 402 arrived, so nothing was requested or paid, and no
+        // advice about a wallet payment possibly settling.
+        json.GetProperty("hint").GetString().Should().Contain("nothing was requested or paid")
+            .And.NotContain("settle").And.NotContain("payment history");
+        PayCount.Should().Be(0);
     }
 
     [Fact]
-    public async Task CreateAccount_PaidRedirect_ReplacesTheRetryWithTokenAdvice()
+    public async Task CreateAccount_PaidRedirect_SaysDoNotPayAgain_NeverRetryTheRedirectTarget()
     {
-        SetupPostFirstParty(new L402FetchResult
-        {
-            Success = false,
-            Url = "https://x/api/signup/l402",
-            StatusCode = 302,
-            RedirectLocation = "https://x/elsewhere",
-            PaidAmountSats = 100,
-            L402Token = "macaroon:preimage",
-            Protocol = "L402",
-            ErrorMessage = "Payment succeeded (100 sats). The resource redirected to https://x/elsewhere. " +
-                           "You have ALREADY PAID — do NOT pay again. Retry the redirect target with the returned L402 token."
-        });
+        _signup.Enqueue(402, ChallengeBody());
+        _signup.Enqueue(302, "");
+        SetupPay();
 
         var result = await CreateAccount(
             email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
 
         var json = JsonDocument.Parse(result).RootElement;
         json.GetProperty("activation").GetProperty("paid").GetBoolean().Should().BeTrue();
-        json.GetProperty("error").GetString().Should().Contain("redirect")
+        json.GetProperty("message").GetString().Should().Contain("redirect")
             .And.Contain("Do NOT pay again")
             .And.NotContain("Retry the redirect target");
-        json.GetProperty("hint").GetString().Should().Contain("redirected").And.Contain("Do not re-pay");
     }
 
     public void Dispose()

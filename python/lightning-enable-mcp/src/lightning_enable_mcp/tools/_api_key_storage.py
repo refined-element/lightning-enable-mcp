@@ -256,16 +256,21 @@ def config_error_from(attempt_errors: Optional[list]) -> Optional[str]:
     return None
 
 
+#: Why a key went to a key file although the config slot holds no different key.
+SEPARATE_OWN_KEY_FILE = "own_key_file"
+SEPARATE_EARLIER_UNRECOGNISED = "earlier_key_unrecognised"
+
+
 def storage_note(
-    storage: dict, config_error: Optional[str] = None, own_key_file: bool = False
+    storage: dict, config_error: Optional[str] = None, separate: Optional[str] = None
 ) -> str:
     """Where the key is, in words: never the key, never "read the file".
 
     ``config_error`` is why the config slot could not be written when it was the planned
     target (``configFallback``): the note then says so, never that another key is
     configured. "Another API key is already configured" is said only when the slot (or the
-    environment) really holds a different key; ``own_key_file`` (sell_url) says the key went
-    to the claim's own key file while the slot holds none."""
+    environment) really holds a different key; ``separate`` (sell_url) says why the key went
+    to a key file while the slot holds none."""
     if not storage.get("written"):
         return (
             "The new API key could not be saved on the machine running the MCP server "
@@ -294,7 +299,15 @@ def storage_note(
         f"To use it, a person opens that file and sets the value as {API_KEY_ENV} (or "
         f"{CONFIG_KEY} in config.json) themselves."
     )
-    if own_key_file and not config_error:
+    if separate == SEPARATE_EARLIER_UNRECOGNISED and not config_error:
+        # A claim state with no fingerprint of its earlier key: nothing may be replaced.
+        return (
+            "This claim's earlier key cannot be recognised (its saved state records no "
+            "fingerprint of it), so nothing on this server was replaced: the new key was saved "
+            f"separately on the machine running the MCP server, in {path} (readable only by "
+            f"its user), and is not shown here. It is not active. {use_it}"
+        )
+    if separate == SEPARATE_OWN_KEY_FILE and not config_error:
         # The key replaced this claim's earlier key in the claim's own key file; the config
         # slot holds no other key, so nothing may say it does.
         return (

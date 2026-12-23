@@ -1,0 +1,9 @@
+{
+  "success": false,
+  "stage": "signup_lock",
+  "error": "signup_busy",
+  "message": "Another create_lightning_enable_account call for this email is still running (in this or another MCP server process on this machine), so this call did nothing: it requested and paid nothing. Whether the activation is paid is up to that other call. Wait for it to finish, then call again with the same email: it answers from the saved signup and never pays it twice. A lock left by a stopped process expires after ten minutes.",
+  "retryable": true,
+  "paid": "unknown",
+  "paidThisCall": false
+}

@@ -53,6 +53,18 @@
     <PackageReference Include="NBitcoin" Version="7.0.42" />
   </ItemGroup>
 
+
+
+
+  <ItemGroup Condition="'$(TargetFramework)' != 'net10.0'">
+    <!-- NU1903 (GHSA-mr7c-36pq-2g89, GHSA-jhxf-6qff-p2jg): Microsoft.Extensions.Hosting 9.0.0 and
+         ModelContextProtocol 0.6.0-preview.1 (through Microsoft.Extensions.AI.Abstractions 10.1.1)
+         bring System.Text.Json 10.0.1 on net8.0 and net9.0. 10.0.16 is the first patched version.
+         On net10.0 System.Text.Json is part of the shared framework (patched by the runtime), so no
+         package is referenced there. -->
+    <PackageReference Include="System.Text.Json" Version="10.0.16" />
+  </ItemGroup>
+
   <ItemGroup>
     <None Include="README.md" Pack="true" PackagePath="\" />
     <None Include="LICENSE.txt" Pack="true" PackagePath="\" />

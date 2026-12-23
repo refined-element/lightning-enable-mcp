@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -47,7 +48,7 @@ public static class CreateAccountTool
     [Description(
         "Self-bootstrapping signup: pay a ~100-sat activation fee for a Lightning Enable "
         + "merchant API key. Needs only a wallet; the key is saved on the server, never shown.")]
-    public static async Task<string> CreateLightningEnableAccount(
+    public static Task<string> CreateLightningEnableAccount(
         [Description("Email to register")] string email,
         [Description("Max sats for the ~100-sat fee")] int maxSats = 1000,
         [Description("Code the human reads off the server console (never returned to you). Omit to request one.")] string? confirmationNonce = null,
@@ -56,14 +57,35 @@ public static class CreateAccountTool
         IBudgetService? budgetService = null,
         IPaymentHistoryService? paymentHistory = null,
         IBudgetConfigurationService? configService = null,
-        CancellationToken cancellationToken = default)
+        ISignupClient? signupClient = null,
+        IOperationLedger? operationLedger = null,
+        CancellationToken cancellationToken = default) =>
+        RunAsync(email, maxSats, confirmationNonce, server, l402Client, budgetService, paymentHistory, configService,
+            signupClient, operationLedger, SignupOptions.Default, cancellationToken);
+
+    /// <summary>Process-wide gate per state file (the cross-process lock is <see cref="ClaimLock"/>).</summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> Locks =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The signup, one step at a time (contract <c>signupState</c>): the 402 is saved before the
+    /// wallet is asked, <c>paying</c> right before it, the preimage right after it, and the key
+    /// fingerprint before the key write. A later call for the same API URL and email resumes from
+    /// the file and never pays a second fee while it says paying, paid or done.
+    /// </summary>
+    internal static async Task<string> RunAsync(
+        string email, int maxSats, string? confirmationNonce, McpServer? server, IL402HttpClient? l402Client,
+        IBudgetService? budgetService, IPaymentHistoryService? paymentHistory, IBudgetConfigurationService? configService,
+        ISignupClient? signupClient, IOperationLedger? operationLedger, SignupOptions? options,
+        CancellationToken cancellationToken)
     {
-        // Declared outside the try so the catch can report whether a durable receipt
-        // landed when the client throws AFTER the activation fee settled.
-        PaymentReceiptScope? receiptScope = null;
-        // Every result built after the key exists passes through this: the literal key value
-        // (and its JSON-escaped forms) never reaches a tool result, whatever carried it.
+        options ??= SignupOptions.Default;
+        // Every result passes through this: the literal key value (and its JSON-escaped forms),
+        // the macaroon and the preimage never reach a tool result, whatever carried them.
         var redactor = new SecretRedactor();
+        Ctx? ctx = null;
+        SemaphoreSlim? gate = null;
+        IDisposable? fileLock = null;
         try
         {
             // Validate email BEFORE minting any invoice.
@@ -97,310 +119,532 @@ public static class CreateAccountTool
                 });
             }
 
-            // Refuse before anything is paid when a new key could not be stored durably
-            // (shared/credential-boundary.json "preflight"): after payment, a key that cannot be
-            // saved means a dashboard recovery.
-            var configPath = configService?.ConfigFilePath ?? DefaultConfigPath();
-            var refusal = CredentialPreflight.Check(
-                CredentialEnvironment.Get, Path.GetDirectoryName(Path.GetFullPath(configPath))!);
-            if (refusal != null)
+            if (signupClient == null)
             {
-                return JsonSerializer.Serialize(CredentialPreflight.ToJson(refusal, action: null), Indented);
-            }
-
-            var signupUrl = BuildSignupUrl();
-
-            // Budget gating BEFORE payment (mirrors pay_l402_challenge / settle_agent_service).
-            // We gate on maxSats (the ceiling) because the exact fee isn't known until the 402
-            // challenge is minted inside FetchWithL402Async; the confirmation is bound to maxSats,
-            // this tool, and the signup URL, so a code can't be redirected or reused.
-            var (blocked, activationPolicy) = await FirstPartyPaymentGate.CheckAsync(
-                new FirstPartyPaymentGateOptions
-                {
-                    ToolName = ToolName,
-                    Destination = signupUrl,
-                    MaxSats = maxSats,
-                    Label = "Account activation",
-                    Noun = "activation",
-                    ConfirmationTitle = "ACCOUNT ACTIVATION CONFIRMATION REQUIRED",
-                    ConfirmationDescription = $"activation for {email}",
-                    ConfirmationSummary = approval =>
-                        $"{ToolName} — {approval.AmountUsd:C} ({maxSats:N0} sats), email {email}",
-                    HowToConfirm = "Ask the human operator for the confirmation code shown in the server console, then call " +
-                                   "create_lightning_enable_account(email=\"...\", confirmationNonce=\"<code-from-human>\").",
-                    ElicitationMessage = approval =>
-                        "Lightning Enable Account Activation\n\n" +
-                        $"Email: {email}\n" +
-                        $"Fee: up to {approval.AmountUsd:C} ({approval.AmountSats:N0} sats)\n\n" +
-                        "Authorize this activation payment?",
-                    AutoApproveLogSuffix = $" for {email}"
-                },
-                confirmationNonce, server, budgetService, cancellationToken);
-            if (blocked != null)
-            {
-                return blocked;
-            }
-
-            // Ambient payment intent: the durable receipt is written at the wallet seam
-            // (ReceiptRecordingWalletService) when the activation fee is paid.
-            receiptScope = PaymentReceiptScope.Begin(
-                "l402", context: "l402_fastlane_signup", policy: activationPolicy);
-
-            // Execute the L402 signup flow: POST {email} -> 402 -> pay -> retry POST.
-            // Spend + payment history are recorded inside FetchWithL402Async (the client),
-            // so the tool does NOT record again (avoids double-counting — same delegation
-            // pattern as pay_l402_challenge).
-            // This is the ONE POST in the paid-HTTP surface. It goes through the explicit,
-            // internal first-party path (fixed operator-configured origin, never a tool
-            // argument) — NOT the generic FetchWithL402Async, which is GET/HEAD only (A3).
-            var body = JsonSerializer.Serialize(new { email });
-            var fetch = await l402Client.PostFirstPartyAsync(
-                signupUrl,
-                body, // L402HttpClient sends it as application/json
-                maxSats,
-                cancellationToken);
-
-            if (!fetch.Success)
-            {
-                // Scrub any credential-shaped tokens and cap the length — the L402 client's
-                // error can embed the full (untruncated) server response body.
-                // Contract redaction: sensitive members of any server body are redacted, then the
-                // patterns (merchant-key shape included) run, and only then is the text cut.
-                // Rule 5: the raw body of the failed exchange is parsed and its sensitive members
-                // registered, and the copy of it in the error is decoded, stripped of those members
-                // and scrubbed string by string, so a key whose '+' the server wrote as \u002B is
-                // still matched. Truncation happens last, inside Scrub.
-                redactor.RegisterSensitive(fetch.FailureBody);
-                var scrubbedError = Scrub(SanitizedErrorText(fetch, redactor), 200, redactor);
-
-                // PAID BUT ACTIVATION FAILED — the activation fee left the wallet (or is in
-                // flight) yet no account came back. Mirrors Python's paid-but-retry-failed
-                // branch and this repo's own AccessL402ResourceTool.
-                //
-                // The spend is ALREADY recorded inside L402HttpClient, so — unlike Python,
-                // where the tool records it — we must NOT record again here or the budget
-                // double-counts. Budget accounting was never the gap: the AGENT-facing signal
-                // was. Without `paid`/`amountSats` and an explicit do-not-retry, the agent
-                // reads a retryable-sounding hint and pays the fee again on every attempt.
-                //
-                // This fires for EVERY failure status, not just 409: a duplicate email (409),
-                // a pending payment, and a settled-without-preimage payment (both 402) all
-                // spend real sats.
-                //
-                // Belt-and-braces: the wallet seam's receipt write is independent evidence of a
-                // payment, so it counts even when the client reported no amount — then no amount
-                // is claimed, only that a payment may have been taken.
-                if (fetch.PaidAmountSats > 0 || receiptScope.ReceiptWritten != null)
-                {
-                    var amountKnown = fetch.PaidAmountSats > 0;
-                    var paidRedirect = fetch.RedirectLocation != null;
-                    return redactor.Redact(JsonSerializer.Serialize(new
-                    {
-                        success = false,
-                        // The client's paid-redirect text tells the caller to retry with the
-                        // returned token — this tool never returns the token, so replace it.
-                        error = paidRedirect
-                            ? "The account activation was paid, but the server answered with a redirect instead of " +
-                              "returning the account. Do NOT pay again; contact support@lightningenable.com with the " +
-                              "payment hash from your wallet's payment record."
-                            : scrubbedError,
-                        statusCode = fetch.StatusCode,
-                        receipt_written = receiptScope.ReceiptWritten ?? false,
-                        activation = amountKnown
-                            ? (object)new { paid = true, amountSats = fetch.PaidAmountSats }
-                            : new { paid = true },
-                        warning = (amountKnown
-                                      ? $"A payment of {fetch.PaidAmountSats:N0} sats was taken from your wallet"
-                                      : "A payment may have been taken from your wallet") +
-                                  " but account activation did not complete. Do NOT re-run this tool or you may pay the " +
-                                  $"activation fee again — contact support@lightningenable.com with this email ({email}) to recover the account.",
-                        hint = fetch.StatusCode switch
-                        {
-                            // Do NOT offer "service is unavailable" here — we know money moved and
-                            // the server told us why. Suggesting an outage invites the retry loop.
-                            409 => "This email already has a Lightning Enable account. The activation fee is charged before " +
-                                   "the server checks for an existing account (it mints the challenge without a pre-check so " +
-                                   "signup cannot be used to probe which emails are registered). Retrying with this email will " +
-                                   "pay again and fail again. Sign in with the existing account, or use a different email.",
-                            0 => "The payment went out, but the connection failed before the server's answer arrived, so the " +
-                                 "account may or may not have been created. Do not re-pay; contact support with this email.",
-                            _ when paidRedirect =>
-                                "The activation fee was paid but the server redirected instead of returning the account. " +
-                                "Do not re-pay; contact support with this email.",
-                            // Do NOT say "check wallet balance" here — the wallet did its job and paid.
-                            // That hint contradicts the client's own "do not retry it" guidance.
-                            _ => "The activation fee was paid but the account did not activate — the payment may still be in " +
-                                 "flight, or the wallet settled it without returning a preimage (L402 needs one to prove " +
-                                 "payment). Check the payment status with your wallet provider; do not re-pay."
-                        }
-                    }, new JsonSerializerOptions { WriteIndented = true }));
-                }
-
-                // Genuinely unpaid — the client bailed before spending anything (no wallet,
-                // budget refusal, unparseable challenge). Here a retry after fixing the wallet
-                // or config is the correct advice, and costs nothing.
-                return redactor.Redact(JsonSerializer.Serialize(new
-                {
-                    success = false,
-                    error = scrubbedError,
-                    statusCode = fetch.StatusCode,
-                    activation = new
-                    {
-                        paid = false,
-                        amountSats = 0
-                    },
-                    hint = fetch.StatusCode switch
-                    {
-                        402 => "The L402 activation challenge could not be completed and no payment was made. Check wallet " +
-                               "balance and configuration.",
-                        // No HTTP status: a transport or wallet error, not a server refusal. A
-                        // wallet that timed out may still settle, so never say "no payment was made".
-                        0 => FirstPartyPaymentGate.TransportErrorHint,
-                        _ => "The signup endpoint returned an error before any payment was made. The email may already have " +
-                             "an account, or the service is unavailable."
-                    }
-                }));
-            }
-
-            // Parse the account payload the server returned after payment.
-            JsonElement account;
-            try
-            {
-                using var doc = JsonDocument.Parse(fetch.Content ?? "");
-                account = doc.RootElement.Clone();
-            }
-            catch
-            {
-                // The fee was paid (fetch.Success implies the paid retry landed) — the
-                // paid marker + receipt signal must survive even a garbled response body.
                 return JsonSerializer.Serialize(new
                 {
                     success = false,
-                    error = "Account activation paid but the server response was not valid JSON.",
-                    receipt_written = fetch.PaidAmountSats > 0 ? (bool?)(receiptScope.ReceiptWritten ?? false) : null,
-                    activation = new { paid = fetch.PaidAmountSats > 0, amountSats = fetch.PaidAmountSats }
+                    error = "The signup client is not available on this server. Nothing was sent or paid."
                 });
             }
 
-            var apiKey = FirstPartyPaymentGate.GetString(account,"apiKey");
-            if (string.IsNullOrEmpty(apiKey))
+            var configPath = options.ConfigPath ?? configService?.ConfigFilePath ?? DefaultConfigPath();
+            var apiUrl = SignupState.NormalizeApiUrl(FirstPartyOrigin.ResolveApiBaseUrl());
+            var stateDir = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(configPath))!, "signup");
+            ctx = new Ctx
             {
-                // Contract keyNotReturned: paid, the server says the account exists, no key came
-                // back. Never a success, and never a hint that running the tool again helps.
-                redactor.RegisterSensitive(fetch.Content);
-                return Finish(redactor, KeyNotReturnedResult(account, email, fetch, receiptScope));
-            }
-
-            // Self-bootstrapping payoff: store the key (never returned) where the API-key-gated
-            // producer/ASA tools find it. The one key-location rule shared with sell_url: the
-            // config slot when it is empty or already this key, else account-<merchantId>.key
-            // beside it. Another account's key is never overwritten.
-            redactor.Add(apiKey);
-            redactor.RegisterSensitive(fetch.Content);
-            // The API sends merchantId as a JSON number; a string is accepted too. The result
-            // carries the server's value as sent; the key file name uses its text.
-            JsonNode? merchantId = null;
-            string? merchantIdText = null;
-            if (account.ValueKind == JsonValueKind.Object && account.TryGetProperty("merchantId", out var idElement))
-            {
-                if (idElement.ValueKind == JsonValueKind.String)
-                {
-                    merchantIdText = idElement.GetString();
-                    merchantId = merchantIdText;
-                }
-                else if (idElement.ValueKind == JsonValueKind.Number)
-                {
-                    merchantIdText = idElement.GetRawText();
-                    merchantId = JsonNode.Parse(merchantIdText);
-                }
-            }
-            var accountEmail = FirstPartyPaymentGate.GetString(account, "email") ?? email;
-            var dashboardUrl = FirstPartyPaymentGate.GetString(account, "dashboardUrl");
-            var environmentKey = CredentialEnvironment.Get(CredentialEnvironment.ApiKey);
-            var keyFile = MerchantKeyStore.AccountKeyFile(configPath, merchantIdText);
-            var plan = MerchantKeyStore.Plan(configPath, keyFile, apiKey, environmentKey);
-            var stored = MerchantKeyStore.Store(plan, configPath, keyFile, apiKey, environmentKey);
-
-            var receiptWritten = fetch.PaidAmountSats > 0 ? (bool?)(receiptScope.ReceiptWritten ?? false) : null;
-            var activation = new JsonObject
-            {
-                ["paid"] = fetch.PaidAmountSats > 0,
-                ["amountSats"] = fetch.PaidAmountSats,
+                Email = email,
+                NormalizedEmail = SignupState.NormalizeEmail(email),
+                ApiUrl = apiUrl,
+                SignupUrl = signupClient.SignupUrl,
+                ConfigPath = configPath,
+                StateDirectory = stateDir,
+                MaxSats = maxSats,
+                ConfirmationNonce = confirmationNonce,
+                Server = server,
+                L402Client = l402Client,
+                BudgetService = budgetService,
+                SignupClient = signupClient,
+                Ledger = operationLedger,
+                Options = options,
+                Redactor = redactor,
             };
-            var inConfig = stored.Written && stored.Location == MerchantKeyStore.LocationConfig;
-            var config = new JsonObject
+
+            // The cross-process signup lock (contract signupState.lock = claimLock), held for the
+            // whole call, so two server processes never pay or replay one signup at once.
+            var statePath = Path.GetFullPath(Path.Combine(stateDir, SignupState.FileNameFor(apiUrl, ctx.NormalizedEmail)));
+            var processLock = (options.ProcessLocks ?? Locks).GetOrAdd(statePath, _ => new SemaphoreSlim(1, 1));
+            await processLock.WaitAsync(cancellationToken);
+            gate = processLock;
+            try
             {
-                ["written"] = inConfig,
-                ["path"] = Path.GetFullPath(configPath),
-                ["key"] = ConfigKey,
-            };
-            // Contract apiKeyStorage._nulls: the signup config block omits error when there is none.
-            // "Another key" wording only when the slot (or the environment) really holds one.
-            if (!inConfig)
+                fileLock = await ClaimLock.AcquireAsync(statePath, options.LockTimeout, cancellationToken);
+            }
+            catch (ConfigLockTimeoutException)
             {
-                config["error"] = !stored.Written
-                    ? "Not written: see apiKeyStorage.error."
-                    : stored.ConfigFallbackReason is { } why
-                        ? $"The config file could not be updated ({why}), so it was left as it was; the key was saved "
-                          + "to apiKeyStorage.path instead."
-                        : AnotherKeyConfigured;
+                return Finish(redactor, SignupBusy());
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return Finish(redactor, SignupLockFailed(ctx, ex));
             }
 
-            if (!stored.Written)
+            return Finish(redactor, await RunLockedAsync(ctx, cancellationToken));
+        }
+        catch (Exception ex)
+        {
+            // Whatever escaped, the saved state says whether money may have moved.
+            var safe = Scrub(ex.Message, 200, redactor);
+            var saved = ctx == null ? null : SignupState.Load(ctx.StateDirectory, ctx.ApiUrl, ctx.NormalizedEmail, out _);
+            if (ctx != null && saved?.Phase == SignupState.Paid)
+                return Finish(redactor, PaidRetryable(saved, ctx, "signup_failed", 0, null,
+                    $"create_lightning_enable_account stopped after the activation fee was paid: {safe}"));
+            if (ctx != null && saved?.Phase == SignupState.Paying)
+                return Finish(redactor, Unknown(saved, ctx, safe));
+            if (ctx != null && saved?.Phase == SignupState.Done)
+                return Finish(redactor, AlreadyActivated(saved, ctx));
+            // receipt_written: null = nothing was paid; true/false = a payment was observed.
+            return redactor.Redact(FirstPartyPaymentGate.ExceptionResult(
+                $"Error creating Lightning Enable account: {safe}",
+                ctx?.ReceiptScope,
+                $"this email ({email}) and the time of this call"));
+        }
+        finally
+        {
+            ctx?.ReceiptScope?.Dispose();
+            fileLock?.Dispose();
+            gate?.Release();
+        }
+    }
+
+    private static async Task<JsonObject> RunLockedAsync(Ctx ctx, CancellationToken ct)
+    {
+        // ── Resume: the saved state for this API URL and email decides. ─────────────────
+        var saved = SignupState.Load(ctx.StateDirectory, ctx.ApiUrl, ctx.NormalizedEmail, out var unreadable);
+        if (unreadable)
+            return StateUnreadable(ctx);
+        if (saved != null)
+        {
+            switch (saved.Phase)
             {
-                // Paid, account created, key nowhere on disk. Never suggest paying again: the
-                // account exists, and its key can be regenerated from the dashboard.
-                var dashboard = string.IsNullOrWhiteSpace(dashboardUrl)
-                    ? $"{FirstPartyOrigin.ResolveApiBaseUrl()}/dashboard"
-                    : dashboardUrl;
-                return Finish(redactor, new JsonObject
+                case SignupState.Done:
+                    return AlreadyActivated(saved, ctx);
+                case SignupState.Paid:
+                    if (PaidStateNotWritable(saved, ctx) is { } notWritable)
+                        return notWritable;
+                    return await RedeemAsync(saved, ctx, resumed: true, ct);
+                case SignupState.Paying:
+                    // The wallet may have been asked. Only the ledger can prove it was not (sell_url's rule).
+                    if (ctx.Ledger != null && !ProducerSellUrl.LedgerKnows(ctx.Ledger, saved.Invoice))
+                    {
+                        saved.Phase = SignupState.Challenge;
+                        saved.Save(allowDowngradeFromPaying: true);
+                        return await GateThenPayAsync(saved, ctx, ct);
+                    }
+                    return Unknown(saved, ctx, null);
+                default:
+                    if (!saved.IsExpired(ctx.Options.UtcNow()))
+                        return await GateThenPayAsync(saved, ctx, ct);
+                    saved.Delete(); // a challenge the wallet never saw, and expired: worth nothing
+                    break;
+            }
+        }
+
+        // ── Fresh: refusals before anything is requested or paid. ────────────────────────
+        if (Preflight(ctx) is { } refusal)
+            return refusal;
+        if (await Gate(ctx, ct) is { } blocked)
+            return blocked;
+
+        // ── The 402. ───────────────────────────────────────────────────────────────────
+        ClaimHttpResponse response;
+        try
+        {
+            response = await ctx.SignupClient.PostAsync(Body(ctx), null, ct);
+        }
+        catch (Exception ex) when ((ex is HttpRequestException or TaskCanceledException) && !ct.IsCancellationRequested)
+        {
+            // No answer to the first request: nothing was invoiced, nothing paid.
+            return new JsonObject
+            {
+                ["success"] = false,
+                ["error"] = "network_error",
+                ["stage"] = "signup_request",
+                ["message"] = Scrub($"Request failed: {ex.Message}", 200, ctx.Redactor),
+                ["statusCode"] = 0,
+                ["paid"] = false,
+                ["paidThisCall"] = false,
+                ["activation"] = new JsonObject { ["paid"] = false, ["amountSats"] = 0 },
+                // Contract firstRequestFailure: no 402 arrived, so nothing was invoiced.
+                ["hint"] = "The signup endpoint could not be reached, so nothing was requested or paid. Check the "
+                           + "network connection and LIGHTNING_ENABLE_API_URL, then call create_lightning_enable_account "
+                           + "again.",
+            };
+        }
+        ctx.Redactor.RegisterSensitive(response.Body);
+        if (response.Status == 402)
+        {
+            var challenge = ParseObject(response.Body);
+            var invoice = GetString(challenge?["invoice"]);
+            var macaroon = GetString(challenge?["macaroon"]);
+            if (string.IsNullOrEmpty(invoice) || string.IsNullOrEmpty(macaroon))
+                return UnpaidFailure(ctx, response, "The signup answered 402 without an invoice and macaroon.");
+
+            var invoiceSats = Bolt11Parser.ExtractAmountSats(invoice) ?? 0;
+            var state = new SignupState(ctx.StateDirectory, ctx.ApiUrl, ctx.NormalizedEmail)
+            {
+                PaymentHash = GetString(challenge!["paymentHash"]),
+                ExpiresAt = GetString(challenge["expiresAt"]) ?? challenge["expiresAt"]?.ToString(),
+                // The paid token's own deadline when the server states it; never derived from expiresAt.
+                TokenExpiresAt = TokenDeadline.Normalize(GetString(challenge["tokenExpiresAt"])),
+                PriceSats = invoiceSats > 0 ? invoiceSats : GetLong(challenge["priceSats"]),
+                Phase = SignupState.Challenge,
+                Invoice = invoice,
+                Macaroon = macaroon,
+                ChallengedAt = ctx.Options.UtcNow().UtcDateTime.ToString("O", CultureInfo.InvariantCulture),
+            };
+            state.Save(); // before paying: a crash from here on is recoverable
+            return await PayAsync(state, ctx, ct);
+        }
+
+        if (response.Status is >= 200 and < 300)
+        {
+            // Nothing was paid: the server answered without asking for the fee.
+            var account = ParseObject(response.Body);
+            var apiKey = GetString(account?["apiKey"]);
+            if (account == null || string.IsNullOrEmpty(apiKey))
+            {
+                // Contract keyNotReturned: with nothing paid this is an ordinary error, no phase.
+                return new JsonObject
                 {
                     ["success"] = false,
-                    ["error"] = MerchantKeyNotSaved,
-                    ["stage"] = MerchantKeyNotSavedStage,
-                    ["paid"] = true,
-                    ["accountCreated"] = true,
-                    ["retryable"] = false,
-                    ["recovery"] = new JsonObject
-                    {
-                        ["method"] = "dashboard",
-                        ["dashboardUrl"] = dashboard,
-                        ["instructions"] =
-                            $"Sign in at {dashboard} with {accountEmail} (a sign-in link is emailed to that address), open "
-                            + "Settings, and regenerate the API key. A person then sets the new key as "
-                            + "LIGHTNING_ENABLE_API_KEY in the MCP server's environment (or lightningEnableApiKey in its "
-                            + "config file) and restarts the server. The activation is already paid and the account "
-                            + "exists: do not pay again, and do not call create_lightning_enable_account again for this email.",
-                    },
-                    ["receipt_written"] = receiptWritten,
-                    ["merchantId"] = merchantId?.DeepClone(),
-                    ["email"] = accountEmail,
-                    ["activation"] = activation,
-                    ["apiKeyStorage"] = MerchantKeyStore.ToJson(stored, includeReplacedRotatedKey: false),
-                    ["config"] = config,
-                    ["message"] = "Paid, and the Lightning Enable account was created, but the API key could not be "
-                                  + "saved on the machine running the MCP server, and it is not shown here. Do not pay "
-                                  + "again and do not run this tool again: recover the key from the dashboard as "
-                                  + "described in recovery.instructions.",
-                });
+                    ["error"] = "signup_no_key",
+                    ["stage"] = "signup_request",
+                    ["message"] = "The signup endpoint answered without an API key and without asking for the "
+                                  + "activation fee. Nothing was paid.",
+                    ["statusCode"] = response.Status,
+                    ["paid"] = false,
+                    ["paidThisCall"] = false,
+                    ["activation"] = new JsonObject { ["paid"] = false, ["amountSats"] = 0 },
+                };
             }
+            return StoreKey(null, account, apiKey, ctx, paidThisCall: false);
+        }
 
-            var note = KeyNote(stored);
-            return Finish(redactor, new JsonObject
+        return UnpaidFailure(ctx, response, null);
+    }
+
+    /// <summary>
+    /// Contract signupState.resultParity.paidStateStorage: a paid state is resumed in a
+    /// non-durable deployment, but not into a directory that cannot be written (the token is not
+    /// sent: the key it would issue could not be stored).
+    /// </summary>
+    private static JsonObject? PaidStateNotWritable(SignupState state, Ctx ctx)
+    {
+        var refusal = CredentialPreflight.CheckWritable(
+            Path.GetDirectoryName(Path.GetFullPath(ctx.ConfigPath))!, ctx.StateDirectory);
+        if (refusal == null) return null;
+        var result = CredentialPreflight.ToJson(refusal, action: null);
+        result["paid"] = true;
+        result["paidThisCall"] = false;
+        result["retryable"] = true;
+        result["message"] = $"The activation fee is already paid, but the MCP server cannot write to {refusal.Directory}, "
+                            + "so the paid token was not sent: the API key it would issue could not be stored. Do not "
+                            + "pay again. A person can fix that directory's permissions on the machine running the MCP "
+                            + "server; then call create_lightning_enable_account again with the same email promptly "
+                            + "(see recovery.retryDeadlineNote).";
+        result["recovery"] = RecoveryBlock(state, ctx);
+        return result;
+    }
+
+    /// <summary>A resumed challenge: the same refusals and approval as a fresh call, then the payment.</summary>
+    private static async Task<JsonObject> GateThenPayAsync(SignupState state, Ctx ctx, CancellationToken ct)
+    {
+        if (Preflight(ctx) is { } refusal)
+            return refusal;
+        if (await Gate(ctx, ct) is { } blocked)
+            return blocked;
+        return await PayAsync(state, ctx, ct);
+    }
+
+    private static async Task<JsonObject> PayAsync(SignupState state, Ctx ctx, CancellationToken ct)
+    {
+        state.Phase = SignupState.Paying;
+        state.Save(); // immediately before the wallet is asked
+        ctx.Options.CrashPoint?.Invoke("paying_saved");
+
+        // Ambient payment intent: the durable receipt is written at the wallet seam
+        // (ReceiptRecordingWalletService). The client reserves against the budget, pays, commits
+        // the spend and records the history entry, exactly once.
+        ctx.ReceiptScope ??= PaymentReceiptScope.Begin("l402", context: "l402_fastlane_signup", policy: ctx.Policy);
+        string token;
+        try
+        {
+            ctx.WalletAsked = true;
+            token = await ctx.L402Client.PayChallengeAsync(state.Macaroon, state.Invoice!, ctx.MaxSats, ct);
+        }
+        catch (Exception ex)
+        {
+            var detail = Scrub(ex.Message, 300, ctx.Redactor);
+            // Money left the wallet (or is in flight) without a proof: the wallet seam wrote a receipt.
+            if (ctx.ReceiptScope.ReceiptWritten != null)
+                return PaymentUnproven(state, ctx, detail);
+            // Anything not provably refused before the wallet is ambiguous: keep 'paying'.
+            if (!IsKnownPreWalletRefusal(ex) || ProducerSellUrl.LedgerKnows(ctx.Ledger, state.Invoice))
+                return Unknown(state, ctx, detail);
+
+            state.Phase = SignupState.Challenge;
+            state.Save(allowDowngradeFromPaying: true);
+            return new JsonObject
+            {
+                ["success"] = false,
+                ["error"] = "payment_refused",
+                ["stage"] = "payment",
+                ["message"] = detail,
+                ["statusCode"] = 402,
+                ["paid"] = false,
+                ["paidThisCall"] = false,
+                ["activation"] = new JsonObject { ["paid"] = false, ["amountSats"] = 0 },
+                ["hint"] = "The L402 activation challenge could not be completed and no payment was made. Check wallet "
+                           + "balance and configuration, then call create_lightning_enable_account again with the same "
+                           + "email: it reuses the saved challenge while it is valid.",
+            };
+        }
+
+        var prefix = state.Macaroon + ":";
+        state.Preimage = token.StartsWith(prefix, StringComparison.Ordinal)
+            ? token[prefix.Length..]
+            : token[(token.LastIndexOf(':') + 1)..];
+        state.Phase = SignupState.Paid;
+        state.Save(); // the preimage first, before the retry can fail
+        ctx.PaidThisCall = true;
+        ctx.Options.CrashPoint?.Invoke("paid_saved");
+        return await RedeemAsync(state, ctx, resumed: false, ct);
+    }
+
+    /// <summary>
+    /// The pay errors <see cref="IL402HttpClient.PayChallengeAsync"/> raises only BEFORE the
+    /// wallet is asked: no wallet, an amountless or invalid invoice, the maxSats ceiling, and the
+    /// budget reservation. Everything else may have reached the wallet.
+    /// </summary>
+    private static bool IsKnownPreWalletRefusal(Exception ex)
+    {
+        if (ex is not InvalidOperationException) return false;
+        var error = ex.Message;
+        return error.StartsWith("NWC wallet not configured", StringComparison.Ordinal)
+               || error.StartsWith("Invoice has no amount", StringComparison.Ordinal)
+               || error.StartsWith("Budget check failed:", StringComparison.Ordinal)
+               || (error.StartsWith("Invoice amount ", StringComparison.Ordinal)
+                   && error.Contains(" exceeds maximum ", StringComparison.Ordinal));
+    }
+
+    // ── The paid retry ────────────────────────────────────────────────────────────────
+
+    private static async Task<JsonObject> RedeemAsync(SignupState state, Ctx ctx, bool resumed, CancellationToken ct)
+    {
+        ctx.Redactor.Add(state.Macaroon);
+        ctx.Redactor.Add(state.Preimage);
+        ClaimHttpResponse response;
+        try
+        {
+            response = await ctx.SignupClient.PostAsync(Body(ctx), $"L402 {state.Macaroon}:{state.Preimage}", ct);
+        }
+        catch (Exception ex) when ((ex is HttpRequestException or TaskCanceledException) && !ct.IsCancellationRequested)
+        {
+            return PaidRetryable(state, ctx, "network_error", 0, null,
+                "The activation fee is paid, but the connection failed before the server's answer arrived.");
+        }
+
+        ctx.Redactor.RegisterSensitive(response.Body);
+        var body = ParseObject(response.Body);
+        if (response.Status is >= 200 and < 300)
+        {
+            if (body == null)
+            {
+                return new JsonObject
+                {
+                    ["success"] = false,
+                    ["error"] = "invalid_response",
+                    ["stage"] = "signup_retry",
+                    ["httpStatus"] = response.Status,
+                    ["message"] = "Account activation paid but the server response was not valid JSON. Do not pay "
+                                  + "again. Call create_lightning_enable_account again with the same email promptly (see "
+                                  + "recovery.retryDeadlineNote): it retries with the saved paid token and pays nothing.",
+                    ["paid"] = true,
+                    ["paidThisCall"] = ctx.PaidThisCall,
+                    ["retryable"] = true,
+                    ["receipt_written"] = ReceiptWritten(ctx),
+                    ["activation"] = Activation(state),
+                    ["recovery"] = RecoveryBlock(state, ctx),
+                };
+            }
+            var apiKey = GetString(body["apiKey"]);
+            if (string.IsNullOrEmpty(apiKey))
+                return KeyNotReturnedResult(body, state, ctx);
+            return StoreKey(state, body, apiKey, ctx, paidThisCall: ctx.PaidThisCall);
+        }
+
+        // Only a 409 whose code is merchant_exists finishes the signup (contract conflict409);
+        // any other 409 falls through to signup_refused and the state stays paid.
+        if (response.Status == 409 && string.Equals(GetString(body?["error"]), "merchant_exists", StringComparison.Ordinal))
+            return MerchantExists(state, ctx);
+        if (response.Status == 401)
+            return InvalidToken(state, ctx, resumed, body);
+        if (response.Status is >= 300 and < 400)
+        {
+            return new JsonObject
+            {
+                ["success"] = false,
+                ["error"] = "unexpected_redirect",
+                ["stage"] = "signup_retry",
+                ["httpStatus"] = response.Status,
+                ["paid"] = true,
+                ["paidThisCall"] = ctx.PaidThisCall,
+                ["retryable"] = false,
+                ["receipt_written"] = ReceiptWritten(ctx),
+                ["activation"] = Activation(state),
+                ["recovery"] = SupportRecovery(state, NeverAgain),
+                ["message"] = "The account activation was paid, but the server answered with a redirect instead of "
+                              + "returning the account. Do NOT pay again; contact support@lightningenable.com with the "
+                              + "payment hash in recovery.paymentHash.",
+            };
+        }
+        if (response.Status == 429 || response.Status >= 500)
+            // An HTTP answer that may pass: signup_incomplete (network_error is a transport failure).
+            return PaidRetryable(state, ctx, "signup_incomplete", response.Status, body,
+                "The activation fee is paid, but the server could not finish the signup right now.");
+
+        // Any other refusal of a paid token: final for this tool, never "pay again".
+        return new JsonObject
+        {
+            ["success"] = false,
+            ["error"] = "signup_refused",
+            ["stage"] = "signup_retry",
+            ["httpStatus"] = response.Status,
+            ["paid"] = true,
+            ["paidThisCall"] = ctx.PaidThisCall,
+            ["retryable"] = false,
+            ["detail"] = Detail(body, ctx),
+            ["receipt_written"] = ReceiptWritten(ctx),
+            ["activation"] = Activation(state),
+            ["recovery"] = SupportRecovery(state, NeverAgain),
+            ["message"] = "The activation fee was paid, but the server refused the signup. Do not pay again: contact "
+                          + "support@lightningenable.com with the payment hash in recovery.paymentHash.",
+        };
+    }
+
+    /// <summary>Stores the key (never returned), then marks the signup done.</summary>
+    private static JsonObject StoreKey(SignupState? state, JsonObject account, string apiKey, Ctx ctx, bool paidThisCall)
+    {
+        // Self-bootstrapping payoff: store the key where the API-key-gated producer/ASA tools
+        // find it. The one key-location rule shared with sell_url: the config slot when it is
+        // empty or already this key, else account-<merchantId>.key beside it. Another account's
+        // key is never overwritten.
+        ctx.Redactor.AddIssuedKey(apiKey);
+        // The API sends merchantId as a JSON number; a string is accepted too. The result carries
+        // the server's value as sent; the key file name uses its text.
+        var merchantIdNode = account["merchantId"];
+        var merchantIdText = merchantIdNode is JsonValue mv
+            ? mv.TryGetValue<string>(out var text) ? text : mv.ToJsonString()
+            : null;
+        var accountEmail = GetString(account["email"]) ?? ctx.Email;
+        var dashboardUrl = GetString(account["dashboardUrl"]);
+        var environmentKey = CredentialEnvironment.Get(CredentialEnvironment.ApiKey);
+        var keyFile = MerchantKeyStore.AccountKeyFile(ctx.ConfigPath, merchantIdText);
+
+        // Contract claimState.pending (signupState.fieldRules): the fingerprint is on disk before
+        // the key write, so a crash between the two still knows the key is this signup's.
+        if (state != null)
+        {
+            state.PendingKeySha256 = MerchantKeyStore.KeySha256(apiKey);
+            TrySave(state);
+        }
+        var plan = MerchantKeyStore.Plan(ctx.ConfigPath, keyFile, apiKey, environmentKey);
+        var stored = MerchantKeyStore.Store(plan, ctx.ConfigPath, keyFile, apiKey, environmentKey);
+        ctx.Options.CrashPoint?.Invoke("key_stored");
+
+        string? stateNote = null;
+        if (state != null)
+        {
+            if (stored.Written)
+            {
+                state.KeyLocation = stored.Location;
+                state.KeyPath = stored.Path;
+                state.KeySha256 = MerchantKeyStore.KeySha256(apiKey);
+                state.PendingKeySha256 = null;
+            }
+            try
+            {
+                state.MarkDone(ctx.Options.UtcNow());
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                stateNote = "The key is handled as described, but the saved signup state could not be marked finished. "
+                            + "Do not call create_lightning_enable_account again for this email unless the stored key is "
+                            + "lost: it would only retry the paid token.";
+            }
+        }
+
+        var receiptWritten = paidThisCall ? ReceiptWritten(ctx) : null;
+        var activation = state == null
+            ? new JsonObject { ["paid"] = false, ["amountSats"] = 0 }
+            : Activation(state);
+        var inConfig = stored.Written && stored.Location == MerchantKeyStore.LocationConfig;
+        var config = new JsonObject
+        {
+            ["written"] = inConfig,
+            ["path"] = Path.GetFullPath(ctx.ConfigPath),
+            ["key"] = ConfigKey,
+        };
+        // Contract apiKeyStorage._nulls: the signup config block omits error when there is none.
+        // "Another key" wording only when the slot (or the environment) really holds one.
+        if (!inConfig)
+        {
+            config["error"] = !stored.Written
+                ? "Not written: see apiKeyStorage.error."
+                : stored.ConfigFallbackReason is { } why
+                    ? $"The config file could not be updated ({why}), so it was left as it was; the key was saved "
+                      + "to apiKeyStorage.path instead."
+                    : AnotherKeyConfigured;
+        }
+
+        JsonObject result;
+        if (!stored.Written)
+        {
+            // Paid, account created, key nowhere on disk. Never suggest paying again: the account
+            // exists, and its key can be regenerated from the dashboard.
+            var dashboard = string.IsNullOrWhiteSpace(dashboardUrl) ? Dashboard() : dashboardUrl;
+            result = new JsonObject
+            {
+                ["success"] = false,
+                ["error"] = MerchantKeyNotSaved,
+                ["stage"] = MerchantKeyNotSavedStage,
+                ["paid"] = state != null,
+                ["paidThisCall"] = paidThisCall,
+                ["accountCreated"] = true,
+                ["retryable"] = false,
+                ["recovery"] = new JsonObject
+                {
+                    ["method"] = "dashboard",
+                    ["dashboardUrl"] = dashboard,
+                    ["paymentHash"] = state?.PaymentHash,
+                    ["instructions"] =
+                        $"Sign in at {dashboard} with {accountEmail} (a sign-in link is emailed to that address), open "
+                        + "Settings, and regenerate the API key. A person then sets the new key as "
+                        + "LIGHTNING_ENABLE_API_KEY in the MCP server's environment (or lightningEnableApiKey in its "
+                        + "config file) and restarts the server. The activation is already paid and the account "
+                        + "exists: do not pay again, and do not call create_lightning_enable_account again for this email.",
+                },
+                ["receipt_written"] = receiptWritten,
+                ["merchantId"] = merchantIdNode?.DeepClone(),
+                ["email"] = accountEmail,
+                ["activation"] = activation,
+                ["apiKeyStorage"] = MerchantKeyStore.ToJson(stored, includeReplacedRotatedKey: false),
+                ["config"] = config,
+                ["message"] = "Paid, and the Lightning Enable account was created, but the API key could not be "
+                              + "saved on the machine running the MCP server, and it is not shown here. Do not pay "
+                              + "again and do not run this tool again: recover the key from the dashboard as "
+                              + "described in recovery.instructions.",
+            };
+        }
+        else
+        {
+            result = new JsonObject
             {
                 ["success"] = true,
                 // Top level for consistency with every other payment tool's result shape.
                 ["receipt_written"] = receiptWritten,
-                ["merchantId"] = merchantId?.DeepClone(),
+                ["paidThisCall"] = paidThisCall,
+                ["merchantId"] = merchantIdNode?.DeepClone(),
                 ["email"] = accountEmail,
-                ["planTier"] = FirstPartyPaymentGate.GetString(account, "planTier"),
-                ["subscriptionStatus"] = FirstPartyPaymentGate.GetString(account, "subscriptionStatus"),
-                ["trialEndsAt"] = FirstPartyPaymentGate.GetString(account, "trialEndsAt"),
+                ["planTier"] = GetString(account["planTier"]),
+                ["subscriptionStatus"] = GetString(account["subscriptionStatus"]),
+                ["trialEndsAt"] = GetString(account["trialEndsAt"]),
                 ["dashboardUrl"] = dashboardUrl,
                 ["activation"] = activation,
                 ["apiKeyStorage"] = MerchantKeyStore.ToJson(stored, includeReplacedRotatedKey: false),
                 ["config"] = config,
-                ["apiKeyNote"] = note,
+                ["apiKeyNote"] = KeyNote(stored),
                 ["message"] = "Lightning Enable account activated. "
                               + (stored.Location == MerchantKeyStore.LocationKeyFile
                                   ? stored.ConfigFallbackReason != null
@@ -409,29 +653,535 @@ public static class CreateAccountTool
                                       : "This server keeps using the key it already has; the new account's key is stored "
                                         + "separately (see apiKeyNote)."
                                   : stored.Active
-                                  ? "Restart the MCP server to unlock the producer and agent-marketplace tools "
-                                    + "(l402_producer and agent-to-agent commerce tools). After the restart, l402_producer "
-                                    + "action=configure_receive points payouts at your own wallet, and action=status shows "
-                                    + "what is still missing."
-                                  : "The new key is saved but not active; see apiKeyNote."),
-            });
+                                      ? "Restart the MCP server to unlock the producer and agent-marketplace tools "
+                                        + "(l402_producer and agent-to-agent commerce tools). After the restart, l402_producer "
+                                        + "action=configure_receive points payouts at your own wallet, and action=status shows "
+                                        + "what is still missing."
+                                      : "The new key is saved but not active; see apiKeyNote."),
+            };
         }
-        catch (Exception ex)
+        if (stateNote != null) result["stateNote"] = stateNote;
+        return result;
+    }
+
+    // ── Gate, preflight, body ─────────────────────────────────────────────────────────
+
+    private static JsonObject? Preflight(Ctx ctx)
+    {
+        // Refuse before anything is paid when a new key could not be stored durably
+        // (shared/credential-boundary.json "preflight"): after payment, a key that cannot be
+        // saved means a dashboard recovery.
+        var refusal = CredentialPreflight.Check(
+            CredentialEnvironment.Get, Path.GetDirectoryName(Path.GetFullPath(ctx.ConfigPath))!, ctx.StateDirectory);
+        return refusal == null ? null : NotPaid(CredentialPreflight.ToJson(refusal, action: null));
+    }
+
+    /// <summary>resultParity: a refusal before the wallet is asked says paidThisCall false.</summary>
+    private static JsonObject NotPaid(JsonObject refusal)
+    {
+        refusal["paidThisCall"] = false;
+        return refusal;
+    }
+
+    /// <summary>
+    /// Budget gating BEFORE payment (mirrors pay_l402_challenge / settle_agent_service). The gate
+    /// is on maxSats (the ceiling) because the exact fee is known only from the 402; the
+    /// confirmation is bound to maxSats, this tool, and the signup URL, so a code cannot be
+    /// redirected or reused.
+    /// </summary>
+    private static async Task<JsonObject?> Gate(Ctx ctx, CancellationToken ct)
+    {
+        var email = ctx.Email;
+        var maxSats = ctx.MaxSats;
+        var (blocked, activationPolicy) = await FirstPartyPaymentGate.CheckAsync(
+            new FirstPartyPaymentGateOptions
+            {
+                ToolName = ToolName,
+                Destination = ctx.SignupUrl,
+                MaxSats = maxSats,
+                Label = "Account activation",
+                Noun = "activation",
+                ConfirmationTitle = "ACCOUNT ACTIVATION CONFIRMATION REQUIRED",
+                ConfirmationDescription = $"activation for {email}",
+                ConfirmationSummary = approval =>
+                    $"{ToolName} — {approval.AmountUsd:C} ({maxSats:N0} sats), email {email}",
+                HowToConfirm = "Ask the human operator for the confirmation code shown in the server console, then call " +
+                               "create_lightning_enable_account(email=\"...\", confirmationNonce=\"<code-from-human>\").",
+                ElicitationMessage = approval =>
+                    "Lightning Enable Account Activation\n\n" +
+                    $"Email: {email}\n" +
+                    $"Fee: up to {approval.AmountUsd:C} ({approval.AmountSats:N0} sats)\n\n" +
+                    "Authorize this activation payment?",
+                AutoApproveLogSuffix = $" for {email}"
+            },
+            ctx.ConfirmationNonce, ctx.Server, ctx.BudgetService, ct);
+        if (blocked != null)
+            return ParseObject(blocked) ?? new JsonObject { ["success"] = false, ["error"] = blocked };
+        ctx.Policy = activationPolicy;
+        return null;
+    }
+
+    private static string Body(Ctx ctx) => JsonSerializer.Serialize(new { email = ctx.Email });
+
+    /// <summary>A refusal of the first request: nothing was paid.</summary>
+    private static JsonObject UnpaidFailure(Ctx ctx, ClaimHttpResponse response, string? why)
+    {
+        // Contract redaction: the sensitive members of the server body are registered and dropped,
+        // the copy of it in the error is redacted string by string, and only then cut.
+        var fetch = L402FetchResult.Failed(ctx.SignupUrl, why ?? $"HTTP {response.Status}: {response.Body}",
+            response.Status, failureBody: response.Body);
+        return new JsonObject
         {
-            // Scrub credential-shaped tokens from the exception message before it
-            // reaches the model — never let a key/secret leak into an error string.
-            // receipt_written: null = nothing was paid; true/false = the activation fee
-            // moved (the client can throw after settlement) and the receipt did/didn't land —
-            // and then the result also carries activation.paid + a do-not-re-run warning.
-            return redactor.Redact(FirstPartyPaymentGate.ExceptionResult(
-                $"Error creating Lightning Enable account: {Scrub(ex.Message, 200, redactor)}",
-                receiptScope,
-                $"this email ({email}) and the time of this call"));
-        }
-        finally
+            ["success"] = false,
+            ["error"] = "signup_rejected",
+            ["stage"] = "signup_request",
+            ["message"] = ScrubServerText(SanitizedErrorText(fetch, ctx.Redactor), 200, ctx.Redactor),
+            ["statusCode"] = response.Status,
+            ["paid"] = false,
+            ["paidThisCall"] = false,
+            ["activation"] = new JsonObject { ["paid"] = false, ["amountSats"] = 0 },
+            ["hint"] = response.Status switch
+            {
+                402 => "The L402 activation challenge could not be completed and no payment was made. Check wallet "
+                       + "balance and configuration.",
+                _ => "The signup endpoint returned an error before any payment was made. The email may already have "
+                     + "an account, or the service is unavailable."
+            },
+        };
+    }
+
+    // ── Results ─────────────────────────────────────────────────────────────────────────
+
+    private const string NeverAgain =
+        " The activation is already paid: do not pay again, and do not start the signup over for this email.";
+
+    private static string DoNotPayAgain(Ctx ctx) =>
+        $"Do NOT pay again. Calling create_lightning_enable_account again for {ctx.Email} answers from the saved signup "
+        + "and never pays it twice; if the payment cannot be confirmed, contact support@lightningenable.com with the "
+        + "payment hash in recovery.paymentHash.";
+
+    private static string Dashboard() => $"{FirstPartyOrigin.ResolveApiBaseUrl()}/dashboard";
+
+    private static bool? ReceiptWritten(Ctx ctx) => ctx.PaidThisCall ? ctx.ReceiptScope?.ReceiptWritten ?? false : null;
+
+    private static JsonObject Activation(SignupState state) =>
+        new() { ["paid"] = true, ["amountSats"] = state.PriceSats };
+
+    private static string? Detail(JsonObject? body, Ctx ctx)
+    {
+        // The server's own words: its message, else its detail, else its error code.
+        var detail = GetString(body?["message"]) ?? GetString(body?["detail"]) ?? GetString(body?["error"]);
+        return string.IsNullOrEmpty(detail) ? null : ScrubServerText(detail, 300, ctx.Redactor);
+    }
+
+    /// <summary>When a call-again stops working: the TOKEN's expiry, never the invoice's.</summary>
+    internal static string RetryDeadlineNote(SignupState state) =>
+        $"The server accepts this signup's paid token {TokenDeadline.Window(state.TokenExpiresAt)}. Call "
+        + "create_lightning_enable_account again with the same email promptly. After that the server refuses the "
+        + "retry (invalid_l402_token): the payment is not lost and the account may already exist, but the API key can "
+        + "no longer be issued through this tool. Recovery is then the dashboard, signing in with this email and "
+        + "regenerating the API key, or support@lightningenable.com with the payment hash. Never pay again for this "
+        + "signup.";
+
+    private static JsonObject RecoveryBlock(SignupState state, Ctx ctx) => new()
+    {
+        ["paymentSpent"] = state.Preimage != null ? true : "unknown",
+        ["paymentHash"] = state.PaymentHash,
+        ["stateFile"] = state.FilePath,
+        ["tokenExpiresAt"] = TokenDeadline.Iso(state.TokenExpiresAt),
+        ["retryDeadlineNote"] = RetryDeadlineNote(state),
+        ["instructions"] = state.Preimage != null
+            ? "The activation fee is spent; do not pay again. The saved signup state lets this tool finish the signup "
+              + "without paying: do not open, edit or share it. To retry, call create_lightning_enable_account again "
+              + "with the same email promptly (see retryDeadlineNote); the tool skips the payment and retries with the "
+              + "paid token. If it keeps failing, contact support@lightningenable.com with the payment hash only."
+            : "No proof of payment was saved, and the wallet may have paid. Do not pay again; calling "
+              + "create_lightning_enable_account again with the same email answers from the saved file and never pays "
+              + "this signup again. Check the wallet's payment history for the payment hash, then contact "
+              + "support@lightningenable.com with the payment hash only. Keep the saved signup state: do not open, "
+              + "edit or share it.",
+    };
+
+    private static JsonObject DashboardRecovery(SignupState state, string never) => new()
+    {
+        ["method"] = "dashboard",
+        ["dashboardUrl"] = Dashboard(),
+        ["paymentHash"] = state.PaymentHash,
+        ["instructions"] =
+            $"Sign in at {Dashboard()} with {state.Email} (a sign-in link is emailed to that address), open Settings, "
+            + "and regenerate the API key. A person then sets the new key as LIGHTNING_ENABLE_API_KEY in the MCP "
+            + "server's environment (or lightningEnableApiKey in its config file) and restarts the server. If no "
+            + $"account exists for that email, write to support@lightningenable.com with the payment hash {state.PaymentHash}."
+            + never,
+    };
+
+    private static JsonObject SupportRecovery(SignupState state, string never) => new()
+    {
+        ["method"] = "support",
+        ["paymentHash"] = state.PaymentHash,
+        ["instructions"] = $"Write to support@lightningenable.com with the payment hash {state.PaymentHash} and this "
+                           + "email (never the saved state file's contents)." + never,
+    };
+
+    /// <summary>Contract signupState.lock: another call holds the lock; this one did nothing.</summary>
+    private static JsonObject SignupBusy() => new()
+    {
+        ["success"] = false,
+        ["stage"] = "signup_lock",
+        ["error"] = "signup_busy",
+        ["message"] = "Another create_lightning_enable_account call for this email is still running (in this or another "
+                      + "MCP server process on this machine), so this call did nothing: it requested and paid nothing. "
+                      + "Whether the activation is paid is up to that other call. Wait for it to finish, then call again "
+                      + "with the same email: it answers from the saved signup and never pays it twice. A lock left by a "
+                      + "stopped process expires after ten minutes.",
+        ["retryable"] = true,
+        ["paid"] = "unknown",
+        ["paidThisCall"] = false,
+    };
+
+    /// <summary>
+    /// The lock file cannot be created at all (contract claimLock / claimLockFailed): the saved
+    /// state decides. Done: the already-activated answer. No saved state: the preflight refusal or
+    /// <c>storage_not_writable</c>. Otherwise <c>signup_lock_failed</c>, paid from the saved state.
+    /// </summary>
+    private static JsonObject SignupLockFailed(Ctx ctx, Exception error)
+    {
+        var reason = Scrub(error.Message, 300, ctx.Redactor);
+        var saved = SignupState.Load(ctx.StateDirectory, ctx.ApiUrl, ctx.NormalizedEmail, out var unreadable);
+        if (saved?.Phase == SignupState.Done)
+            return AlreadyActivated(saved, ctx);
+        if (saved == null && !unreadable)
         {
-            receiptScope?.Dispose();
+            if (Preflight(ctx) is { } refusal) return refusal;
+            var directory = Path.GetFullPath(ctx.StateDirectory);
+            return NotPaid(CredentialPreflight.ToJson(new PreflightRefusal(CredentialPreflight.NotWritable,
+                $"The MCP server cannot create the signup's lock file in {directory} ({reason}), so a new signup could "
+                + "not be tracked safely. Nothing was paid or requested. A person can fix that directory on the machine "
+                + "running the MCP server, then call again.", directory), action: null));
         }
+
+        JsonNode paid = saved?.Phase switch
+        {
+            SignupState.Paid => true,
+            SignupState.Challenge => false,
+            _ => "unknown",
+        };
+        var result = new JsonObject
+        {
+            ["success"] = false,
+            ["stage"] = "signup_lock",
+            ["error"] = "signup_lock_failed",
+            ["retryable"] = true,
+            ["paid"] = paid,
+            ["paidThisCall"] = false,
+            ["detail"] = reason,
+            ["message"] = "The signup's lock file could not be created, so this call requested and paid nothing. "
+                          + (saved?.Phase == SignupState.Paid
+                              ? "The activation is paid; do not pay again. Make the directory writable, then call "
+                                + "create_lightning_enable_account again with the same email promptly (see "
+                                + "recovery.retryDeadlineNote)."
+                              : saved?.Phase == SignupState.Challenge
+                                  ? "Make the directory writable, then call create_lightning_enable_account again with "
+                                    + "the same email."
+                                  : "The activation payment may have been made; do not pay again. Make the directory "
+                                    + "writable, then call create_lightning_enable_account again with the same email: it "
+                                    + "answers from the saved signup."),
+        };
+        if (saved?.Phase == SignupState.Paid) result["recovery"] = RecoveryBlock(saved, ctx);
+        return result;
+    }
+
+    private static JsonObject StateUnreadable(Ctx ctx) => new()
+    {
+        ["success"] = false,
+        ["stage"] = "signup_state",
+        ["error"] = "signup_state_unreadable",
+        ["retryable"] = false,
+        ["paid"] = "unknown",
+        ["paidThisCall"] = false,
+        ["stateFile"] = Path.GetFullPath(Path.Combine(ctx.StateDirectory,
+            SignupState.FileNameFor(ctx.ApiUrl, ctx.NormalizedEmail))),
+        ["message"] = "A saved signup state for this email exists but could not be read, so this call requested and "
+                      + "paid nothing: an earlier call may already have paid the activation fee. Do not pay again. "
+                      + "Check the wallet's payment history, then contact support@lightningenable.com with the payment "
+                      + "hash if a payment was made.",
+    };
+
+    /// <summary>Contract signupState.phases.done: nothing requested, nothing paid.</summary>
+    private static JsonObject AlreadyActivated(SignupState s, Ctx ctx)
+    {
+        var storage = StoredKeyStorage(s, ctx);
+        var result = new JsonObject
+        {
+            ["success"] = storage.Written,
+            ["stage"] = "already_activated",
+            ["alreadyActivated"] = true,
+            ["paid"] = true,
+            ["paidThisCall"] = false,
+            ["email"] = s.Email,
+            ["paymentHash"] = s.PaymentHash,
+            ["completedAt"] = s.CompletedAt,
+            ["apiKeyStorage"] = MerchantKeyStore.ToJson(storage, includeReplacedRotatedKey: false),
+            ["message"] = $"The signup for this email was already completed at {s.CompletedAt}. Nothing was paid again. "
+                          + (storage.Written
+                              ? $"The API key was stored in {storage.Path} on the machine running the MCP server; it is "
+                                + "not shown in this conversation."
+                              : "No API key was stored by this tool for it (the server answered that the account exists, "
+                                + "or no key came back); recover the key from the dashboard as described in "
+                                + "recovery.instructions."),
+        };
+        if (!storage.Written)
+        {
+            result["error"] = "already_activated";
+            result["recovery"] = DashboardRecovery(s, NeverAgain);
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// The <c>apiKeyStorage</c> of the key this signup stored (same rule as the claim's): written
+    /// when a key location is recorded; active when the server will use it.
+    /// </summary>
+    private static KeyStorage StoredKeyStorage(SignupState s, Ctx ctx)
+    {
+        var written = s.KeyPath != null && s.KeySha256 != null
+                      && (s.KeyLocation == MerchantKeyStore.LocationConfig || s.KeyLocation == MerchantKeyStore.LocationKeyFile);
+        var location = written ? s.KeyLocation! : MerchantKeyStore.LocationNone;
+        var environmentKey = CredentialEnvironment.UsableValue(CredentialEnvironment.Get(CredentialEnvironment.ApiKey));
+        var active = location switch
+        {
+            MerchantKeyStore.LocationConfig =>
+                MerchantKeyStore.KeySha256(MerchantKeyStore.ReadConfigKey(ctx.ConfigPath)) == s.KeySha256
+                && (environmentKey == null || MerchantKeyStore.KeySha256(environmentKey) == s.KeySha256),
+            MerchantKeyStore.LocationKeyFile => environmentKey != null
+                                                && MerchantKeyStore.KeySha256(environmentKey) == s.KeySha256,
+            _ => false,
+        };
+        return new KeyStorage(written, location, written ? s.KeyPath : null, active,
+            written ? null : "This tool stored no API key for this signup.");
+    }
+
+    /// <summary>Contract signupState.paidRetryAnswers 409: the account exists. Phase done.</summary>
+    private static JsonObject MerchantExists(SignupState state, Ctx ctx)
+    {
+        var result = new JsonObject
+        {
+            ["success"] = false,
+            ["error"] = "merchant_exists",
+            ["stage"] = "signup_retry",
+            ["httpStatus"] = 409,
+            ["paid"] = true,
+            ["paidThisCall"] = ctx.PaidThisCall,
+            ["retryable"] = false,
+            ["accountCreated"] = true,
+            ["receipt_written"] = ReceiptWritten(ctx),
+            ["activation"] = Activation(state),
+            ["recovery"] = DashboardRecovery(state, NeverAgain),
+            ["message"] = "A Lightning Enable account already exists for this email: an earlier request with this paid "
+                          + "token got through, or the email already had an account. The activation fee was paid. Do not "
+                          + "pay again. The API key is not shown here and this tool cannot re-issue it; recover it from "
+                          + "the dashboard as described in recovery.instructions.",
+            ["warning"] = "Do NOT pay again. Do NOT re-run this tool for this email.",
+        };
+        try
+        {
+            state.MarkDone(ctx.Options.UtcNow());
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            result["stateNote"] = "The saved signup state could not be marked finished; a later call retries the paid "
+                                  + "token and never pays again.";
+        }
+        return result;
+    }
+
+    /// <summary>Contract signupState.paidRetryAnswers 401: the paid token is refused. State stays paid.</summary>
+    private static JsonObject InvalidToken(SignupState state, Ctx ctx, bool resumed, JsonObject? body) => new()
+    {
+        ["success"] = false,
+        ["error"] = "invalid_l402_token",
+        ["stage"] = "signup_retry",
+        ["httpStatus"] = 401,
+        ["paid"] = true,
+        ["paidThisCall"] = ctx.PaidThisCall,
+        ["retryable"] = false,
+        ["detail"] = Detail(body, ctx),
+        ["receipt_written"] = ReceiptWritten(ctx),
+        ["activation"] = Activation(state),
+        // An earlier call may have got its retry through (the account may exist): the dashboard.
+        // A refusal of the first retry right after paying: the account was not created, support.
+        ["recovery"] = resumed ? DashboardRecovery(state, NeverAgain) : SupportRecovery(state, NeverAgain),
+        ["message"] = "The activation fee was paid, but the server no longer accepts the paid token, so this tool cannot "
+                      + "finish the signup. Do not pay again. Recover as described in recovery.instructions.",
+    };
+
+    /// <summary>Paid, the retry failed for a reason that may pass (5xx, 429, network). State stays paid.</summary>
+    private static JsonObject PaidRetryable(SignupState state, Ctx ctx, string code, int status, JsonObject? body,
+        string lead)
+    {
+        var result = new JsonObject
+        {
+            ["success"] = false,
+            ["error"] = code,
+            ["stage"] = "signup_retry",
+            ["paid"] = true,
+            ["paidThisCall"] = ctx.PaidThisCall,
+            ["retryable"] = true,
+        };
+        if (status > 0) result["httpStatus"] = status;
+        if (Detail(body, ctx) is { } detail) result["detail"] = detail;
+        result["receipt_written"] = ReceiptWritten(ctx);
+        result["activation"] = Activation(state);
+        result["recovery"] = RecoveryBlock(state, ctx);
+        result["message"] = lead + " Do not pay again. Call create_lightning_enable_account again with the same email "
+                            + "promptly (see recovery.retryDeadlineNote): it retries with the saved paid token and pays "
+                            + "nothing.";
+        return result;
+    }
+
+    private static JsonObject Unknown(SignupState state, Ctx ctx, string? detail)
+    {
+        var result = new JsonObject
+        {
+            ["success"] = false,
+            ["error"] = "payment_state_unknown",
+            ["stage"] = "payment",
+            ["message"] = (ctx.WalletAsked
+                    ? "The activation payment may have been made: the attempt did not finish cleanly after the wallet "
+                      + "was asked. "
+                    : "The activation payment may have been made: an earlier call asked the wallet and did not finish "
+                      + "cleanly, and this call did not pay. ")
+                + "Do NOT pay again. Check the wallet's payment history for the payment hash, then contact "
+                + "support@lightningenable.com with it.",
+            ["retryable"] = false,
+            ["paid"] = "unknown",
+            // resultParity: 'unknown' only on the call that asked the wallet; false on every other call.
+            ["paidThisCall"] = ctx.WalletAsked ? "unknown" : false,
+            ["recovery"] = RecoveryBlock(state, ctx),
+            ["warning"] = DoNotPayAgain(ctx),
+        };
+        if (!string.IsNullOrEmpty(detail)) result["detail"] = detail;
+        return result;
+    }
+
+    private static JsonObject PaymentUnproven(SignupState state, Ctx ctx, string? detail)
+    {
+        var result = new JsonObject
+        {
+            ["success"] = false,
+            ["error"] = "payment_unproven",
+            ["stage"] = "payment",
+            ["message"] = "The activation payment left the wallet (or is in flight), but the wallet returned no proof of "
+                          + "payment, so the signup cannot be finished yet. Do NOT pay again.",
+            ["retryable"] = false,
+            ["paid"] = true,
+            ["paidThisCall"] = "unknown", // resultParity: asked the wallet, outcome not proven
+            ["receipt_written"] = ctx.ReceiptScope?.ReceiptWritten,
+            // The invoice's amount: what left the wallet, if anything did.
+            ["activation"] = Activation(state),
+            ["recovery"] = RecoveryBlock(state, ctx),
+            ["warning"] = DoNotPayAgain(ctx),
+        };
+        if (!string.IsNullOrEmpty(detail)) result["detail"] = detail;
+        return result;
+    }
+
+    /// <summary>Contract keyNotReturned for the signup: paid, account created, no key. Phase stays paid.</summary>
+    private static JsonObject KeyNotReturnedResult(JsonObject account, SignupState state, Ctx ctx)
+    {
+        var accountEmail = GetString(account["email"]) ?? ctx.Email;
+        var dashboardUrl = GetString(account["dashboardUrl"]);
+        var dashboard = string.IsNullOrWhiteSpace(dashboardUrl) ? Dashboard() : dashboardUrl;
+        const string never = " The activation is already paid and the account exists: do not pay again, and do not "
+                             + "call create_lightning_enable_account again for this email.";
+        return new JsonObject
+        {
+            ["success"] = false,
+            ["error"] = "api_key_not_returned",
+            ["stage"] = MerchantKeyNotSavedStage,
+            ["paid"] = true,
+            ["paidThisCall"] = ctx.PaidThisCall,
+            ["accountCreated"] = true,
+            ["retryable"] = false,
+            ["phase"] = SignupState.Paid,
+            ["recovery"] = new JsonObject
+            {
+                ["method"] = "dashboard",
+                ["dashboardUrl"] = dashboard,
+                ["paymentHash"] = state.PaymentHash,
+                ["instructions"] =
+                    $"Sign in at {dashboard} with {accountEmail} (a sign-in link is emailed to that address), open "
+                    + "Settings, and regenerate the API key. A person then sets the new key as LIGHTNING_ENABLE_API_KEY "
+                    + "in the MCP server's environment (or lightningEnableApiKey in its config file) and restarts the "
+                    + "server." + never,
+            },
+            ["receipt_written"] = ReceiptWritten(ctx),
+            ["email"] = accountEmail,
+            ["activation"] = Activation(state),
+            ["apiKeyStorage"] = MerchantKeyStore.ToJson(
+                new KeyStorage(false, MerchantKeyStore.LocationNone, null, false,
+                    "The server's answer carried no API key, so none was stored."), includeReplacedRotatedKey: false),
+            ["message"] = "Paid, and the server reports the Lightning Enable account as created, but its answer carried "
+                          + "no API key, so none could be stored. Recover the key from the dashboard as described in "
+                          + "recovery.instructions." + never,
+            ["warning"] = "Do NOT re-run this tool for this email: the activation fee was already paid.",
+        };
+    }
+
+    private static void TrySave(SignupState state)
+    {
+        try
+        {
+            state.Save();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            // The key write that follows does not depend on this note.
+        }
+    }
+
+    private static JsonObject? ParseObject(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try
+        {
+            return JsonNode.Parse(json) as JsonObject;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static string? GetString(JsonNode? node) =>
+        node is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+
+    private static long GetLong(JsonNode? node) =>
+        node is JsonValue v && v.TryGetValue<long>(out var n) ? n : 0;
+
+    private sealed class Ctx
+    {
+        public required string Email { get; init; }
+        public required string NormalizedEmail { get; init; }
+        public required string ApiUrl { get; init; }
+        public required string SignupUrl { get; init; }
+        public required string ConfigPath { get; init; }
+        public required string StateDirectory { get; init; }
+        public required int MaxSats { get; init; }
+        public string? ConfirmationNonce { get; init; }
+        public McpServer? Server { get; init; }
+        public required IL402HttpClient L402Client { get; init; }
+        public IBudgetService? BudgetService { get; init; }
+        public required ISignupClient SignupClient { get; init; }
+        public IOperationLedger? Ledger { get; init; }
+        public required SignupOptions Options { get; init; }
+        public required SecretRedactor Redactor { get; init; }
+        public string? Policy { get; set; }
+        public PaymentReceiptScope? ReceiptScope { get; set; }
+        public bool PaidThisCall { get; set; }
+
+        /// <summary>This call asked the wallet to pay (contract resultParity.paidThisCall).</summary>
+        public bool WalletAsked { get; set; }
     }
 
     // Credential-shaped token patterns to redact from model-visible error strings
@@ -456,6 +1206,18 @@ public static class CreateAccountTool
     /// credential-shaped tokens and anything shaped like a merchant key, THEN caps the length:
     /// truncating first could cut a key in two and leave a fragment no pattern recognises.
     /// </summary>
+    /// <summary>
+    /// <see cref="Scrub(string?, int, SecretRedactor?)"/> for free text copied from a server error,
+    /// plus the unanchored key-shape pass (contract <c>redaction.scope.serverDetailText</c>).
+    /// </summary>
+    internal static string ScrubServerText(string? message, int maxLen, SecretRedactor? redactor)
+    {
+        if (string.IsNullOrEmpty(message))
+            return string.Empty;
+        var text = redactor?.Redact(message) ?? message;
+        return Scrub(CredentialRedaction.ScrubGluedKeys(text), maxLen, redactor);
+    }
+
     internal static string Scrub(string? message, int maxLen, SecretRedactor? redactor)
     {
         if (string.IsNullOrEmpty(message))
@@ -523,65 +1285,6 @@ public static class CreateAccountTool
     private static readonly JsonSerializerOptions RelaxedJson =
         new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
-    /// <summary>SHA-256 of the preimage in an L402 token (<c>macaroon:preimage</c> or a bare preimage), or null.</summary>
-    private static string? PaymentHashOf(string? token)
-    {
-        var preimage = token?[(token.LastIndexOf(':') + 1)..].Trim();
-        if (preimage is not { Length: 64 } || !preimage.All(Uri.IsHexDigit)) return null;
-        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Convert.FromHexString(preimage))).ToLowerInvariant();
-    }
-
-    /// <summary>Contract <c>keyNotReturned</c> for the signup.</summary>
-    private static JsonObject KeyNotReturnedResult(JsonElement account, string email, L402FetchResult fetch,
-        PaymentReceiptScope receiptScope)
-    {
-        var accountEmail = FirstPartyPaymentGate.GetString(account, "email") ?? email;
-        var dashboardUrl = FirstPartyPaymentGate.GetString(account, "dashboardUrl");
-        var dashboard = string.IsNullOrWhiteSpace(dashboardUrl)
-            ? $"{FirstPartyOrigin.ResolveApiBaseUrl()}/dashboard"
-            : dashboardUrl;
-        // Contract keyNotReturned: paid is true only when this signup actually paid an amount.
-        var paid = fetch.PaidAmountSats > 0;
-        var never = paid
-            ? " The activation is already paid and the account exists: do not pay again, and do not call "
-              + "create_lightning_enable_account again for this email."
-            : " The account exists: do not call create_lightning_enable_account again for this email.";
-        return new JsonObject
-        {
-            ["success"] = false,
-            ["error"] = "api_key_not_returned",
-            ["stage"] = MerchantKeyNotSavedStage,
-            ["paid"] = paid,
-            ["accountCreated"] = true,
-            ["retryable"] = false,
-            ["phase"] = "paid",
-            ["recovery"] = new JsonObject
-            {
-                ["method"] = "dashboard",
-                ["dashboardUrl"] = dashboard,
-                ["paymentHash"] = PaymentHashOf(fetch.L402Token),
-                ["instructions"] =
-                    $"Sign in at {dashboard} with {accountEmail} (a sign-in link is emailed to that address), open "
-                    + "Settings, and regenerate the API key. A person then sets the new key as LIGHTNING_ENABLE_API_KEY "
-                    + "in the MCP server's environment (or lightningEnableApiKey in its config file) and restarts the "
-                    + "server." + never,
-            },
-            ["receipt_written"] = fetch.PaidAmountSats > 0 ? (bool?)(receiptScope.ReceiptWritten ?? false) : null,
-            ["email"] = accountEmail,
-            ["activation"] = new JsonObject { ["paid"] = paid, ["amountSats"] = fetch.PaidAmountSats },
-            ["apiKeyStorage"] = MerchantKeyStore.ToJson(
-                new KeyStorage(false, MerchantKeyStore.LocationNone, null, false,
-                    "The server's answer carried no API key, so none was stored."), includeReplacedRotatedKey: false),
-            ["message"] = (paid ? "Paid, and the" : "The")
-                          + " server reports the Lightning Enable account as created, but its answer carried "
-                          + "no API key, so none could be stored. Recover the key from the dashboard as described in "
-                          + "recovery.instructions." + never,
-            ["warning"] = paid
-                ? "Do NOT re-run this tool for this email: the activation fee was already paid."
-                : "Do NOT re-run this tool for this email: the account already exists.",
-        };
-    }
-
     /// <summary>Where the key is, said to a person; never the key, never "read the file" to an agent.</summary>
     private const string PersonOpensTheFile =
         "If a person needs the key itself, they open that file on the MCP server's machine themselves; do not read it "
@@ -615,4 +1318,24 @@ public static class CreateAccountTool
                + $"machine, sets {CredentialEnvironment.ApiKey} (or {ConfigKey} in the config file) to its contents, and "
                + "restarts the server. " + PersonOpensTheFile;
     }
+}
+
+/// <summary>Test seams for the signup; the defaults are production behaviour.</summary>
+internal sealed class SignupOptions
+{
+    public static readonly SignupOptions Default = new();
+
+    /// <summary>The config path (state and key files go beside it); null: the configured one.</summary>
+    public string? ConfigPath { get; init; }
+
+    public Func<DateTimeOffset> UtcNow { get; init; } = () => DateTimeOffset.UtcNow;
+
+    /// <summary>Called at named points ("paying_saved", "paid_saved", "key_stored"); a test throws to crash there.</summary>
+    public Action<string>? CrashPoint { get; init; }
+
+    /// <summary>Process-wide gates; a test passes its own so parallel tests never share one.</summary>
+    public System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim>? ProcessLocks { get; init; }
+
+    /// <summary>How long to wait for the cross-process lock; null: the claimLock default.</summary>
+    public TimeSpan? LockTimeout { get; init; }
 }

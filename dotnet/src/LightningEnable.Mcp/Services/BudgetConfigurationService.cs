@@ -55,6 +55,8 @@ public class BudgetConfigurationService : IBudgetConfigurationService
     private readonly string _configFilePath;
     private UserBudgetConfiguration _configuration;
     private bool _configFileExists;
+    private readonly Action<string> _warn = Console.Error.WriteLine;
+    private UserBudgetConfiguration? _lastGood;
 
     public BudgetConfigurationService()
     {
@@ -67,8 +69,9 @@ public class BudgetConfigurationService : IBudgetConfigurationService
     }
 
     // Test-only: an explicit config path, so a test never reads or writes the real home dir.
-    internal BudgetConfigurationService(string configFilePath)
+    internal BudgetConfigurationService(string configFilePath, Action<string>? warn = null)
     {
+        _warn = warn ?? Console.Error.WriteLine;
         _configFilePath = configFilePath;
         _configDirectory = Path.GetDirectoryName(configFilePath) ?? string.Empty;
 
@@ -81,7 +84,69 @@ public class BudgetConfigurationService : IBudgetConfigurationService
 
     public void Reload()
     {
-        _configuration = LoadConfiguration();
+        // Round 5: a reload that cannot produce a configuration keeps the LAST GOOD one whole
+        // (limits in sats and USD, tiers, first-payment approval, confirmation settings, the
+        // wallet section and the API key). The defaults would drop a sats budget (and with no
+        // price feed refuse every payment) or loosen a limit the operator set, so they apply
+        // only when nothing was ever loaded.
+        if (_lastGood is null)
+        {
+            _configuration = LoadConfiguration();
+            return;
+        }
+
+        // One read: what was parsed is what is used (no second read that could fail).
+        if (TryReadConfiguration(out var config, out var problem))
+        {
+            _configFileExists = true;
+            _configuration = Accept(config!);
+            return;
+        }
+
+        _warn($"[Lightning Enable] Warning: could not reload {_configFilePath} ({problem}); "
+              + "keeping the limits and settings loaded before. Fix the file; nothing was loosened.");
+    }
+
+    /// <summary>
+    /// Reads and validates the file without any fallback. <paramref name="problem"/> names
+    /// what went wrong (an exception type or "file not found"), never the file's contents.
+    /// </summary>
+    private bool TryReadConfiguration(out UserBudgetConfiguration? config, out string problem)
+    {
+        config = null;
+        problem = "";
+        try
+        {
+            if (!File.Exists(_configFilePath))
+            {
+                problem = "file not found";
+                return false;
+            }
+
+            config = JsonSerializer.Deserialize<UserBudgetConfiguration>(File.ReadAllText(_configFilePath), JsonOptions);
+            if (config is null)
+            {
+                problem = "the file holds no configuration object";
+                return false;
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            config = null;
+            problem = ex is JsonException ? "not valid JSON" : ex.GetType().Name;
+            return false;
+        }
+    }
+
+    private UserBudgetConfiguration Accept(UserBudgetConfiguration config)
+    {
+        ApplySatsLimitEnvOverrides(config);
+        ValidateConfiguration(config);
+        LogConfigLoaded(config);
+        _lastGood = config;
+        return config;
     }
 
     private UserBudgetConfiguration LoadConfiguration()
@@ -91,16 +156,13 @@ public class BudgetConfigurationService : IBudgetConfigurationService
             if (File.Exists(_configFilePath))
             {
                 _configFileExists = true;
-                var json = File.ReadAllText(_configFilePath);
-                var config = JsonSerializer.Deserialize<UserBudgetConfiguration>(json, JsonOptions);
-
-                if (config != null)
+                if (TryReadConfiguration(out var config, out var problem))
                 {
-                    ApplySatsLimitEnvOverrides(config);
-                    ValidateConfiguration(config);
-                    LogConfigLoaded(config);
-                    return config;
+                    return Accept(config!);
                 }
+
+                _warn($"[Lightning Enable] Warning: Could not load config from {_configFilePath} ({problem}).");
+                _warn("[Lightning Enable] Using default configuration.");
             }
             else
             {
@@ -110,8 +172,9 @@ public class BudgetConfigurationService : IBudgetConfigurationService
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"[Lightning Enable] Warning: Could not load config from {_configFilePath}: {ex.Message}");
-            Console.Error.WriteLine("[Lightning Enable] Using default configuration.");
+            // Never the exception message: a JSON error can quote the file's text.
+            _warn($"[Lightning Enable] Warning: Could not load config from {_configFilePath} ({ex.GetType().Name}).");
+            _warn("[Lightning Enable] Using default configuration.");
         }
 
         var fallback = CreateDefaultConfiguration();

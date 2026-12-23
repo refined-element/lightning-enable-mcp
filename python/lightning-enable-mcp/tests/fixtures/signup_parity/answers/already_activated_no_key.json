@@ -1,0 +1,26 @@
+{
+  "success": false,
+  "stage": "already_activated",
+  "alreadyActivated": true,
+  "paid": true,
+  "paidThisCall": false,
+  "email": "agent@example.test",
+  "paymentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "completedAt": "2026-12-23T04:25:33.7738762Z",
+  "apiKeyStorage": {
+    "written": false,
+    "location": "none",
+    "path": null,
+    "active": false,
+    "host": "mcp_server",
+    "error": "This tool stored no API key for this signup."
+  },
+  "message": "The signup for this email was already completed at 2026-12-23T04:25:33.7738762Z. Nothing was paid again. No API key was stored by this tool for it (the server answered that the account exists, or no key came back); recover the key from the dashboard as described in recovery.instructions.",
+  "error": "already_activated",
+  "recovery": {
+    "method": "dashboard",
+    "dashboardUrl": "https://api.lightningenable.com/dashboard",
+    "paymentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "instructions": "Sign in at https://api.lightningenable.com/dashboard with agent@example.test (a sign-in link is emailed to that address), open Settings, and regenerate the API key. A person then sets the new key as LIGHTNING_ENABLE_API_KEY in the MCP server's environment (or lightningEnableApiKey in its config file) and restarts the server. If no account exists for that email, write to support@lightningenable.com with the payment hash aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa. The activation is already paid: do not pay again, and do not start the signup over for this email."
+  }
+}

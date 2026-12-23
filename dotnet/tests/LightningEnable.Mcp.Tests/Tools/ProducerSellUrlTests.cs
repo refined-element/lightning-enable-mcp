@@ -17,7 +17,7 @@ namespace LightningEnable.Mcp.Tests.Tools;
 /// <para>Mirrors <c>python/lightning-enable-mcp/tests/test_producer_sell_url.py</c>; both
 /// read <c>shared/l402-producer-sell-url.json</c>.</para>
 /// </summary>
-public sealed class ProducerSellUrlTests : IDisposable
+public sealed partial class ProducerSellUrlTests : IDisposable
 {
     private const string TargetUrl = "https://api.example-weather.dev/v1";
     private const string Address = "alice@wallet.example.com";
@@ -516,8 +516,11 @@ public sealed class ProducerSellUrlTests : IDisposable
         result.GetProperty("accountCreated").GetBoolean().Should().BeTrue();
         result.GetProperty("retryable").GetBoolean().Should().BeFalse();
         var recovery = result.GetProperty(spec.GetProperty("recoveryField").GetString()!);
-        foreach (var field in spec.GetProperty("recoveryFields").EnumerateArray())
-            recovery.TryGetProperty(field.GetString()!, out _).Should().BeTrue(field.GetString());
+        // No recovery email in this claim: method support, so no dashboardUrl (contract: only when
+        // the method is dashboard), and no top-level paymentHash added by this result.
+        recovery.GetProperty("method").GetString().Should().Be("support");
+        recovery.EnumerateObject().Select(p => p.Name).Should().BeEquivalentTo("method", "paymentHash", "instructions");
+        result.TryGetProperty("paymentHash", out _).Should().BeFalse();
         recovery.GetProperty("paymentHash").GetString().Should().Be("2859e1e143bc0000");
         result.GetProperty("apiKeyStorage").GetProperty("location").GetString().Should().Be("none");
         raw.Should().NotContain("pay again,").And.NotContain("By hand");
@@ -531,13 +534,14 @@ public sealed class ProducerSellUrlTests : IDisposable
     [Fact]
     public async Task A4_AReplayWithoutAKey_AfterThisClaimAlreadyStoredOne_StillSucceeds()
     {
+        // Round 3, 3e (contract keylessReplayAfterStore): apiKeyStorage describes the stored key.
         SaveState(ProducerSellUrl.ClaimState.Paid, Preimage);
         var path = StateFiles().Single();
         var node = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
         File.WriteAllText(_configPath, "{\"lightningEnableApiKey\":\"" + FreshKey + "\"}");
-        node["storedKeyLocation"] = "config";
-        node["storedKeyPath"] = _configPath;
-        node["storedKeySha256"] = MerchantKeyStore.KeySha256(FreshKey);
+        node["keyLocation"] = "config";
+        node["keyPath"] = _configPath;
+        node["keySha256"] = MerchantKeyStore.KeySha256(FreshKey);
         File.WriteAllText(path, node.ToJsonString());
         _claim.Responses.Enqueue(new ClaimHttpResponse(200, ClaimedJson(replayed: true, apiKey: null)));
 
@@ -545,8 +549,15 @@ public sealed class ProducerSellUrlTests : IDisposable
         var result = Parse(raw);
 
         result.GetProperty("success").GetBoolean().Should().BeTrue(raw);
-        result.GetProperty("apiKeyNote").GetString().Should().Contain("without an API key");
+        var storage = result.GetProperty("apiKeyStorage");
+        storage.GetProperty("written").GetBoolean().Should().BeTrue();
+        storage.GetProperty("location").GetString().Should().Be("config");
+        storage.GetProperty("path").GetString().Should().Be(_configPath);
+        storage.GetProperty("active").GetBoolean().Should().BeTrue();
+        storage.GetProperty("error").ValueKind.Should().Be(JsonValueKind.Null);
+        result.GetProperty("apiKeyNote").GetString().Should().Contain("stored earlier");
         OnlyState()["phase"]!.GetValue<string>().Should().Be("redeemed");
+        AssertNoSecrets(raw);
     }
 
     // ── Key not saved: the claim stays open until the key is on disk ─────────────────
@@ -557,10 +568,10 @@ public sealed class ProducerSellUrlTests : IDisposable
     public async Task UnwritableKeyLocation_KeepsThePaidToken_AndARetryReplaysAndFinalizes()
     {
         // Both places the key can go are unwritable: config.json is malformed (never
-        // overwritten) and the per-claim key file path is occupied by a directory.
+        // overwritten) and every key-file write fails.
         File.WriteAllText(_configPath, "fixture-string-not-json {");
         var blocker = Path.Combine(_dir, "claim-claimed-weather-api.key");
-        Directory.CreateDirectory(blocker);
+        var blocked = CredentialBoundary.BlockKeyFiles();
         QueueQuoteAndChallenge();
         _claim.Responses.Enqueue(new ClaimHttpResponse(200, ClaimedJson()));
 
@@ -597,7 +608,7 @@ public sealed class ProducerSellUrlTests : IDisposable
 
         // The location becomes writable; the same arguments replay without paying, and the
         // server's rotated key is stored before the claim is finalized.
-        Directory.Delete(blocker);
+        blocked.Dispose();
         _claim.Responses.Enqueue(new ClaimHttpResponse(200,
             ClaimedJson(replayed: true, apiKey: RotatedKey, keyRotated: true)));
 
@@ -1744,7 +1755,7 @@ public sealed class ProducerSellUrlTests : IDisposable
     public async Task C3_KeyNotSaved_WithoutARecoveryContact_CarriesTheRecoveryWarning()
     {
         File.WriteAllText(_configPath, "fixture-string-not-json {");
-        Directory.CreateDirectory(Path.Combine(_dir, "claim-claimed-weather-api.key"));
+        using var blocked = CredentialBoundary.BlockKeyFiles();
         QueueQuoteAndChallenge();
         _claim.Responses.Enqueue(new ClaimHttpResponse(200, ClaimedJson()));
 

@@ -477,7 +477,7 @@ class TestKeyNotReturned:
         for field in ("error", "stage", "paid", "accountCreated", "retryable", "phase"):
             assert result[field] == spec[field], field
         assert sorted(result[spec["recoveryField"]]) == sorted(
-            f for f in spec["recoveryFields"] if f != "dashboardUrl"
+            f.split(" ")[0] for f in spec["recoveryFields"] if not f.startswith("dashboardUrl")
         ), "no recovery email: support, no dashboard link"
         assert "existing account" not in raw, "this call sent no API key"
         state = only_state(env)
@@ -498,7 +498,9 @@ class TestKeyNotReturned:
         assert result["error"] == "api_key_not_returned"
         recovery = result["recovery"]
         assert recovery["method"] == "dashboard"
-        assert sorted(recovery) == sorted(CONTRACT["keyNotReturned"]["recoveryFields"])
+        assert sorted(recovery) == sorted(
+            f.split(" ")[0] for f in CONTRACT["keyNotReturned"]["recoveryFields"]
+        )
 
     async def test_an_authenticated_claim_without_a_key_succeeds_with_location_none(self, env):
         env["client"].sends_api_key = True

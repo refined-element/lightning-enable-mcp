@@ -94,10 +94,27 @@ def _holds_key(path: Path, api_key: str) -> bool:
         return False
 
 
-def write_key_file(key_file: Path, api_key: str) -> Path:
+def _holds_fingerprint(path: Path, key_fingerprint: str) -> bool:
+    try:
+        return path.is_file() and fingerprint(
+            path.read_text(encoding="utf-8").strip()
+        ) == key_fingerprint
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def write_key_file(
+    key_file: Path,
+    api_key: str,
+    replace_fingerprint: Optional[str] = None,
+    replaced: Optional[list] = None,
+) -> Path:
     """Write ``api_key`` to ``key_file`` without ever replacing a file that holds a
     different key: such a name gets ``-<random>`` before ``.key`` instead
-    (``keyFiles.onDifferentExistingKey``). Returns the path written. Raises
+    (``keyFiles.onDifferentExistingKey``). The one exception (``keyFiles._rule``): when
+    ``replace_fingerprint`` is given and ``key_file`` still holds the key with that
+    fingerprint (this claim's own earlier key, which a rotation has killed), it is replaced
+    in place and the path is appended to ``replaced``. Returns the path written. Raises
     :class:`CredentialWriteError`."""
     target = Path(key_file)
     for _ in range(5):
@@ -106,6 +123,15 @@ def write_key_file(key_file: Path, api_key: str) -> Path:
             return target
         except CredentialFileExists:
             if _holds_key(target, api_key):
+                return target
+            if (
+                replace_fingerprint
+                and target == Path(key_file)
+                and _holds_fingerprint(target, replace_fingerprint)
+            ):
+                write_credential_file(target, api_key + "\n", replace=True)
+                if replaced is not None:
+                    replaced.append(target)
                 return target
             target = target.with_name(f"{Path(key_file).stem}-{_random_suffix()}.key")
     raise CredentialWriteError(f"could not find a free key file name beside {key_file}")
@@ -170,12 +196,16 @@ def store_api_key(
     location: str,
     may_replace: Optional[Callable[[str], bool]] = None,
     attempt_errors: Optional[list] = None,
+    replace_key_file_fingerprint: Optional[str] = None,
+    replaced_key_files: Optional[list] = None,
 ) -> dict:
     """Write the key where planned, falling back to the key file, and report truthfully.
 
     ``may_replace`` decides (under the config lock) whether a DIFFERENT key already in the
     slot may be replaced; without it a different key is never replaced. Scrubbed reasons for
-    each failed attempt are appended to ``attempt_errors`` when given."""
+    each failed attempt are appended to ``attempt_errors`` when given (``config: ...`` and
+    ``key file: ...``). ``replace_key_file_fingerprint`` lets the key file be replaced in
+    place when it still holds that key (see :func:`write_key_file`)."""
     from .create_account import _merge_api_key_into_config
 
     errors: list[str] = []
@@ -190,7 +220,12 @@ def store_api_key(
             )
         errors.append(f"config: {error}")
     try:
-        written_file = write_key_file(key_file, api_key)
+        if replace_key_file_fingerprint:
+            written_file = write_key_file(
+                key_file, api_key, replace_key_file_fingerprint, replaced_key_files
+            )
+        else:
+            written_file = write_key_file(key_file, api_key)
         if attempt_errors is not None:
             attempt_errors.extend(errors)
         return storage_result(
@@ -207,8 +242,25 @@ def store_api_key(
     return storage_result(False, LOCATION_NONE, None, False, sanitize_error("; ".join(errors), 400))
 
 
-def storage_note(storage: dict) -> str:
-    """Where the key is, in words: never the key, never "read the file"."""
+#: In a config error, the words that mean the slot really holds another account's key.
+_SLOT_TAKEN = "another account's API key"
+
+
+def config_error_from(attempt_errors: Optional[list]) -> Optional[str]:
+    """The reason the config slot was not written, from ``store_api_key``'s attempt list."""
+    for entry in attempt_errors or []:
+        if isinstance(entry, str) and entry.startswith("config: "):
+            return entry[len("config: "):]
+    return None
+
+
+def storage_note(storage: dict, config_error: Optional[str] = None) -> str:
+    """Where the key is, in words: never the key, never "read the file".
+
+    ``config_error`` is why the config slot could not be written when it was the planned
+    target (``configFallback``): the note then says so, never that another key is
+    configured. "Another API key is already configured" is said only when the slot (or the
+    environment) really holds a different key."""
     if not storage.get("written"):
         return (
             "The new API key could not be saved on the machine running the MCP server "
@@ -233,11 +285,20 @@ def storage_note(storage: dict) -> str:
             f"(readable only by its user), and is not shown here. It is active: {API_KEY_ENV} "
             "in the server's environment already holds the same key."
         )
+    use_it = (
+        f"To use it, a person opens that file and sets the value as {API_KEY_ENV} (or "
+        f"{CONFIG_KEY} in config.json) themselves."
+    )
+    if config_error and _SLOT_TAKEN not in config_error:
+        return (
+            f"The config file could not be updated ({config_error}), so the new key was saved "
+            f"separately on the machine running the MCP server, in {path} (readable only by "
+            f"its user), and is not shown here. It is not active. {use_it}"
+        )
     return (
         "Another API key is already configured on this MCP server, so the new key was saved "
         f"separately on the machine running the MCP server, in {path} (readable only by its "
-        "user), and is not shown here. It is not active. To use it, a person opens that file "
-        f"and sets the value as {API_KEY_ENV} (or {CONFIG_KEY} in config.json) themselves."
+        f"user), and is not shown here. It is not active. {use_it}"
     )
 
 

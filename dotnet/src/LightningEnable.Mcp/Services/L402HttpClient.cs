@@ -170,7 +170,7 @@ public class L402HttpClient : IL402HttpClient
                 return L402FetchResult.Succeeded(url, content, (int)response.StatusCode, contentType);
             }
 
-            return L402FetchResult.Failed(url, $"HTTP {(int)response.StatusCode}: {content}", (int)response.StatusCode);
+            return L402FetchResult.Failed(url, $"HTTP {(int)response.StatusCode}: {content}", (int)response.StatusCode, failureBody: content);
         }
         catch (HttpRequestException ex)
         {
@@ -604,7 +604,7 @@ public class L402HttpClient : IL402HttpClient
             return L402FetchResult.Succeeded(url, content, (int)retryResponse.StatusCode, contentType, amountSats.Value, authToken, protocol, paymentReceipt);
         }
 
-        return L402FetchResult.Failed(url, $"Request failed after payment: HTTP {(int)retryResponse.StatusCode}: {content}", (int)retryResponse.StatusCode, amountSats.Value, authToken, protocol);
+        return L402FetchResult.Failed(url, $"Request failed after payment: HTTP {(int)retryResponse.StatusCode}: {content}", (int)retryResponse.StatusCode, amountSats.Value, authToken, protocol, failureBody: content);
     }
 
     /// <summary>

@@ -534,6 +534,14 @@ public record L402FetchResult
     public string? ErrorMessage { get; init; }
 
     /// <summary>
+    /// The raw response body of a failed HTTP exchange (null when no response arrived). Kept so a
+    /// caller can parse it and redact its sensitive members before any part of
+    /// <see cref="ErrorMessage"/>, which embeds the same body, reaches a result
+    /// (shared/credential-boundary.json redaction rule 5). Never returned as content.
+    /// </summary>
+    public string? FailureBody { get; init; }
+
+    /// <summary>
     /// Amount paid in satoshis (0 if no payment was required).
     /// </summary>
     public long PaidAmountSats { get; init; }
@@ -604,12 +612,13 @@ public record L402FetchResult
     /// <summary>
     /// Creates a failed result.
     /// </summary>
-    public static L402FetchResult Failed(string url, string error, int statusCode = 0, long paidAmountSats = 0, string? l402Token = null, string? protocol = null) =>
+    public static L402FetchResult Failed(string url, string error, int statusCode = 0, long paidAmountSats = 0, string? l402Token = null, string? protocol = null, string? failureBody = null) =>
         new()
         {
             Success = false,
             Url = url,
             ErrorMessage = error,
+            FailureBody = failureBody,
             StatusCode = statusCode,
             PaidAmountSats = paidAmountSats,
             L402Token = l402Token,

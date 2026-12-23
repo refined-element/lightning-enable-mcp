@@ -229,7 +229,9 @@ class TestCreateAccountSignupFlow:
             config_path=str(tmp_path / "config.json"),
         ))
         assert result["success"] is False
-        assert "no apiKey" in result["error"]
+        # Paid and answered 2xx without a key: ``keyNotReturned`` in the shared contract.
+        assert result["error"] == "api_key_not_returned"
+        assert result["paid"] is True and result["retryable"] is False
 
     @pytest.mark.asyncio
     async def test_non_json_response_is_an_error(self, tmp_path):

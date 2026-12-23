@@ -29,6 +29,18 @@ internal static class CredentialBoundary
         }
     }
 
+    /// <summary>
+    /// Makes every key-file write fail (a full disk, as far as the writer can tell) until disposed.
+    /// A directory at the key file's name no longer blocks a write (contract keyFiles: the key
+    /// goes to a suffixed name), so tests that need "nowhere to store the key" use this.
+    /// </summary>
+    public static IDisposable BlockKeyFiles() =>
+        LightningEnable.Mcp.Services.CredentialFile.Inject(new LightningEnable.Mcp.Services.CredentialFile.Faults
+        {
+            WriteException = new IOException("fixture-string-disk-full"),
+            AppliesTo = path => path.EndsWith(".key", StringComparison.OrdinalIgnoreCase),
+        });
+
     /// <summary>Every property name anywhere in the document, nested objects and arrays included.</summary>
     public static IEnumerable<string> AllPropertyNames(JsonElement element)
     {

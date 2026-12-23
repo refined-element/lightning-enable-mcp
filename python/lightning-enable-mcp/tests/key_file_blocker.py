@@ -17,7 +17,7 @@ def block_key_files(monkeypatch) -> Callable[[], None]:
     """Patch key-file writes to fail; returns a function that undoes it."""
     real = keys.write_key_file
 
-    def blocked(key_file, api_key):
+    def blocked(key_file, api_key, *args, **kwargs):
         raise CredentialWriteError(f"cannot write {key_file}: blocked by the test")
 
     monkeypatch.setattr(keys, "write_key_file", blocked)

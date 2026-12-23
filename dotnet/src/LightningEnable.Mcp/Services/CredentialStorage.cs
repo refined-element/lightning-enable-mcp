@@ -102,7 +102,16 @@ internal static class CredentialFile
     }
 
     /// <summary>Writes <paramref name="contents"/> to <paramref name="path"/>, owner-only, atomically.</summary>
-    public static void Write(string path, string contents)
+    public static void Write(string path, string contents) => Write(path, contents, Prepare(path));
+
+    /// <summary>
+    /// The first half of <see cref="Write(string, string)"/>: creates the empty, owner-only temporary
+    /// file beside <paramref name="path"/> (on Windows restricting it runs icacls, tens of
+    /// milliseconds). Done before the config lock is taken so the lock is held only for the read,
+    /// the write and the rename. Hand the result to <see cref="Write(string, string, PreparedFile)"/>,
+    /// or dispose it to remove the file.
+    /// </summary>
+    public static PreparedFile Prepare(string path)
     {
         var target = Path.GetFullPath(path);
         var directory = Path.GetDirectoryName(target)!;
@@ -111,8 +120,38 @@ internal static class CredentialFile
         {
             EnsureDirectory(directory);
             temp = Path.Combine(directory, $".{Path.GetFileName(target)}.{Guid.NewGuid():N}.tmp");
+            CreateRestricted(temp, FaultsFor(target));
+            return new PreparedFile(temp);
+        }
+        catch (CredentialWriteException)
+        {
+            TryDelete(temp);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            TryDelete(temp);
+            throw new CredentialWriteException(ex.Message, ex);
+        }
+    }
+
+    /// <summary>An owner-only temporary file made by <see cref="Prepare"/>; removed on dispose unless used.</summary>
+    internal sealed class PreparedFile(string path) : IDisposable
+    {
+        private string? _path = path;
+        public string Take() => Interlocked.Exchange(ref _path, null) ?? throw new InvalidOperationException("already used");
+        public void Dispose() => TryDelete(Interlocked.Exchange(ref _path, null));
+    }
+
+    /// <summary>Writes <paramref name="contents"/> through a file made by <see cref="Prepare"/>.</summary>
+    public static void Write(string path, string contents, PreparedFile prepared)
+    {
+        var target = Path.GetFullPath(path);
+        string? temp = null;
+        try
+        {
+            temp = prepared.Take();
             var faults = FaultsFor(target);
-            CreateRestricted(temp, faults);
             WriteDurably(temp, contents, faults);
             MoveOver(temp, target);
             temp = null;
@@ -308,42 +347,84 @@ internal static class FileLock
         }
     }
 
+    /// <summary>
+    /// Blocking acquire (the config lock). A busy lock is polled every 1-2 ms: config writes hold
+    /// the lock for tens of milliseconds and a holder that writes again re-takes it within a
+    /// fraction of a millisecond of releasing it, so a waiter that sleeps 10-40 ms (on Windows the
+    /// default timer rounds every sleep up to about 15.6 ms) almost never sees the lock free and
+    /// can starve for seconds. While waiting on Windows the timer resolution is raised to 1 ms.
+    /// </summary>
     public static IDisposable Acquire(string lockPath, TimeSpan timeout, TimeSpan staleAfter, Func<string> busyMessage)
     {
         var attempt = new Attempt(lockPath, staleAfter);
+        if (attempt.TryOnce() is { } first) return first;
         var clock = Stopwatch.StartNew();
+        using var resolution = FineTimer.Begin();
         while (true)
         {
-            if (attempt.TryOnce() is { } handle) return handle;
-            var wait = NextWait(clock.Elapsed, timeout) ?? throw new ConfigLockTimeoutException(busyMessage());
+            var wait = NextWait(clock.Elapsed, timeout, FinePollMs) ?? throw new ConfigLockTimeoutException(busyMessage());
             Thread.Sleep(wait);
+            if (attempt.TryOnce() is { } handle) return handle;
         }
     }
 
-    public static async Task<IDisposable> AcquireAsync(string lockPath, TimeSpan timeout, TimeSpan staleAfter,
-        Func<string> busyMessage, CancellationToken cancellationToken)
+    private static readonly (int Min, int Max) FinePollMs = (1, 3);
+    private static readonly (int Min, int Max) CoarsePollMs = (10, 41);
+
+    /// <summary>Raises the Windows timer resolution to 1 ms for the lifetime of the handle (no-op elsewhere).</summary>
+    private static class FineTimer
     {
-        var attempt = new Attempt(lockPath, staleAfter);
+        [System.Runtime.InteropServices.DllImport("winmm.dll")]
+        private static extern uint timeBeginPeriod(uint period);
+
+        [System.Runtime.InteropServices.DllImport("winmm.dll")]
+        private static extern uint timeEndPeriod(uint period);
+
+        public static IDisposable? Begin()
+        {
+            if (!OperatingSystem.IsWindows()) return null;
+            try
+            {
+                return timeBeginPeriod(1) == 0 ? new Reset(() => timeEndPeriod(1)) : null;
+            }
+            catch
+            {
+                return null; // no winmm: the default timer only makes waits coarser
+            }
+        }
+    }
+
+    /// <param name="heartbeat">
+    /// When set, the holder refreshes the lock file's modification time this often while it holds
+    /// the lock (contract <c>claimLock.heartbeatSeconds</c>), so a live holder is never judged stale.
+    /// Refreshing stops on release, on the first failure (the file is gone or no longer this
+    /// holder's) and when <paramref name="cancellationToken"/> is cancelled.
+    /// </param>
+    public static async Task<IDisposable> AcquireAsync(string lockPath, TimeSpan timeout, TimeSpan staleAfter,
+        Func<string> busyMessage, CancellationToken cancellationToken, TimeSpan? heartbeat = null)
+    {
+        var attempt = new Attempt(lockPath, staleAfter, heartbeat, cancellationToken);
         var clock = Stopwatch.StartNew();
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (attempt.TryOnce() is { } handle) return handle;
-            var wait = NextWait(clock.Elapsed, timeout) ?? throw new ConfigLockTimeoutException(busyMessage());
+            var wait = NextWait(clock.Elapsed, timeout, CoarsePollMs) ?? throw new ConfigLockTimeoutException(busyMessage());
             await Task.Delay(wait, cancellationToken).ConfigureAwait(false);
         }
     }
 
-    /// <summary>The next sleep (10-40 ms, never past the deadline), or null when the deadline has passed.</summary>
-    private static TimeSpan? NextWait(TimeSpan elapsed, TimeSpan timeout)
+    /// <summary>The next sleep (jittered in <paramref name="poll"/>, never past the deadline), or null when the deadline has passed.</summary>
+    private static TimeSpan? NextWait(TimeSpan elapsed, TimeSpan timeout, (int Min, int Max) poll)
     {
         var remaining = timeout - elapsed;
         if (remaining <= TimeSpan.Zero) return null;
-        var jittered = TimeSpan.FromMilliseconds(Random.Shared.Next(10, 41));
+        var jittered = TimeSpan.FromMilliseconds(Random.Shared.Next(poll.Min, poll.Max));
         return jittered < remaining ? jittered : remaining;
     }
 
-    private sealed class Attempt(string lockPath, TimeSpan staleAfter)
+    private sealed class Attempt(string lockPath, TimeSpan staleAfter, TimeSpan? heartbeat = null,
+        CancellationToken heartbeatCancellation = default)
     {
         private readonly string _content =
             $"{{\"pid\":{Environment.ProcessId},\"token\":\"{Guid.NewGuid():N}\",\"createdAt\":\""
@@ -362,7 +443,8 @@ internal static class FileLock
                     var bytes = Encoding.UTF8.GetBytes(_content);
                     stream.Write(bytes, 0, bytes.Length);
                 }
-                return new Handle(lockPath, _content);
+                RemoveOldStaleFiles();
+                return new Handle(lockPath, _content, heartbeat, heartbeatCancellation);
             }
             catch (UnauthorizedAccessException) when (!File.Exists(lockPath))
             {
@@ -382,6 +464,29 @@ internal static class FileLock
                 _deniedSince = null;
                 TakeOverIfStale();
                 return null;
+            }
+        }
+
+        /// <summary>
+        /// Removes <c>{lock}.stale-*</c> files a takeover left behind (it could not delete them at
+        /// the time) once they are older than the stale limit. Best effort.
+        /// </summary>
+        private void RemoveOldStaleFiles()
+        {
+            try
+            {
+                var directory = Path.GetDirectoryName(lockPath)!;
+                foreach (var leftover in Directory.EnumerateFiles(directory, Path.GetFileName(lockPath) + ".stale-*"))
+                {
+                    if (IsStale(leftover, staleAfter))
+                    {
+                        try { File.Delete(leftover); } catch { /* next acquire tries again */ }
+                    }
+                }
+            }
+            catch
+            {
+                // Listing failed: nothing depends on the cleanup.
             }
         }
 
@@ -435,13 +540,66 @@ internal static class FileLock
         new($"cannot create the lock file in {directory}: {reason}. Nothing was changed. A person can fix that "
             + "directory's permissions on the machine running the MCP server.");
 
-    private sealed class Handle(string lockPath, string content) : IDisposable
+    private sealed class Handle : IDisposable
     {
+        private readonly string _lockPath;
+        private readonly string _content;
+        private readonly object _gate = new();
+        private Timer? _heartbeat;
+        private CancellationTokenRegistration _cancellation;
         private int _released;
+
+        public Handle(string lockPath, string content, TimeSpan? heartbeat, CancellationToken cancellation)
+        {
+            _lockPath = lockPath;
+            _content = content;
+            if (heartbeat is { } period && period > TimeSpan.Zero)
+            {
+                _heartbeat = new Timer(_ => Beat(), null, period, period);
+                _cancellation = cancellation.Register(StopHeartbeat);
+            }
+        }
+
+        /// <summary>Refreshes the lock file's modification time while it is still exactly ours.</summary>
+        private void Beat()
+        {
+            lock (_gate)
+            {
+                if (_heartbeat == null) return;
+                try
+                {
+                    if (!string.Equals(File.ReadAllText(_lockPath), _content, StringComparison.Ordinal))
+                    {
+                        StopHeartbeatLocked();
+                        return;
+                    }
+                    File.SetLastWriteTimeUtc(_lockPath, DateTime.UtcNow);
+                }
+                catch
+                {
+                    StopHeartbeatLocked(); // gone, unreadable or not ours: stop refreshing
+                }
+            }
+        }
+
+        private void StopHeartbeat()
+        {
+            lock (_gate) StopHeartbeatLocked();
+        }
+
+        private void StopHeartbeatLocked()
+        {
+            _heartbeat?.Dispose();
+            _heartbeat = null;
+        }
 
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _released, 1) != 0) return;
+            StopHeartbeat(); // waits for a refresh in progress, so none runs after the release
+            _cancellation.Dispose();
+            var lockPath = _lockPath;
+            var content = _content;
             try
             {
                 // Remove it only while it is still exactly ours: a lock taken over as stale is someone else's.
@@ -486,16 +644,22 @@ internal static class ClaimLock
     public static readonly TimeSpan AcquireTimeout = TimeSpan.FromSeconds(10);
     public static readonly TimeSpan StaleAfter = TimeSpan.FromSeconds(600);
 
+    /// <summary>Contract <c>claimLock.heartbeatSeconds</c>.</summary>
+    public static readonly TimeSpan Heartbeat = TimeSpan.FromSeconds(60);
+
     public static string LockPathFor(string statePath) => Path.GetFullPath(statePath) + ConfigFileLock.Suffix;
 
-    public static Task<IDisposable> AcquireAsync(string statePath, TimeSpan? timeout, CancellationToken cancellationToken)
+    /// <param name="staleAfter">Test seam; the contract's 600 seconds otherwise.</param>
+    /// <param name="heartbeat">Test seam; the contract's 60 seconds otherwise.</param>
+    public static Task<IDisposable> AcquireAsync(string statePath, TimeSpan? timeout, CancellationToken cancellationToken,
+        TimeSpan? staleAfter = null, TimeSpan? heartbeat = null)
     {
         var lockPath = LockPathFor(statePath);
         CredentialFile.EnsureDirectory(Path.GetDirectoryName(lockPath)!);
         var limit = timeout ?? AcquireTimeout;
-        return FileLock.AcquireAsync(lockPath, limit, StaleAfter, () =>
+        return FileLock.AcquireAsync(lockPath, limit, staleAfter ?? StaleAfter, () =>
             $"Another sell_url call is working on this claim right now (lock file {lockPath}); gave up waiting "
-            + $"after {limit.TotalSeconds:0.#} seconds.", cancellationToken);
+            + $"after {limit.TotalSeconds:0.#} seconds.", cancellationToken, heartbeat ?? Heartbeat);
     }
 }
 
@@ -511,7 +675,66 @@ internal static class CredentialRedaction
 
     public static bool IsSensitiveName(string name) => SensitiveName.IsMatch(name);
 
-    public static string ScrubKeys(string text) => MerchantKeyPattern.Replace(text, SecretRedactor.Marker);
+    /// <summary>
+    /// Spellings of a real-shape key that <see cref="MerchantKeyPattern"/> (the contract's pattern,
+    /// kept verbatim) misses, each bounded so that hex payment hashes, BOLT11 invoices, URLs and
+    /// proxy ids never match:
+    /// <list type="bullet">
+    /// <item>URL-encoded (<c>+</c> as <c>%2B</c>, <c>/</c> as <c>%2F</c>, <c>=</c> as <c>%3D</c>), 43 decoded characters then '=';</item>
+    /// <item>directly after a '/' (a URL path segment), which the contract's look-behind excludes;</item>
+    /// <item>the trailing '=' stripped: exactly 43 base64 characters, mixing upper case, lower case and
+    /// digits (hashes, invoices and proxy ids are lower case), not beside other token characters;</item>
+    /// <item>JSON-escaped inside serialized text (<c>+</c> as <c>\u002B</c>, <c>/</c> as <c>\/</c>,
+    /// <c>=</c> as <c>\u003D</c>), so a pass over a raw server body or a serialized result still matches.</item>
+    /// </list>
+    /// Still NOT caught: a key glued directly after a letter or digit (or before more base64
+    /// characters), because that text is indistinguishable from the tail of a longer base64 value.
+    /// </summary>
+    public static readonly System.Text.RegularExpressions.Regex[] SupplementaryKeyPatterns =
+    {
+        new(@"(?<![A-Za-z0-9+/])(?:[A-Za-z0-9+/]|%2[BbFf]){43}(?:=|%3[Dd])(?![A-Za-z0-9+/=]|%2[BbFf]|%3[Dd])",
+            System.Text.RegularExpressions.RegexOptions.Compiled),
+        new(@"(?<=/)[A-Za-z0-9+/]{43}=(?![A-Za-z0-9+/=])", System.Text.RegularExpressions.RegexOptions.Compiled),
+        new(@"(?<![A-Za-z0-9+/=_%-])(?=[A-Za-z0-9+/]{0,42}[A-Z])(?=[A-Za-z0-9+/]{0,42}[a-z])(?=[A-Za-z0-9+/]{0,42}[0-9])[A-Za-z0-9+/]{43}(?![A-Za-z0-9+/=_%-])",
+            System.Text.RegularExpressions.RegexOptions.Compiled),
+        new(@"(?<![A-Za-z0-9+/])(?:[A-Za-z0-9+/]|\\u002[BbFf]|\\/){43}(?:=|\\u003[Dd])(?![A-Za-z0-9+/=])",
+            System.Text.RegularExpressions.RegexOptions.Compiled),
+    };
+
+    public static string ScrubKeys(string text)
+    {
+        text = MerchantKeyPattern.Replace(text, SecretRedactor.Marker);
+        foreach (var pattern in SupplementaryKeyPatterns)
+            text = pattern.Replace(text, SecretRedactor.Marker);
+        return text;
+    }
+
+    /// <summary>
+    /// A deep copy of <paramref name="node"/> with <paramref name="redact"/> applied to every string
+    /// value (on the DECODED text, so a '+' the serializer would write as <c>+</c> is still
+    /// matched) except those <paramref name="exempt"/> names by their JSON path.
+    /// </summary>
+    public static JsonNode? RedactStrings(JsonNode? node, Func<string, string> redact, Func<string, bool>? exempt = null,
+        string path = "$")
+    {
+        switch (node)
+        {
+            case JsonObject obj:
+                var copy = new JsonObject();
+                foreach (var (k, v) in obj) copy[k] = RedactStrings(v, redact, exempt, path + "." + k);
+                return copy;
+            case JsonArray arr:
+                var list = new JsonArray();
+                var i = 0;
+                foreach (var item in arr) list.Add(RedactStrings(item, redact, exempt, $"{path}[{i++}]"));
+                return list;
+            case JsonValue value when value.GetValueKind() == JsonValueKind.String:
+                var text = value.GetValue<string>();
+                return exempt?.Invoke(path) == true ? JsonValue.Create(text) : JsonValue.Create(redact(text));
+            default:
+                return node?.DeepClone();
+        }
+    }
 
     /// <summary>A deep copy of <paramref name="node"/> without any sensitive member, at any depth.</summary>
     public static JsonNode? WithoutSensitiveMembers(JsonNode? node)
@@ -548,12 +771,15 @@ internal static class ConfigFile
     /// </summary>
     public static T Update<T>(string configPath, Func<JsonObject, (bool Write, T Result)> mutate)
     {
+        // The owner-only temporary file is made before the lock (restricting it is the slow part),
+        // so the lock is held only for the read, the write and the rename.
+        using var prepared = TryPrepare(configPath);
         using var _ = ConfigFileLock.Acquire(configPath);
         var root = ReadObject(configPath);
         var (write, result) = mutate(root);
         if (write)
         {
-            CredentialFile.Write(configPath, root.ToJsonString(Indented));
+            Write(configPath, root.ToJsonString(Indented), prepared);
         }
         return result;
     }
@@ -561,10 +787,33 @@ internal static class ConfigFile
     /// <summary>Creates the config with <paramref name="contents"/> only if no file exists yet.</summary>
     public static bool CreateIfMissing(string configPath, string contents)
     {
+        using var prepared = TryPrepare(configPath);
         using var _ = ConfigFileLock.Acquire(configPath);
         if (File.Exists(configPath)) return false;
-        CredentialFile.Write(configPath, contents);
+        Write(configPath, contents, prepared);
         return true;
+    }
+
+    /// <summary>
+    /// The prepared temporary file, or null when it cannot be made: then the lock attempt and the
+    /// write report the problem exactly as they would have without the preparation.
+    /// </summary>
+    private static CredentialFile.PreparedFile? TryPrepare(string configPath)
+    {
+        try
+        {
+            return CredentialFile.Prepare(configPath);
+        }
+        catch (CredentialWriteException)
+        {
+            return null;
+        }
+    }
+
+    private static void Write(string configPath, string contents, CredentialFile.PreparedFile? prepared)
+    {
+        if (prepared == null) CredentialFile.Write(configPath, contents);
+        else CredentialFile.Write(configPath, contents, prepared);
     }
 
     private static JsonObject ReadObject(string configPath)
@@ -594,8 +843,13 @@ internal static class ConfigFile
 internal sealed record KeyTarget(string Location, string Path);
 
 /// <summary>Where a key went. <see cref="Written"/> only after the write, permissions and read-back.</summary>
+/// <param name="ConfigFallbackReason">
+/// Set when the config slot was free (or held this same account's key) but the config file could
+/// not be written, so the key went to a key file instead (contract <c>configFallback</c>): the
+/// reason, scrubbed. Null when a key file was used because another key really is configured.
+/// </param>
 internal sealed record KeyStorage(bool Written, string Location, string? Path, bool Active, string? Error,
-    bool ReplacedRotatedKey = false);
+    bool ReplacedRotatedKey = false, string? ConfigFallbackReason = null);
 
 /// <summary>
 /// The one key-location rule for both key-creating tools (contract "Key location"): the primary
@@ -640,20 +894,26 @@ internal static class MerchantKeyStore
     public static string AccountKeyFile(string configPath, string? merchantId) => KeyFile(configPath, "account", merchantId);
 
     /// <summary>
-    /// The key file to write: <paramref name="keyFilePath"/> unless it already holds a DIFFERENT key
-    /// that this claim may not replace, in which case <c>{name}-{random}.key</c> beside it.
+    /// The key file to write (contract <c>keyFiles</c>): <paramref name="keyFilePath"/> when nothing
+    /// is there, when it holds this same key, or when it holds this claim's own earlier key (a
+    /// rotated key replaces it in place: <c>Replaced</c>). Anything else at the name (a different
+    /// key, a directory, an unreadable file) gets <c>{name}-{random}.key</c> beside it.
     /// </summary>
-    private static string KeyFileFor(string keyFilePath, string apiKey, string?[] replaceable)
+    private static (string Path, bool Replaced) KeyFileFor(string keyFilePath, string apiKey, string?[] replaceable)
     {
         var full = Path.GetFullPath(keyFilePath);
-        if (!File.Exists(full)) return full;
-        string? existing;
-        try { existing = File.ReadAllText(full).Trim(); }
-        catch { existing = null; } // unreadable: never replace what cannot be checked
-        if (existing != null && MayTakeSlot(existing, apiKey, replaceable)) return full;
+        if (!File.Exists(full) && !Directory.Exists(full)) return (full, false);
+        string? existing = null;
+        if (File.Exists(full))
+        {
+            try { existing = File.ReadAllText(full).Trim(); }
+            catch { existing = null; } // unreadable: never replace what cannot be checked
+        }
+        if (existing != null && MayTakeSlot(existing, apiKey, replaceable))
+            return (full, !string.IsNullOrWhiteSpace(existing) && !string.Equals(existing, apiKey, StringComparison.Ordinal));
         var directory = Path.GetDirectoryName(full)!;
         var name = Path.GetFileNameWithoutExtension(full);
-        return Path.Combine(directory, $"{name}-{RandomSuffix()}.key");
+        return (Path.Combine(directory, $"{name}-{RandomSuffix()}.key"), false);
     }
 
     /// <summary>Lowercase hex SHA-256 of a key, kept only in owner-only local state, never in a result.</summary>
@@ -697,6 +957,7 @@ internal static class MerchantKeyStore
         var env = CredentialEnvironment.UsableValue(environmentKey);
         var active = env == null || string.Equals(env, apiKey, StringComparison.Ordinal);
         string? configError = null;
+        string? fallbackReason = null;
         if (plan.Location == LocationConfig)
         {
             try
@@ -721,6 +982,7 @@ internal static class MerchantKeyStore
             catch (Exception ex)
             {
                 configError = CreateAccountTool.Scrub(ex.Message, 300);
+                fallbackReason = configError;
             }
         }
 
@@ -729,9 +991,10 @@ internal static class MerchantKeyStore
         var keyFileActive = env != null && string.Equals(env, apiKey, StringComparison.Ordinal);
         try
         {
-            keyFilePath = KeyFileFor(keyFilePath, apiKey, replaceable);
+            (keyFilePath, var replacedKeyFile) = KeyFileFor(keyFilePath, apiKey, replaceable);
             CredentialFile.Write(keyFilePath, apiKey + "\n");
-            return new KeyStorage(true, LocationKeyFile, Path.GetFullPath(keyFilePath), keyFileActive, null);
+            return new KeyStorage(true, LocationKeyFile, Path.GetFullPath(keyFilePath), keyFileActive, null,
+                ReplacedRotatedKey: replacedKeyFile, ConfigFallbackReason: fallbackReason);
         }
         catch (Exception ex)
         {

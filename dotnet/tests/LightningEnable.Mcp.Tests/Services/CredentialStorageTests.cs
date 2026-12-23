@@ -427,7 +427,7 @@ public sealed class CredentialStorageTests : IDisposable
     public void Store_NothingWritable_IsNone_WithAReasonAndNoPath()
     {
         File.WriteAllText(_configPath, "fixture-string-not-json {");
-        Directory.CreateDirectory(KeyFile);
+        using var _ = CredentialBoundary.BlockKeyFiles();
 
         var stored = MerchantKeyStore.Store(new KeyTarget("config", _configPath), _configPath, KeyFile, KeyA, null);
 

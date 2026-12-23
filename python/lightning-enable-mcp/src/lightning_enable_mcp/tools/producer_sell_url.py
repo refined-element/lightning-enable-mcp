@@ -55,9 +55,11 @@ import httpx
 from .._version import USER_AGENT_PYTHON
 from ..credential_store import (
     CLAIM_LOCK_ACQUIRE_TIMEOUT_SECONDS,
+    CLAIM_LOCK_HEARTBEAT_SECONDS,
     CLAIM_LOCK_STALE_AFTER_SECONDS,
     ConfigLockTimeout,
     CredentialWriteError,
+    LockHeartbeat,
     acquire_lock_file,
     ensure_private_directory,
     redact_secrets,
@@ -66,6 +68,7 @@ from ..credential_store import (
     release_lock_file,
     secret_scope,
     server_copy,
+    not_writable_refusal,
     storage_preflight,
     write_credential_file,
 )
@@ -372,6 +375,7 @@ _STATE_FIELDS = {
     "keyLocation": "key_location",
     "keyPath": "key_path",
     "keySha256": "key_sha256",
+    "pendingKeySha256": "pending_key_sha256",
     "challengedAt": "challenged_at",
     "redeemedAt": "redeemed_at",
 }
@@ -396,9 +400,12 @@ class ClaimState:
     manifest_url: Optional[str] = None
     key_location: Optional[str] = None
     key_path: Optional[str] = None
-    #: SHA-256 of the key this claim stored (or is about to store), so a rotated key replaces
-    #: only this claim's own key in the config slot, never another account's.
+    #: ``claimState``: keyLocation, keyPath and keySha256 describe ONLY the last key actually
+    #: written for this claim (never a plan or a failed write). The fingerprint lets a rotated
+    #: key replace only this claim's own key, never another account's.
     key_sha256: Optional[str] = None
+    #: SHA-256 of a key the server returned that could not be stored yet.
+    pending_key_sha256: Optional[str] = None
     #: When the 402 challenge arrived (UTC, whole seconds, ``Z``): the claim token's validity
     #: (about an hour, server-set) runs from about then.
     challenged_at: Optional[str] = None
@@ -446,6 +453,12 @@ class ClaimState:
         state = cls(directory=Path(directory), body=body)
         for key, attr in _STATE_FIELDS.items():
             setattr(state, attr, data.get(key))
+        if "storedKeySha256" in data:
+            # Written by the .NET port before round 3: there ``key*`` was the PLANNED target
+            # and ``storedKey*`` the last key written. Only the latter is the last stored key.
+            state.key_location = data.get("storedKeyLocation")
+            state.key_path = data.get("storedKeyPath")
+            state.key_sha256 = data.get("storedKeySha256")
         state.price_sats = int(data.get("priceSats") or 0)
         state.phase = data.get("phase") or CHALLENGE
         return state
@@ -605,13 +618,12 @@ def _no_wallet(stage: str) -> str:
 def _recovery_block(state: ClaimState) -> dict:
     if state.preimage:
         instructions = (
-            "The claim payment is spent; do not pay again. The saved file holds the exact claim "
-            "body and the paid token (macaroon and preimage). Do not edit it and never paste its "
-            "contents into chat. To retry, call l402_producer(action=\"sell_url\") again with "
-            "exactly the same arguments promptly (see retryDeadlineNote: the server accepts the "
-            "saved token for only about an hour after the challenge). The tool skips the "
-            "payment and redeems the saved token. If it keeps failing, contact "
-            "support@lightningenable.com with the payment hash only."
+            "The claim payment is spent; do not pay again. The saved claim state lets this tool "
+            "finish the claim without paying: do not open, edit or share it. To retry, call "
+            "l402_producer(action=\"sell_url\") again with exactly the same arguments promptly "
+            "(see retryDeadlineNote: the server accepts the paid claim for only about an hour "
+            "after the challenge). The tool skips the payment and finishes the paid claim. If it "
+            "keeps failing, contact support@lightningenable.com with the payment hash only."
         )
     else:
         instructions = (
@@ -619,7 +631,7 @@ def _recovery_block(state: ClaimState) -> dict:
             "not change the arguments; calling sell_url again with the same arguments answers "
             "from the saved file and never pays this claim again. Check the wallet's payment "
             "history for the payment hash, then contact support@lightningenable.com with the "
-            "payment hash only. Keep the saved file and never paste its contents into chat."
+            "payment hash only. Keep the saved claim state: do not open, edit or share it."
         )
     return {
         "paymentSpent": True if state.preimage else "unknown",
@@ -1018,37 +1030,62 @@ def keys_store(
 
 def _store_claim_key(
     state: ClaimState, config_path: str, proxy_id: Optional[str], api_key: str, key_rotated: bool
-) -> tuple[dict, bool]:
+) -> tuple[dict, bool, Optional[str]]:
     """Store a key the server returned, before anything else can fail, and record it in the
-    state's last-stored fields only once it is on disk.
+    state's last-stored fields only once it is on disk (``claimState``). A key that could not
+    be stored is recorded as ``pendingKeySha256`` only.
 
     A rotated key replaces this claim's earlier key where that one was stored (the old key is
-    dead), and only while the slot still holds THAT key (recognised by its fingerprint),
-    never another account's key that reached the slot meanwhile. Returns ``(apiKeyStorage,
-    replacedRotatedKey)``."""
+    dead): in the config slot only while the slot still holds THAT key, and in this claim's
+    own key file only while the file still holds it (both recognised by the fingerprint),
+    never another account's key. Returns ``(apiKeyStorage, replacedRotatedKey, config
+    error)``; the config error is why a planned config write failed (``configFallback``)."""
     previous_fingerprint = state.key_sha256
+    own_key_file = (
+        Path(state.key_path)
+        if key_rotated and state.key_location == keys.LOCATION_KEY_FILE and state.key_path
+        and previous_fingerprint
+        else None
+    )
     replace_config = key_rotated and state.key_location == keys.LOCATION_CONFIG
-    key_file = _key_file_path(config_path, proxy_id)
-    location, _ = keys.plan_key_target(config_path, key_file, api_key, replace_config)
+    key_file = own_key_file or _key_file_path(config_path, proxy_id)
+    if own_key_file is not None:
+        location = keys.LOCATION_KEY_FILE
+    else:
+        location, _ = keys.plan_key_target(config_path, key_file, api_key, replace_config)
     may_replace: Optional[Callable[[str], bool]] = None
     if replace_config:
         def may_replace(current: str) -> bool:
             # States written before fingerprints existed keep the earlier behaviour.
             return previous_fingerprint is None or keys.fingerprint(current) == previous_fingerprint
+    attempts: list = []
+    replaced_files: list = []
     try:
-        stored = keys_store(location, config_path, proxy_id, api_key, may_replace, key_file)
+        stored = keys.store_api_key(
+            config_path, key_file, api_key, location, may_replace, attempts,
+            replace_key_file_fingerprint=previous_fingerprint if own_key_file else None,
+            replaced_key_files=replaced_files,
+        )
     except Exception as ex:  # noqa: BLE001 — reported, never raised past a received key
         stored = keys.storage_result(
             False, keys.LOCATION_NONE, None, False, sanitize_error(type(ex).__name__)
         )
     replaced = bool(
-        replace_config and stored["written"] and stored["location"] == keys.LOCATION_CONFIG
+        stored["written"]
+        and (
+            (replace_config and stored["location"] == keys.LOCATION_CONFIG)
+            or bool(replaced_files)
+        )
     )
     if stored["written"]:
         # The last SUCCESSFULLY stored key, never an attempted one.
         state.key_location, state.key_path = stored["location"], stored["path"]
         state.key_sha256 = keys.fingerprint(api_key)
-    return stored, replaced
+        state.pending_key_sha256 = None
+    else:
+        state.pending_key_sha256 = keys.fingerprint(api_key)
+    config_error = keys.config_error_from(attempts) if location == keys.LOCATION_CONFIG else None
+    return stored, replaced, config_error
 
 
 def _save_quietly(state: ClaimState) -> Optional[str]:
@@ -1062,6 +1099,25 @@ def _save_quietly(state: ClaimState) -> Optional[str]:
         return type(ex).__name__
 
 
+def _stored_key_on_disk(state: ClaimState) -> bool:
+    """True when the key this claim last stored is still where the state says
+    (``keylessReplayAfterStore``: its fingerprint matches ``keySha256``)."""
+    if state.key_location not in (keys.LOCATION_CONFIG, keys.LOCATION_KEY_FILE) or not state.key_path:
+        return False
+    try:
+        if state.key_location == keys.LOCATION_CONFIG:
+            current = keys.read_config_key(state.key_path)
+        else:
+            current = Path(state.key_path).read_text(encoding="utf-8").strip() or None
+    except (OSError, UnicodeDecodeError):
+        return False
+    if current is None:
+        return False
+    if state.key_sha256 is None:
+        return True  # a state written before fingerprints existed: the key is there
+    return keys.fingerprint(current) == state.key_sha256
+
+
 #: ``keyNotReturned``: an unauthenticated claim answered 200 without a key.
 KEY_NOT_RETURNED = "api_key_not_returned"
 
@@ -1071,8 +1127,9 @@ AUTHENTICATED_NO_KEY_NOTE = (
 )
 
 STORED_EARLIER_NOTE = (
-    "The server answered this replay without an API key, so the key this claim stored earlier "
-    "is still the account's key."
+    "The server answered this replay without an API key. The key this claim stored earlier is "
+    "still on the machine running the MCP server, where apiKeyStorage says, and is still the "
+    "account's key; it is not shown here."
 )
 
 
@@ -1117,7 +1174,6 @@ def _key_not_returned(result: dict, state: ClaimState) -> str:
         accountCreated=True,
         retryable=False,
         phase=PAID,
-        paymentHash=state.payment_hash,
         recovery=_key_not_returned_recovery(state),
         message=(
             "Paid, and the server answered that the claim succeeded, but it returned no API key "
@@ -1160,13 +1216,14 @@ def _success_result(
     # another process's state) may lose a key the server already rotated to.
     stored: Optional[dict] = None
     replaced = False
+    config_error: Optional[str] = None
     state_error: Optional[str] = None
     if has_key:
-        stored, replaced = _store_claim_key(
+        stored, replaced, config_error = _store_claim_key(
             state, config_path, real_proxy_id, api_key, key_rotated
         )
-        if stored["written"]:
-            state_error = _save_quietly(state)
+        # Written: the last-stored fields. Not written: only pendingKeySha256.
+        state_error = _save_quietly(state)
 
     result: dict[str, Any] = {
         "success": True,
@@ -1210,7 +1267,7 @@ def _success_result(
                 "new key is stored." + RETRY_WINDOW_SENTENCE
             )
         else:
-            note = keys.storage_note(stored)
+            note = keys.storage_note(stored, config_error)
             if replaced:
                 note += " It replaced this claim's earlier key, which no longer works."
             note += keys.HUMAN_ONLY
@@ -1227,11 +1284,11 @@ def _success_result(
             replacedRotatedKey=False,
         )
         result["apiKeyNote"] = AUTHENTICATED_NO_KEY_NOTE
-    elif state.key_location in (keys.LOCATION_CONFIG, keys.LOCATION_KEY_FILE) and state.key_path:
-        # A key for this claim is already on disk from an earlier call: it still applies.
+    elif _stored_key_on_disk(state):
+        # ``keylessReplayAfterStore``: this claim's key is on disk from an earlier call (its
+        # fingerprint matches), so it still applies.
         result["apiKeyStorage"] = _stored_storage(state, config_path)
         result["apiKeyNote"] = STORED_EARLIER_NOTE
-        result["paymentHash"] = state.payment_hash
     else:
         result["apiKeyStorage"] = dict(
             keys.storage_result(
@@ -1284,11 +1341,12 @@ def _success_result(
         "Lightning Address, and agents find the price at manifestUrl."
     )
     if state_error is not None:
+        # ``finalizeFailedAfterStore``.
         result["stateNote"] = (
             "The API key is stored as apiKeyStorage says, but the local claim state could not "
-            f"be updated ({state_error}). Calling sell_url again with the same arguments may "
-            "replay the claim, which rotates the key again and stores the new one; it never "
-            "pays again."
+            f"be marked finished ({state_error}). Do NOT call sell_url again for this claim "
+            "unless the stored key is lost: another call would replay the claim, and the server "
+            "may rotate the key, so the key stored now would stop working. It never pays again."
         )
     return _dumps(result)
 
@@ -1317,9 +1375,12 @@ async def _redeem(state: ClaimState, ctx: "_Ctx") -> str:
             if response.status == 200:
                 claimed = _parse_object(response.body)
                 if claimed is not None:
-                    return _success_result(
+                    # Off the event loop: storing the key can wait for the config lock and
+                    # run the permission change (a subprocess on Windows).
+                    return await asyncio.to_thread(
+                        _success_result,
                         claimed, state, ctx.config_path, ctx.clock(), ctx.has_recovery,
-                        authenticated=bool(getattr(ctx.claim_client, "sends_api_key", False)),
+                        bool(getattr(ctx.claim_client, "sends_api_key", False)),
                     )
             status = response.status
             problem = _parse_object(response.body)
@@ -1371,7 +1432,7 @@ async def _pay_then_redeem(state: ClaimState, ctx: "_Ctx") -> str:
         return _no_wallet("payment")
 
     state.phase = PAYING
-    state.save()
+    await asyncio.to_thread(state.save)
 
     # The SAME path pay_l402_challenge runs: budget check, out-of-band confirmation through
     # request_confirmation, the spend reservation, receipts and history. The 402's priceSats
@@ -1390,7 +1451,7 @@ async def _pay_then_redeem(state: ClaimState, ctx: "_Ctx") -> str:
     if pay.get("success") is True and pay.get("preimage"):
         state.preimage = str(pay["preimage"])
         state.phase = PAID
-        state.save()  # the preimage first, before anything else can fail
+        await asyncio.to_thread(state.save)  # the preimage first, before anything else can fail
         return await _redeem(state, ctx)
 
     detail = sanitize_error(str(pay.get("error") or ""), 300)
@@ -1410,7 +1471,7 @@ async def _pay_then_redeem(state: ClaimState, ctx: "_Ctx") -> str:
         return _unknown(state, detail)
 
     state.phase = CHALLENGE
-    state.save(allow_downgrade_from_paying=True)
+    await asyncio.to_thread(state.save, True)
 
     if pay.get("requiresConfirmation") is True:
         return _dumps(
@@ -1504,7 +1565,8 @@ async def _acquire_claim_lock(path: Path) -> bytes:
         raise
 
 
-def _claim_busy(lock: Path) -> str:
+def _claim_busy() -> str:
+    """``claimBusy``: no lock file path, and the ten-minute expiry of an abandoned lock."""
     return _dumps(
         {
             "success": False,
@@ -1514,45 +1576,68 @@ def _claim_busy(lock: Path) -> str:
             "retryable": True,
             "paid": "unknown",
             "paidThisCall": False,
-            "lockFile": str(lock),
             "message": (
                 "Another sell_url call for exactly this claim is still running (in another MCP "
                 "server process on this machine, or another session), so this call did "
                 "nothing: it requested and paid nothing. Whether the claim is paid is up to "
                 "that other call. Wait for it to finish, then call sell_url again with exactly "
-                "the same arguments: it answers from the saved claim and never pays it twice."
+                "the same arguments: it answers from the saved claim and never pays it twice. "
+                "A lock left by a stopped process expires after ten minutes."
             ),
         }
     )
 
 
+CLAIM_LOCK_FAILED = "claim_lock_failed"
+
+
 def _claim_lock_failed(ctx: "_Ctx", state_dir: Path, body: str, error: Exception) -> str:
-    """The claim lock could not be created at all (not a timeout)."""
+    """The claim lock could not be created at all (not a timeout): ``claimLock`` answers by
+    the saved state. Redeemed: the already-claimed answer. No saved state: the
+    ``storage_not_writable`` refusal. Otherwise ``claim_lock_failed`` with ``paid`` from the
+    saved state, and the paid-claim recovery block when it is paid. Nothing is requested or
+    paid by this call."""
     reason = sanitize_error(str(error), 300)
     saved = ClaimState.load(state_dir, body)
     if saved is not None and saved.phase == REDEEMED:
         return _already_claimed(saved, ctx.config_path)
-    if saved is not None and saved.phase == PAID:
-        return _paid(
-            saved,
-            "claim_lock_failed",
-            "The claim is paid, but its lock file could not be created, so nothing was sent. "
-            "Make the claim directory writable, then call sell_url again with exactly the same "
-            "arguments promptly.",
-            reason,
+    if saved is None:
+        refusal = _preflight(ctx)
+        if refusal is not None:
+            return refusal
+        return _dumps(
+            {"success": False, "action": "sell_url", **not_writable_refusal(state_dir, reason)}
         )
-    if saved is not None and saved.phase == PAYING:
-        return _unknown(saved, reason)
-    refusal = _preflight(ctx)
-    if refusal is not None:
-        return refusal
-    return _failure(
-        "claim_lock_failed",
-        f"The claim's lock file could not be created ({reason}), so nothing was requested or "
-        "paid. Make the claim directory writable, then try again.",
-        stage=CLAIM_LOCK_STAGE,
-        retryable=True,
-    )
+    paid: Any = {PAID: True, PAYING: "unknown"}.get(saved.phase, False)
+    result: dict[str, Any] = {
+        "success": False,
+        "action": "sell_url",
+        "stage": CLAIM_LOCK_STAGE,
+        "error": CLAIM_LOCK_FAILED,
+        "retryable": True,
+        "paid": paid,
+        "paidThisCall": False,
+        "detail": reason,
+        "message": (
+            "The claim's lock file could not be created, so this call requested and paid "
+            "nothing. "
+            + (
+                "The claim is paid; do not pay again. Make the claim directory writable, then "
+                "call sell_url again with exactly the same arguments promptly (see "
+                "recovery.retryDeadlineNote)."
+                if paid is True
+                else "The claim payment may have been made; do not pay again. Make the claim "
+                "directory writable, then call sell_url again with exactly the same arguments: "
+                "it answers from the saved claim."
+                if paid == "unknown"
+                else "Make the claim directory writable, then call sell_url again with exactly "
+                "the same arguments."
+            )
+        ),
+    }
+    if paid is True:
+        result["recovery"] = _recovery_block(saved)
+    return _dumps(result)
 
 
 def _default_config_path() -> str:
@@ -1596,7 +1681,7 @@ async def _run(
                     if refusal is not None:
                         return refusal
                     saved.phase = CHALLENGE
-                    saved.save(allow_downgrade_from_paying=True)
+                    await asyncio.to_thread(saved.save, True)
                     return await _pay_then_redeem(saved, ctx)
                 return _unknown(saved, None)
             if not saved.is_expired(ctx.clock()):
@@ -1678,7 +1763,7 @@ async def _run(
         phase=CHALLENGE,
         challenged_at=ctx.clock().astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     )
-    state.save()  # before paying: a crash from here on is recoverable
+    await asyncio.to_thread(state.save)  # before paying: a crash from here on is recoverable
     return await _pay_then_redeem(state, ctx)
 
 
@@ -1805,6 +1890,7 @@ async def _sell_url(
             await lock.acquire()
         claim_lock: Optional[Path] = None
         claim_token: Optional[bytes] = None
+        heartbeat: Optional[LockHeartbeat] = None
         try:
             if body is not None:
                 # Across processes too (another MCP server on the same config): one call per
@@ -1814,11 +1900,19 @@ async def _sell_url(
                 try:
                     claim_token = await _acquire_claim_lock(claim_lock)
                 except ConfigLockTimeout:
-                    return _claim_busy(claim_lock)
+                    return _claim_busy()
                 except CredentialWriteError as ex:
                     return _claim_lock_failed(ctx, state_dir, body, ex)
+                # A live holder refreshes the lock, so it is never judged stale however long
+                # the payment and redeem take; stopped in the finally below (release, error,
+                # cancellation).
+                heartbeat = LockHeartbeat(
+                    claim_lock, claim_token, CLAIM_LOCK_HEARTBEAT_SECONDS
+                ).start()
             return await _run(ctx, state_dir, body, accept_terms, service_name)
         finally:
+            if heartbeat is not None:
+                heartbeat.stop()
             if claim_lock is not None and claim_token is not None:
                 release_lock_file(claim_lock, claim_token)
             if lock is not None and lock.locked():

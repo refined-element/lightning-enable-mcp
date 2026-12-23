@@ -27,7 +27,13 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
     `claim-unknown-<random>.key`. A key file that already holds a different key is never replaced: the
     new key goes to the same name with a random suffix (`claim-<proxyId>-<random>.key`). A
     `LIGHTNING_ENABLE_API_KEY` in the environment counts as another account's key. A different key is
-    never overwritten. **Signup used to overwrite the config's key; it no longer does.**
+    never overwritten. **Signup used to overwrite the config's key; it no longer does.** When the
+    config slot is free (or holds the same key) but `config.json` cannot be updated (unparseable,
+    read-only, or its lock not acquired in time), the key goes to the key file and the note says the
+    config could not be updated and why; "Another API key is already configured" is said only when the
+    slot really holds a different key. A rotated `sell_url` key replaces this claim's own earlier key
+    where it was stored, in the config slot or in this claim's own key file, only while that place
+    still holds the old key (recognised by its fingerprint); `replacedRotatedKey` is then true.
   - **`active`, the same rule in both ports:** true when the server will use the stored key after a
     restart. With `LIGHTNING_ENABLE_API_KEY` set, only when it equals the stored key (in the config slot
     or a key file). Without it, only for the config slot while it still holds that key. For a claim
@@ -76,23 +82,42 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
   and `host: "mcp_server"`.
 - **One claim at a time, across processes (`sell_url`).** The whole resume, pay, redeem and store
   sequence of one claim runs under a lock file beside its state file, `claim/sell-<hash>.json.lock`
-  (same protocol as `config.json.lock`; 10 s to acquire, taken over after 600 s stale). Two MCP server
-  processes sharing one config directory no longer both replay a paid claim (each replay rotated the
-  key, which could leave a dead key stored). A call that cannot get the lock in time answers
-  `claim_busy` (`stage: "claim_lock"`, `retryable: true`, `paid: "unknown"`, `paidThisCall: false`)
-  and requests and pays nothing.
+  (same protocol as `config.json.lock`; 10 s to acquire, taken over after 600 s stale). The holder
+  refreshes the lock file every 60 seconds while it works, so a long payment is never taken over; a
+  lock left by a stopped process expires after ten minutes. Two MCP server processes sharing one
+  config directory no longer both replay a paid claim (each replay rotated the key, which could leave a
+  dead key stored). A call that cannot get the lock in time answers `claim_busy` (`stage:
+  "claim_lock"`, `retryable: true`, `paid: "unknown"`, `paidThisCall: false`, `message`; no lock file
+  path) and requests and pays nothing. A lock file that cannot be created at all answers by the saved
+  claim: an already-claimed claim answers as such, no saved state answers `storage_not_writable`, and
+  anything else answers `claim_lock_failed` (`stage: "claim_lock"`, `retryable: true`, `paidThisCall:
+  false`, `paid` true, false or `"unknown"` from the saved state, and the paid-claim recovery block
+  when paid).
 - **A key the server returned is never discarded (`sell_url`).** The key is written before anything
-  else that can fail after the 200; if the claim state cannot be updated afterwards, the result still
-  reports where the key was stored (with a `stateNote`). The state's `keyLocation`, `keyPath` and
-  `keySha256` now always describe the last key actually written, never an attempt that failed.
-- **`api_key_not_returned` (`sell_url`).** A 200 for a claim sent without an API key that carries no
-  `apiKey`, when no key was stored for the claim before, is no longer a success: `success: false`,
-  `error: "api_key_not_returned"`, `stage: "key_storage"`, `paid: true`, `accountCreated: true`,
+  else that can fail after the 200. If the claim state cannot be marked finished afterwards, the result
+  is still a success that reports where the key was stored, with a `stateNote` saying not to call
+  `sell_url` again for that claim unless the stored key is lost (a replay may rotate the key).
+- **One claim-state format for both ports (`sell_url`).** In the claim state file, `keyLocation`,
+  `keyPath` and `keySha256` describe only the last key actually written for the claim, never a plan or
+  a failed write; a key received but not stored is recorded only as `pendingKeySha256`. No other
+  key-tracking fields are written, and a save keeps all four. A claim started by one port can be
+  resumed by the other.
+- **A replay without a key after this claim's key was stored (`sell_url`)** is a success that reports
+  the stored key (`written: true`, its location, path and `active`) when its fingerprint still matches
+  what is on disk, with a note that it was stored earlier. If that key is no longer there, the answer is
+  `api_key_not_returned`.
+- **`api_key_not_returned` (both tools).** `sell_url`: a 200 for a claim sent without an API key that
+  carries no `apiKey`, when no key was stored for the claim before, is no longer a success: `success:
+  false`, `error: "api_key_not_returned"`, `stage: "key_storage"`, `paid: true`, `accountCreated: true`,
   `retryable: false`, `phase: "paid"`, and `recovery { method, dashboardUrl?, paymentHash, instructions }`
-  (dashboard with the claim's recovery email, else support). The claim stays `paid` with its token. It
-  no longer says the claim was made with an existing account's key, which this tool never sends.
+  (dashboard with the claim's recovery email, else support); no top-level `paymentHash`. The claim stays
+  `paid` with its token. It no longer says the claim was made with an existing account's key, which this
+  tool never sends. Signup: a paid activation answered 2xx without a key is the same error with `paid:
+  true`, `retryable: false`, a dashboard `recovery` and a `warning` not to run the tool again.
 - **Paid phase-2 failures no longer say "Nothing was invoiced".** After payment, a transient failure
-  says the payment was made, not to pay again, and to call again promptly.
+  says the payment was made, not to pay again, and to call again promptly. Recovery text no longer
+  says what the saved claim state holds: it says the saved state lets the tool finish the paid claim,
+  and not to open, edit or share it.
 - **`recoveryWarning`** on the `sell_url` quote and success when the claim has neither
   `recovery_email` nor `recovery_nostr_pubkey`: the stored file is then the account's only copy of its
   credential. `recoveryEmailWarning` is unchanged.
@@ -114,7 +139,10 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
   10 s to acquire, taken over after 30 s stale). A stale lock is taken over by an atomic rename, so
   only one waiter takes it; every wait checks its deadline and sleeps a short, jittered interval; a
   lock file that cannot be created ends in an error naming the directory instead of waiting forever
-  (Python spun forever on Windows). Python: the directories these files go in are created owner-only
+  (Python spun forever on Windows). Python: the temporary file is created and restricted before
+  `config.json.lock` is taken, so the lock is held only for the read, write and rename (a writer that
+  wrote again at once kept other waiters out for seconds), and lock waits and permission changes run
+  off the event loop. Python: the directories these files go in are created owner-only
   (0700 on POSIX; on Windows a grant to the current user's SID, which file grants now use too instead
   of the `USERNAME` text), and the storage preflight reads its probe file back before trusting the
   directory.
@@ -125,10 +153,16 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
 - **No credential in results or logs:** real merchant keys are base64 of 32 bytes with no prefix, which
   the old `le_live_` pattern never matched. On every result built after a payment may have been made,
   both tools now register every string found under a sensitive member name (`apiKey`, `*secret*`,
-  `*token*`, `macaroon`, `preimage`, `password`, `credential`) for redaction, drop those members from
-  anything copied from a server error body, scrub every server-derived string of anything shaped like a
-  merchant key, and redact before truncating. The `sell_url` verification token is still shown once.
-  Python log records are rewritten only when their text carries one of these values.
+  `*token*`, `macaroon`, `preimage`, `password`, `credential`) for redaction (values of 12 characters or
+  more), drop those members from anything copied from a server error body, scrub every server-derived
+  string of anything shaped like a merchant key, and redact before truncating. A failed request after
+  payment (the signup's paid retry included) keeps its whole response body for this step: the body is
+  parsed and the pattern runs on the decoded text, so a key that arrives as `\u002B...` is caught, and
+  only then is the text cut. The `sell_url` verification token is still shown once. Python log records
+  are rewritten only when their text carries one of these values. Python also redacts a key that is
+  URL-encoded, JSON-escaped, directly after `/` or a letter or digit, or missing its trailing `=`, when
+  it has the shape of 32 random bytes (mixed case, a digit, a possible last character); a key with no
+  digit in those wider forms, about 0.07% of keys, is not caught by them.
   `configure_receive` and `setup_wallet` scrub the wallet secret (any letter case, and any `secret=`
   value) before truncating, and `configure_receive` no longer logs the exception's traceback.
   Also: the signup error path no longer echoes `server`, the logged

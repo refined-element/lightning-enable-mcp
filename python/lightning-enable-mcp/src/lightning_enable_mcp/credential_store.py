@@ -29,6 +29,7 @@ import random
 import re
 import secrets as _secrets_mod
 import stat
+import threading
 import time
 from contextvars import ContextVar
 from pathlib import Path
@@ -51,6 +52,11 @@ _LOCK_DENIED_LIMIT = 5
 #: Pinned against ``shared/credential-boundary.json`` ``claimLock``.
 CLAIM_LOCK_ACQUIRE_TIMEOUT_SECONDS = 10.0
 CLAIM_LOCK_STALE_AFTER_SECONDS = 600.0
+#: ``claimLock.heartbeatSeconds``: a holder refreshes the claim lock's modification time at
+#: least this often, so a live holder is never judged stale.
+CLAIM_LOCK_HEARTBEAT_SECONDS = 60.0
+#: The name of the heartbeat's thread (tests look for it).
+HEARTBEAT_THREAD_NAME = "le-claim-lock-heartbeat"
 
 #: Pinned against ``shared/credential-boundary.json`` ``environment``.
 CONTAINER_ENV = "LIGHTNING_ENABLE_CONTAINER"
@@ -264,6 +270,87 @@ def _place_new(source: Path, target: Path) -> None:
         raise CredentialFileExists(f"{target} already exists") from None
 
 
+class PreparedCredentialFile:
+    """An empty temporary file beside ``target``, already restricted to the current user.
+
+    Preparing it is the slow part of a write on Windows (the permission change). Doing it
+    BEFORE taking ``config.json.lock`` keeps the lock held only for the read, the write and
+    the rename, so a holder that writes again at once still leaves the lock free long enough
+    for a waiter to get it (round 3, item 4b: lock starvation)."""
+
+    def __init__(self, target: str | Path) -> None:
+        self.target = Path(target)
+        directory = self.target.parent
+        ensure_private_directory(directory)
+        self.tmp = directory / f".{self.target.name}.{os.getpid()}.{_secrets_mod.token_hex(4)}.tmp"
+        self._fd: Optional[int] = None
+        try:
+            # O_EXCL: a fresh file, never an existing one. Mode 0600 on POSIX from creation.
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+            self._fd = os.open(self.tmp, flags, 0o600)
+            # Restricted while still empty: no window in which the secret sits under
+            # default permissions.
+            restrict_permissions(self.tmp)
+        except CredentialWriteError:
+            self.discard()
+            raise
+        except OSError as ex:
+            self.discard()
+            raise CredentialWriteError(
+                f"could not write {self.target}: {ex.strerror or type(ex).__name__}"
+            ) from None
+
+    def commit(self, contents: str, replace: bool = True) -> None:
+        """Write ``contents``, fsync, rename onto the target and read it back. Raises
+        :class:`CredentialWriteError` (the target is then exactly as it was)."""
+        target, tmp = self.target, self.tmp
+        data = contents.encode("utf-8")
+        try:
+            if self._fd is None:
+                raise CredentialWriteError(f"could not write {target}: already used")
+            fd, self._fd = self._fd, None
+            try:
+                view = memoryview(data)
+                while view:
+                    written = os.write(fd, view)
+                    view = view[written:]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            if replace:
+                _replace(tmp, target)
+            else:
+                _place_new(tmp, target)
+        except CredentialWriteError:
+            _discard(tmp)
+            raise
+        except OSError as ex:
+            _discard(tmp)
+            raise CredentialWriteError(
+                f"could not write {target}: {ex.strerror or type(ex).__name__}"
+            ) from None
+        _fsync_directory(target.parent)
+        try:
+            if _read_back(target) != contents:
+                raise CredentialWriteError(f"{target} did not read back as written")
+        except CredentialWriteError:
+            raise
+        except OSError as ex:
+            raise CredentialWriteError(
+                f"could not read back {target}: {ex.strerror or type(ex).__name__}"
+            ) from None
+
+    def discard(self) -> None:
+        """Remove the temporary file if it was never committed (safe to call twice)."""
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+        _discard(self.tmp)
+
+
 def write_credential_file(path: str | Path, contents: str, replace: bool = True) -> None:
     """Atomically write ``contents`` to ``path`` (see the module docstring), or raise
     :class:`CredentialWriteError`. The target is never left half-written: a failure before the
@@ -271,50 +358,7 @@ def write_credential_file(path: str | Path, contents: str, replace: bool = True)
 
     ``replace=False`` never replaces an existing target: it raises
     :class:`CredentialFileExists` instead, atomically (no check-then-write window)."""
-    target = Path(path)
-    directory = target.parent
-    ensure_private_directory(directory)
-
-    tmp = directory / f".{target.name}.{os.getpid()}.{_secrets_mod.token_hex(4)}.tmp"
-    data = contents.encode("utf-8")
-    try:
-        # O_EXCL: a fresh file, never an existing one. Mode 0600 on POSIX from creation.
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-        fd = os.open(tmp, flags, 0o600)
-        try:
-            # Restricted while still empty: no window in which the secret sits under
-            # default permissions.
-            restrict_permissions(tmp)
-            view = memoryview(data)
-            while view:
-                written = os.write(fd, view)
-                view = view[written:]
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        if replace:
-            _replace(tmp, target)
-        else:
-            _place_new(tmp, target)
-    except CredentialWriteError:
-        _discard(tmp)
-        raise
-    except OSError as ex:
-        _discard(tmp)
-        raise CredentialWriteError(
-            f"could not write {target}: {ex.strerror or type(ex).__name__}"
-        ) from None
-
-    _fsync_directory(directory)
-    try:
-        if _read_back(target) != contents:
-            raise CredentialWriteError(f"{target} did not read back as written")
-    except CredentialWriteError:
-        raise
-    except OSError as ex:
-        raise CredentialWriteError(
-            f"could not read back {target}: {ex.strerror or type(ex).__name__}"
-        ) from None
+    PreparedCredentialFile(path).commit(contents, replace)
 
 
 def _discard_lock(path: Path) -> None:
@@ -489,12 +533,53 @@ def lock_file(
 @contextlib.contextmanager
 def config_lock(
     config_path: str | Path,
-    timeout_seconds: float = LOCK_ACQUIRE_TIMEOUT_SECONDS,
-    stale_after_seconds: float = LOCK_STALE_AFTER_SECONDS,
+    timeout_seconds: Optional[float] = None,
+    stale_after_seconds: Optional[float] = None,
 ) -> Iterator[None]:
-    """Hold ``config.json.lock`` for one read-modify-write of ``config.json``."""
-    with lock_file(lock_path_for(config_path), timeout_seconds, stale_after_seconds):
+    """Hold ``config.json.lock`` for one read-modify-write of ``config.json``. The timings
+    default to the module's values, read at call time."""
+    with lock_file(
+        lock_path_for(config_path),
+        LOCK_ACQUIRE_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds,
+        LOCK_STALE_AFTER_SECONDS if stale_after_seconds is None else stale_after_seconds,
+    ):
         yield
+
+
+class LockHeartbeat:
+    """Refreshes a held lock file's modification time every ``interval`` seconds, from a
+    daemon thread, so a holder that runs longer than the stale limit is not taken over
+    (``claimLock.heartbeatSeconds``). It touches the file only while the file still holds
+    this holder's token, and stops for good on :meth:`stop` (called on release, on error and
+    on cancellation, from a ``finally``)."""
+
+    def __init__(self, lock: str | Path, token: bytes, interval: float) -> None:
+        self._lock = Path(lock)
+        self._token = token
+        self._interval = interval
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name=HEARTBEAT_THREAD_NAME, daemon=True)
+
+    def start(self) -> "LockHeartbeat":
+        self._thread.start()
+        return self
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval):
+            try:
+                if self._lock.read_bytes() != self._token:
+                    return  # taken over: never refresh another holder's lock
+                os.utime(self._lock, None)
+            except OSError:
+                return  # gone: nothing left to keep alive
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread.is_alive() and self._thread is not threading.current_thread():
+            self._thread.join(timeout=5)
+
+    def is_alive(self) -> bool:
+        return self._thread.is_alive()
 
 
 def release_lock_file(lock: Path, token: bytes) -> None:
@@ -563,11 +648,17 @@ def update_config(config_path: str | Path, mutate: Callable[[dict], Any]) -> Any
     ``mutate`` changes the dict in place and returns a value handed back to the caller; it
     may raise to abandon the write (nothing is written)."""
     path = Path(config_path)
-    with config_lock(path):
-        data = read_config_object(path)
-        outcome = mutate(data)
-        write_credential_file(path, json.dumps(data, indent=2))
-        return outcome
+    # The temporary file is created and restricted BEFORE the lock (the slow part on
+    # Windows), so the lock is held only for read, mutate, write, rename and read-back.
+    prepared = PreparedCredentialFile(path)
+    try:
+        with config_lock(path):
+            data = read_config_object(path)
+            outcome = mutate(data)
+            prepared.commit(json.dumps(data, indent=2))
+            return outcome
+    finally:
+        prepared.discard()
 
 
 def create_config_if_missing(config_path: str | Path, contents: str) -> bool:
@@ -666,20 +757,25 @@ def storage_preflight(directories: Sequence[Path], config_dir: Path) -> Optional
     for directory in directories:
         reason = probe_writable(Path(directory))
         if reason is not None:
-            return {
-                "error": STORAGE_NOT_WRITABLE,
-                "stage": PREFLIGHT_STAGE,
-                "paid": False,
-                "retryable": True,
-                "directory": str(directory),
-                "host": PREFLIGHT_HOST,
-                "message": (
-                    f"This MCP server cannot save a new API key in {directory} ({reason}), so "
-                    "nothing was requested or paid. Make that directory writable by the user "
-                    "the MCP server runs as, then try again."
-                ),
-            }
+            return not_writable_refusal(Path(directory), reason)
     return None
+
+
+def not_writable_refusal(directory: Path, reason: str) -> dict:
+    """The ``storage_not_writable`` preflight refusal for ``directory``."""
+    return {
+        "error": STORAGE_NOT_WRITABLE,
+        "stage": PREFLIGHT_STAGE,
+        "paid": False,
+        "retryable": True,
+        "directory": str(directory),
+        "host": PREFLIGHT_HOST,
+        "message": (
+            f"This MCP server cannot save a new API key in {directory} ({reason}), so "
+            "nothing was requested or paid. Make that directory writable by the user "
+            "the MCP server runs as, then try again."
+        ),
+    }
 
 
 # ── Redaction ─────────────────────────────────────────────────────────────────────────
@@ -696,16 +792,29 @@ SENSITIVE_MEMBER_NAME_PATTERN = re.compile(
     r"api.?key|secret|token|macaroon|preimage|password|credential", re.IGNORECASE
 )
 
-_secret_values: ContextVar[tuple[str, ...]] = ContextVar("le_secret_values", default=())
+_secret_values: ContextVar[Any] = ContextVar("le_secret_values", default=())
 _in_secret_scope: ContextVar[bool] = ContextVar("le_in_secret_scope", default=False)
+
+#: ``redaction.exemptions``: shorter values are not registered for literal redaction (a
+#: short value such as ``"none"`` would redact ordinary words).
+MIN_REGISTERED_SECRET_LENGTH = 12
 
 
 def register_secret(value: Optional[str]) -> None:
-    """Redact ``value`` from every result and log record for the rest of this scope."""
-    if isinstance(value, str) and value:
-        current = _secret_values.get()
-        if value not in current:
-            _secret_values.set(current + (value,))
+    """Redact ``value`` from every result and log record for the rest of this scope.
+
+    Inside :func:`secret_scope` the scope's one list is extended in place, so a value
+    registered in a worker thread (``asyncio.to_thread`` copies the context) is redacted by
+    the caller too. Values shorter than :data:`MIN_REGISTERED_SECRET_LENGTH` are ignored."""
+    if not isinstance(value, str) or len(value) < MIN_REGISTERED_SECRET_LENGTH:
+        return
+    current = _secret_values.get()
+    if value in current:
+        return
+    if isinstance(current, list):
+        current.append(value)
+    else:
+        _secret_values.set(tuple(current) + (value,))
 
 
 def is_sensitive_member_name(name: Any) -> bool:
@@ -726,11 +835,58 @@ def register_sensitive_members(value: Any, _under_sensitive: bool = False) -> No
             register_sensitive_members(v, _under_sensitive)
 
 
+#: Wider forms of a merchant key (round 3, item 1d), checked after the contract pattern:
+#: the key URL-encoded (``%2B``, ``%2F``, ``%3D``), JSON-escaped (``\\u002B``, ``\\/``),
+#: directly after ``/`` or a letter or digit, or with its trailing ``=`` stripped. A
+#: candidate is the last 43 base64 characters (encoded or not) of a run, optionally followed
+#: by one padding character, and is redacted only if, decoded, it has the shape of 32 random
+#: bytes: its last character is one a 32-byte value can end in (``[AEIMQUYcgkosw048]``) and
+#: it holds an upper-case letter, a lower-case letter and a digit. Hex payment hashes and
+#: BOLT11 invoices are single-case, proxy ids are lower-case with ``-``, and URLs break on
+#: ``.``, ``:``, ``-``, ``?`` and ``&``, so they do not qualify.
+_ENC_CHAR = r"(?:[A-Za-z0-9+/]|%2[BbFf]|\\u002[BbFf]|\\/)"
+_ENC_PAD = r"(?:=|%3[Dd]|\\u003[Dd])"
+_ENC_KEY_CANDIDATE = re.compile(
+    rf"{_ENC_CHAR}{{43}}(?:{_ENC_PAD})?"
+    r"(?![A-Za-z0-9+/=]|%2[BbFf]|%3[Dd]|\\u00[0-9A-Fa-f]{2}|\\/)"
+)
+_ENC_DECODE = re.compile(r"%2[Bb]|%2[Ff]|%3[Dd]|\\u002[Bb]|\\u002[Ff]|\\u003[Dd]|\\/")
+_ENC_VALUES = {"%2b": "+", "%2f": "/", "%3d": "=", "\\u002b": "+", "\\u002f": "/",
+               "\\u003d": "=", "\\/": "/"}
+_KEY_LAST_CHARS = frozenset("AEIMQUYcgkosw048")
+
+
+def _decode_candidate(candidate: str) -> str:
+    return _ENC_DECODE.sub(lambda m: _ENC_VALUES[m.group(0).lower()], candidate)
+
+
+def _looks_like_key(candidate: str) -> bool:
+    body = _decode_candidate(candidate).rstrip("=")
+    return (
+        len(body) == 43
+        and body[-1] in _KEY_LAST_CHARS
+        and any(c.isupper() for c in body)
+        and any(c.islower() for c in body)
+        and any(c.isdigit() for c in body)
+    )
+
+
+def _find_encoded_key(text: str) -> bool:
+    return any(_looks_like_key(m.group(0)) for m in _ENC_KEY_CANDIDATE.finditer(text))
+
+
+def _redact_encoded_keys(text: str) -> str:
+    return _ENC_KEY_CANDIDATE.sub(
+        lambda m: REDACTED if _looks_like_key(m.group(0)) else m.group(0), text
+    )
+
+
 def scrub_text(text: Any) -> Any:
-    """Registered values and anything shaped like a merchant key replaced. No truncation."""
+    """Registered values and anything shaped like a merchant key replaced: the contract's
+    pattern first, then the wider forms above. No truncation."""
     if not isinstance(text, str):
         return text
-    return MERCHANT_KEY_PATTERN.sub(REDACTED, redact_secrets(text))
+    return _redact_encoded_keys(MERCHANT_KEY_PATTERN.sub(REDACTED, redact_secrets(text)))
 
 
 def server_copy(value: Any, drop_sensitive: bool = False) -> Any:
@@ -750,11 +906,33 @@ def server_copy(value: Any, drop_sensitive: bool = False) -> Any:
     return value
 
 
+def describe_response_body(text: Any, limit: int = 200) -> str:
+    """A server response body made safe for an error message (``redaction`` rule 5).
+
+    The whole body is parsed first: every string under a sensitive member name is registered
+    for literal redaction and those members are dropped; every other string is scrubbed on
+    its JSON-DECODED text (a key containing '+' arrives as ``\\u002B``). Text that is not
+    JSON is scrubbed as it is. Only then is the result cut to ``limit`` characters, so a cut
+    can never leave a fragment of a key the scrub would have caught whole."""
+    if not isinstance(text, str) or not text:
+        return ""
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, (dict, list)):
+        register_sensitive_members(parsed)
+        shown = json.dumps(server_copy(parsed, drop_sensitive=True), ensure_ascii=False)
+    else:
+        shown = scrub_text(text)
+    return shown if len(shown) <= limit else shown[:limit] + "..."
+
+
 @contextlib.contextmanager
 def secret_scope() -> Iterator[None]:
     """A fresh set of values to redact, dropped when the tool call ends. While a scope is
     open, log records whose text is shaped like a merchant key are redacted too."""
-    token = _secret_values.set(())
+    token = _secret_values.set([])
     scope = _in_secret_scope.set(True)
     try:
         yield
@@ -767,7 +945,7 @@ def redact_secrets(text: Any) -> Any:
     """Replace every registered value (and its JSON-escaped form) in ``text``."""
     if not isinstance(text, str):
         return text
-    for value in _secret_values.get():
+    for value in tuple(_secret_values.get()):
         text = text.replace(value, REDACTED)
         escaped = json.dumps(value)[1:-1]
         if escaped != value:
@@ -778,9 +956,11 @@ def redact_secrets(text: Any) -> Any:
 def _needs_redaction(text: Optional[str]) -> bool:
     if not text:
         return False
-    if any(value in text or json.dumps(value)[1:-1] in text for value in _secret_values.get()):
+    if any(
+        value in text or json.dumps(value)[1:-1] in text for value in tuple(_secret_values.get())
+    ):
         return True
-    return MERCHANT_KEY_PATTERN.search(text) is not None
+    return MERCHANT_KEY_PATTERN.search(text) is not None or _find_encoded_key(text)
 
 
 def _install_log_redaction() -> None:

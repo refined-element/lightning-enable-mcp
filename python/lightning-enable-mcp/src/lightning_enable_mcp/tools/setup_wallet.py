@@ -84,7 +84,8 @@ PASTE_SECURITY_WARNING = (
 
 ACTIONS: tuple[str, ...] = ("status", "connect", "cancel")
 
-#: The config shape a human can paste by hand instead of using this tool.
+#: The config shape a person can write into the config file themselves, on the MCP server's
+#: machine, instead of using this tool.
 CONFIG_SHAPE = (
     '{ "wallets": { "nwcConnectionString": "nostr+walletconnect://<64-hex pubkey>'
     '?relay=wss://<relay>&secret=<64-hex>" } }'
@@ -680,7 +681,10 @@ async def _pending_status(
     if manager.pending is not pending:
         return json.dumps(_cancelled_body(), indent=2)
 
-    body = _save_and_report(
+    # Off the event loop: the config lock can be waited for, and the permission change on
+    # Windows runs a subprocess.
+    body = await asyncio.to_thread(
+        _save_and_report,
         connection_string,
         answer.relay,
         result,
@@ -881,8 +885,9 @@ async def _connect_nwc(
             "security": PASTE_SECURITY_WARNING,
         }, indent=2)
 
-    body = _save_and_report(
-        connection_string, parsed.relay_url, result, config_path, config_service, scrub=scrub
+    body = await asyncio.to_thread(
+        _save_and_report,
+        connection_string, parsed.relay_url, result, config_path, config_service, scrub=scrub,
     )
     body["security"] = PASTE_SECURITY_WARNING
     if body.get("saved"):
@@ -917,7 +922,12 @@ def _save_and_report(
             ),
             "configFile": str(config_path),
             "configFileShape": CONFIG_SHAPE,
-            "hint": "Add the connection string to the config file by hand using the shape above.",
+            "hint": (
+                "Nothing was saved. A person can add the connection string to the config file "
+                "themselves, on the machine running the MCP server and outside this "
+                "conversation, using the shape above; never paste it into the chat or send it "
+                "to the agent. Or fix the reason above and connect again."
+            ),
         }
 
     methods = result.get("methods") or []

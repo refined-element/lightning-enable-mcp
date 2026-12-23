@@ -32,6 +32,7 @@ recovery (sign in with the signup email, Settings, regenerate the key); it never
 paying again, because signup has no replay.
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -180,9 +181,9 @@ def _store_and_report(
         "path": config_file,
         "key": _CONFIG_KEY,
     }
-    config_errors = [e[len("config: "):] for e in attempts if e.startswith("config: ")]
-    if location == keys.LOCATION_CONFIG and not config_block["written"] and config_errors:
-        config_block["error"] = config_errors[0]
+    config_error = keys.config_error_from(attempts) if location == keys.LOCATION_CONFIG else None
+    if location == keys.LOCATION_CONFIG and not config_block["written"] and config_error:
+        config_block["error"] = config_error
     elif location != keys.LOCATION_CONFIG:
         config_block["error"] = (
             "another account's API key is configured on this server; it was left in place"
@@ -242,7 +243,7 @@ def _store_and_report(
         "activation": {"paid": paid, "amountSats": amount_paid},
         "apiKeyStorage": storage,
         "config": config_block,
-        "apiKeyNote": keys.storage_note(storage) + keys.HUMAN_ONLY,
+        "apiKeyNote": keys.storage_note(storage, config_error) + keys.HUMAN_ONLY,
         "message": (
             "Lightning Enable account activated. "
             + (
@@ -261,6 +262,59 @@ def _store_and_report(
 #: A paid signup whose key could not be stored (``shared/credential-boundary.json``).
 KEY_NOT_SAVED = "api_key_not_saved"
 KEY_NOT_SAVED_STAGE = "key_storage"
+
+#: ``keyNotReturned``: a paid signup answered 2xx without an API key.
+KEY_NOT_RETURNED = "api_key_not_returned"
+
+
+def _key_not_returned(
+    account: dict,
+    email: str,
+    receipt_written: "Optional[bool]",
+    amount_paid: "Optional[int]",
+    payment_receipt: "Optional[dict]",
+) -> dict:
+    """The fee is paid and the server answered 2xx, but with no API key: never a success.
+    Recovery is the dashboard; running the tool again would pay a second fee."""
+    dashboard = _dashboard_url(account)
+    reference = payment_receipt.get("reference") if isinstance(payment_receipt, dict) else None
+    payment_hash = reference if isinstance(reference, str) and reference else None
+    shown_email = _server_value(account.get("email", email))
+    return {
+        "success": False,
+        "error": KEY_NOT_RETURNED,
+        "stage": KEY_NOT_SAVED_STAGE,
+        "paid": True,
+        "accountCreated": True,
+        "retryable": False,
+        "receipt_written": receipt_written,
+        "email": shown_email,
+        "activation": {"paid": True, "amountSats": amount_paid},
+        "recovery": {
+            "method": "dashboard",
+            "dashboardUrl": dashboard,
+            "paymentHash": payment_hash,
+            "instructions": (
+                "The activation fee is paid; do not pay again. The server returned no API key, "
+                f"so a person signs in at {dashboard} with the signup email ({shown_email}) "
+                "using the emailed sign-in link, opens Settings, and regenerates the API key, "
+                "then puts it in this MCP server's configuration themselves and restarts the "
+                "server. If no account exists for that email, write to "
+                "support@lightningenable.com"
+                + (f" with the payment hash ({payment_hash})." if payment_hash else
+                   " with this email and the time of this call.")
+            ),
+        },
+        "warning": (
+            "The activation fee was paid. Do NOT run this tool again: it would pay a second "
+            "fee. Recover the key as described in recovery.instructions."
+        ),
+        "message": (
+            "Paid, and the server answered that the account was activated, but it returned no "
+            "API key, so nothing was stored. Do not pay again; recover the key from the "
+            "dashboard as described in recovery.instructions."
+        ),
+    }
 
 
 async def create_lightning_enable_account(
@@ -499,27 +553,30 @@ async def _create_account(
         if not isinstance(api_key, str) or not api_key:
             # Never echo the server body: it could carry a credential in a shape the scrub
             # does not know.
-            no_key: dict = {
+            if paid:
+                return json.dumps(
+                    _key_not_returned(
+                        account if isinstance(account, dict) else {}, email, receipt_written,
+                        amount_paid, _payment_receipt,
+                    ),
+                    indent=2,
+                )
+            return json.dumps({
                 "success": False,
                 "error": "Account activation completed but no apiKey was returned by the server.",
                 "receipt_written": receipt_written,
                 "activation": {"paid": paid, "amountSats": amount_paid},
-            }
-            if paid:
-                no_key["warning"] = (
-                    "The activation fee was paid. Do NOT re-run this tool or you may pay again: "
-                    "sign in to the Lightning Enable dashboard with this email, or contact "
-                    "support@lightningenable.com."
-                )
-            return json.dumps(no_key)
+            })
         # From here on the literal key is redacted from every result and log record.
         register_secret(api_key)
 
-        return json.dumps(
-            _store_and_report(account, api_key, email, config_path, receipt_written, paid,
-                              amount_paid),
-            indent=2,
+        # Off the event loop: the config lock can be waited for (up to its timeout) and the
+        # permission change on Windows runs a subprocess.
+        result = await asyncio.to_thread(
+            _store_and_report, account, api_key, email, config_path, receipt_written, paid,
+            amount_paid,
         )
+        return json.dumps(result, indent=2)
 
     except Exception as e:
         logger.warning(

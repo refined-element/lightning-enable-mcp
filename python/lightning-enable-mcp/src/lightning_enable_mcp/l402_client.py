@@ -23,6 +23,7 @@ from . import x402_lnbtc
 from ._redirect import resolve_redirect_location
 from ._url_redact import redact_url_for_display
 from ._version import USER_AGENT_PYTHON
+from .credential_store import describe_response_body
 from .ssrf_transport import build_ssrf_safe_async_transport
 from .wallet_errors import PaymentProofUnavailableError
 
@@ -998,8 +999,11 @@ class L402Client:
                 # the authorized retry failed. This is NOT a failed payment — surface the
                 # settled amount AND the paid token so the tool can tell the agent it ALREADY
                 # PAID and hand back the credential to reuse, never inviting a second payment.
+                # The body is parsed, its sensitive members registered and dropped, and the
+                # rest scrubbed BEFORE the cut (credential boundary, redaction rule 5).
                 err = L402Error(
-                    f"Request failed after payment: {response.status_code} {response.text[:200]}"
+                    f"Request failed after payment: {response.status_code} "
+                    f"{describe_response_body(response.text)}"
                 )
                 err.amount_paid = challenge.amount_sats
                 err.l402_token = raw_token
@@ -1014,7 +1018,9 @@ class L402Client:
 
         # Handle other error responses
         if response.status_code >= 400:
-            raise L402Error(f"Request failed: {response.status_code} {response.text[:200]}")
+            raise L402Error(
+                f"Request failed: {response.status_code} {describe_response_body(response.text)}"
+            )
 
         return response.text, None, None
 
@@ -1227,7 +1233,8 @@ class L402Client:
 
         if response.status_code >= 400:
             raise self._x402_paid_error(
-                f"Request failed after payment: {response.status_code} {response.text[:200]}",
+                f"Request failed after payment: {response.status_code} "
+                f"{describe_response_body(response.text)}",
                 amount_sats, signature, details,
             )
 

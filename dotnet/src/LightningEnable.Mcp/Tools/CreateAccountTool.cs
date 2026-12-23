@@ -166,8 +166,12 @@ public static class CreateAccountTool
                 // error can embed the full (untruncated) server response body.
                 // Contract redaction: sensitive members of any server body are redacted, then the
                 // patterns (merchant-key shape included) run, and only then is the text cut.
-                redactor.RegisterSensitive(fetch.Content);
-                var scrubbedError = Scrub(fetch.ErrorMessage ?? "Account activation failed.", 200, redactor);
+                // Rule 5: the raw body of the failed exchange is parsed and its sensitive members
+                // registered, and the copy of it in the error is decoded, stripped of those members
+                // and scrubbed string by string, so a key whose '+' the server wrote as \u002B is
+                // still matched. Truncation happens last, inside Scrub.
+                redactor.RegisterSensitive(fetch.FailureBody);
+                var scrubbedError = Scrub(SanitizedErrorText(fetch, redactor), 200, redactor);
 
                 // PAID BUT ACTIVATION FAILED — the activation fee left the wallet (or is in
                 // flight) yet no account came back. Mirrors Python's paid-but-retry-failed
@@ -190,7 +194,7 @@ public static class CreateAccountTool
                 {
                     var amountKnown = fetch.PaidAmountSats > 0;
                     var paidRedirect = fetch.RedirectLocation != null;
-                    return JsonSerializer.Serialize(new
+                    return redactor.Redact(JsonSerializer.Serialize(new
                     {
                         success = false,
                         // The client's paid-redirect text tells the caller to retry with the
@@ -229,13 +233,13 @@ public static class CreateAccountTool
                                  "flight, or the wallet settled it without returning a preimage (L402 needs one to prove " +
                                  "payment). Check the payment status with your wallet provider; do not re-pay."
                         }
-                    }, new JsonSerializerOptions { WriteIndented = true });
+                    }, new JsonSerializerOptions { WriteIndented = true }));
                 }
 
                 // Genuinely unpaid — the client bailed before spending anything (no wallet,
                 // budget refusal, unparseable challenge). Here a retry after fixing the wallet
                 // or config is the correct advice, and costs nothing.
-                return JsonSerializer.Serialize(new
+                return redactor.Redact(JsonSerializer.Serialize(new
                 {
                     success = false,
                     error = scrubbedError,
@@ -255,7 +259,7 @@ public static class CreateAccountTool
                         _ => "The signup endpoint returned an error before any payment was made. The email may already have " +
                              "an account, or the service is unavailable."
                     }
-                });
+                }));
             }
 
             // Parse the account payload the server returned after payment.
@@ -281,13 +285,10 @@ public static class CreateAccountTool
             var apiKey = FirstPartyPaymentGate.GetString(account,"apiKey");
             if (string.IsNullOrEmpty(apiKey))
             {
-                return JsonSerializer.Serialize(new
-                {
-                    success = false,
-                    error = "Account activation completed but no apiKey was returned by the server.",
-                    receipt_written = fetch.PaidAmountSats > 0 ? (bool?)(receiptScope.ReceiptWritten ?? false) : null,
-                    activation = new { paid = fetch.PaidAmountSats > 0, amountSats = fetch.PaidAmountSats }
-                });
+                // Contract keyNotReturned: paid, the server says the account exists, no key came
+                // back. Never a success, and never a hint that running the tool again helps.
+                redactor.RegisterSensitive(fetch.Content);
+                return Finish(redactor, KeyNotReturnedResult(account, email, fetch, receiptScope));
             }
 
             // Self-bootstrapping payoff: store the key (never returned) where the API-key-gated
@@ -332,15 +333,18 @@ public static class CreateAccountTool
                 ["written"] = inConfig,
                 ["path"] = Path.GetFullPath(configPath),
                 ["key"] = ConfigKey,
-                ["error"] = inConfig
-                    ? null
-                    : plan.Location == MerchantKeyStore.LocationKeyFile
-                        ? AnotherKeyConfigured
-                        : stored.Written
-                            ? "The config file could not be updated safely, so it was left as it was; the key was saved "
-                              + "to apiKeyStorage.path instead."
-                            : "Not written: see apiKeyStorage.error.",
             };
+            // Contract apiKeyStorage._nulls: the signup config block omits error when there is none.
+            // "Another key" wording only when the slot (or the environment) really holds one.
+            if (!inConfig)
+            {
+                config["error"] = !stored.Written
+                    ? "Not written: see apiKeyStorage.error."
+                    : stored.ConfigFallbackReason is { } why
+                        ? $"The config file could not be updated ({why}), so it was left as it was; the key was saved "
+                          + "to apiKeyStorage.path instead."
+                        : AnotherKeyConfigured;
+            }
 
             if (!stored.Written)
             {
@@ -399,8 +403,11 @@ public static class CreateAccountTool
                 ["apiKeyNote"] = note,
                 ["message"] = "Lightning Enable account activated. "
                               + (stored.Location == MerchantKeyStore.LocationKeyFile
-                                  ? "This server keeps using the key it already has; the new account's key is stored "
-                                    + "separately (see apiKeyNote)."
+                                  ? stored.ConfigFallbackReason != null
+                                      ? "The config file could not be updated, so the new account's key is stored in a "
+                                        + "separate file (see apiKeyNote)."
+                                      : "This server keeps using the key it already has; the new account's key is stored "
+                                        + "separately (see apiKeyNote)."
                                   : stored.Active
                                   ? "Restart the MCP server to unlock the producer and agent-marketplace tools "
                                     + "(l402_producer and agent-to-agent commerce tools). After the restart, l402_producer "
@@ -481,8 +488,92 @@ public static class CreateAccountTool
 
     private static readonly JsonSerializerOptions Indented = new() { WriteIndented = true };
 
+    /// <summary>
+    /// Redacts every string of the result on its decoded text (registered literals, then the key
+    /// patterns), then serializes, then runs the same pass over the serialized text.
+    /// </summary>
     private static string Finish(SecretRedactor redactor, JsonObject result) =>
-        redactor.Redact(result.ToJsonString(Indented));
+        redactor.Redact(CredentialRedaction.RedactStrings(result, redactor.Redact)!.ToJsonString(Indented));
+
+    /// <summary>
+    /// The client's error text with the server body it embeds replaced by a decoded copy whose
+    /// sensitive members are dropped and whose strings are redacted one by one (rule 5).
+    /// </summary>
+    internal static string SanitizedErrorText(L402FetchResult fetch, SecretRedactor redactor)
+    {
+        var message = fetch.ErrorMessage ?? "Account activation failed.";
+        var body = fetch.FailureBody;
+        if (string.IsNullOrEmpty(body)) return message;
+        string sanitized;
+        try
+        {
+            var parsed = JsonNode.Parse(body);
+            var stripped = CredentialRedaction.WithoutSensitiveMembers(parsed);
+            sanitized = CredentialRedaction.RedactStrings(stripped, redactor.Redact)?.ToJsonString(RelaxedJson) ?? "";
+        }
+        catch (JsonException)
+        {
+            sanitized = redactor.Redact(body);
+        }
+        return message.Contains(body, StringComparison.Ordinal)
+            ? message.Replace(body, sanitized, StringComparison.Ordinal)
+            : redactor.Redact(message);
+    }
+
+    private static readonly JsonSerializerOptions RelaxedJson =
+        new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+    /// <summary>SHA-256 of the preimage in an L402 token (<c>macaroon:preimage</c> or a bare preimage), or null.</summary>
+    private static string? PaymentHashOf(string? token)
+    {
+        var preimage = token?[(token.LastIndexOf(':') + 1)..].Trim();
+        if (preimage is not { Length: 64 } || !preimage.All(Uri.IsHexDigit)) return null;
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Convert.FromHexString(preimage))).ToLowerInvariant();
+    }
+
+    /// <summary>Contract <c>keyNotReturned</c> for the signup.</summary>
+    private static JsonObject KeyNotReturnedResult(JsonElement account, string email, L402FetchResult fetch,
+        PaymentReceiptScope receiptScope)
+    {
+        var accountEmail = FirstPartyPaymentGate.GetString(account, "email") ?? email;
+        var dashboardUrl = FirstPartyPaymentGate.GetString(account, "dashboardUrl");
+        var dashboard = string.IsNullOrWhiteSpace(dashboardUrl)
+            ? $"{FirstPartyOrigin.ResolveApiBaseUrl()}/dashboard"
+            : dashboardUrl;
+        const string never = " The activation is already paid and the account exists: do not pay again, and do not "
+                             + "call create_lightning_enable_account again for this email.";
+        return new JsonObject
+        {
+            ["success"] = false,
+            ["error"] = "api_key_not_returned",
+            ["stage"] = MerchantKeyNotSavedStage,
+            ["paid"] = true,
+            ["accountCreated"] = true,
+            ["retryable"] = false,
+            ["phase"] = "paid",
+            ["recovery"] = new JsonObject
+            {
+                ["method"] = "dashboard",
+                ["dashboardUrl"] = dashboard,
+                ["paymentHash"] = PaymentHashOf(fetch.L402Token),
+                ["instructions"] =
+                    $"Sign in at {dashboard} with {accountEmail} (a sign-in link is emailed to that address), open "
+                    + "Settings, and regenerate the API key. A person then sets the new key as LIGHTNING_ENABLE_API_KEY "
+                    + "in the MCP server's environment (or lightningEnableApiKey in its config file) and restarts the "
+                    + "server." + never,
+            },
+            ["receipt_written"] = fetch.PaidAmountSats > 0 ? (bool?)(receiptScope.ReceiptWritten ?? false) : null,
+            ["email"] = accountEmail,
+            ["activation"] = new JsonObject { ["paid"] = true, ["amountSats"] = fetch.PaidAmountSats },
+            ["apiKeyStorage"] = MerchantKeyStore.ToJson(
+                new KeyStorage(false, MerchantKeyStore.LocationNone, null, false,
+                    "The server's answer carried no API key, so none was stored."), includeReplacedRotatedKey: false),
+            ["message"] = "Paid, and the server reports the Lightning Enable account as created, but its answer carried "
+                          + "no API key, so none could be stored. Recover the key from the dashboard as described in "
+                          + "recovery.instructions." + never,
+            ["warning"] = "Do NOT re-run this tool for this email: the activation fee was already paid.",
+        };
+    }
 
     /// <summary>Where the key is, said to a person; never the key, never "read the file" to an agent.</summary>
     private const string PersonOpensTheFile =
@@ -499,6 +590,16 @@ public static class CreateAccountTool
                        ? "and it is the active key once the server restarts. "
                        : $"but it is not active: {CredentialEnvironment.ApiKey} in the server's environment names another "
                          + "key and wins. To use this account, a person replaces that variable's value and restarts the server. ")
+                   + PersonOpensTheFile;
+        }
+        if (stored.ConfigFallbackReason is { } why)
+        {
+            return lead + $"The config file could not be updated ({why}), so the key was saved separately in "
+                   + $"{stored.Path} on the machine running the MCP server, readable only by the account that runs it. "
+                   + (stored.Active
+                       ? $"It is active: {CredentialEnvironment.ApiKey} in the server's environment is this same key. "
+                       : $"It is not active yet: a person fixes the config file and sets {ConfigKey} to the file's "
+                         + $"contents, or sets {CredentialEnvironment.ApiKey} to them, and restarts the server. ")
                    + PersonOpensTheFile;
         }
         return lead + "Another account's key is already configured, so this one was saved separately in "

@@ -15,7 +15,7 @@ namespace LightningEnable.Mcp.Tests.Tools;
 /// (never overwriting another account's key), and never returns the key
 /// (<c>shared/credential-boundary.json</c>).
 /// </summary>
-public class CreateAccountToolTests : IDisposable
+public partial class CreateAccountToolTests : IDisposable
 {
     private readonly Mock<IL402HttpClient> _l402ClientMock = new();
     private readonly Mock<IBudgetService> _budgetServiceMock = new();
@@ -449,7 +449,7 @@ public class CreateAccountToolTests : IDisposable
 
         var json = JsonDocument.Parse(result);
         json.RootElement.GetProperty("success").GetBoolean().Should().BeFalse();
-        json.RootElement.GetProperty("error").GetString().Should().Contain("no apiKey");
+        json.RootElement.GetProperty("error").GetString().Should().Be("api_key_not_returned");
     }
 
     [Fact]
@@ -577,10 +577,10 @@ public class CreateAccountToolTests : IDisposable
     [Fact]
     public async Task KeyNotSavedAfterPayment_ReportsPaidAndCreated_NamesDashboardRecovery_NeverSuggestsPayingAgain()
     {
-        // Every place the key can go fails: the config is unparseable (never overwritten) and the
-        // fallback key file's path is occupied by a directory.
+        // Every place the key can go fails: the config is unparseable (never overwritten) and every
+        // key-file write fails.
         File.WriteAllText(ConfigPath, "fixture-string-not-json {");
-        Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(ConfigPath)!, "account-123.key"));
+        using var blocked = CredentialBoundary.BlockKeyFiles();
         SetupSuccessfulFetch();
 
         var result = await CreateAccount(

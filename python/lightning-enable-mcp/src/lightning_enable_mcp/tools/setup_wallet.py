@@ -37,7 +37,7 @@ import logging
 import os
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs
@@ -98,7 +98,7 @@ class NwcConnectionInfo:
 
     wallet_pubkey: str
     relays: tuple[str, ...]
-    secret: str
+    secret: str = field(repr=False)
     lud16: str | None = None
 
     @property

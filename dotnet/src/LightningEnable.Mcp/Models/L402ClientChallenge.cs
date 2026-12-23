@@ -12,6 +12,8 @@ namespace LightningEnable.Mcp.Models;
 /// </summary>
 public record L402ClientChallenge
 {
+    public override string ToString() => SafeRecordText.Of(this); // never prints a secret member
+
     /// <summary>
     /// The authentication scheme (L402 or LSAT for legacy).
     /// </summary>
@@ -79,6 +81,8 @@ public record L402ClientChallenge
 /// </summary>
 public record MppClientChallenge
 {
+    public override string ToString() => SafeRecordText.Of(this); // never prints a secret member
+
     /// <summary>
     /// BOLT11 Lightning invoice that must be paid to obtain the preimage.
     /// Modern profile: decoded from the request param's methodDetails.invoice.
@@ -508,6 +512,8 @@ public static class PaymentChallengeParser
 /// </summary>
 public record L402FetchResult
 {
+    public override string ToString() => SafeRecordText.Of(this); // never prints a secret member
+
     /// <summary>
     /// Whether the request was successful (2xx status code).
     /// </summary>

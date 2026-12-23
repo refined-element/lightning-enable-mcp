@@ -589,7 +589,8 @@ class TestLock:
         assert result["error"] == "signup_busy" and result["stage"] == "signup_lock", raw
         assert result["retryable"] is True and result["paid"] == "unknown"
         assert result["paidThisCall"] is False
-        assert str(lock) not in raw
+        # Decoded values: in the raw JSON a Windows path is escaped, so ``raw`` proves nothing.
+        assert all(str(lock) not in value for _, value in _strings(result))
         assert server.requests == [] and wallet.pay_invoice.await_count == 0
 
     async def test_two_calls_at_once_one_is_busy_or_waits_and_one_fee(self, tmp_path):
@@ -638,9 +639,18 @@ class TestBoundary:
         server.script = ["500"]
         result, raw = await run(tmp_path, client)
         data = read_state(tmp_path)
+        # The state's CONTENTS never reach a result. Its PATH does, by design, but only as
+        # recovery.stateFile. Checked on the decoded values: in the raw JSON text a Windows
+        # path's backslashes are escaped, so a substring test on ``raw`` proves nothing there.
+        path = str(state_file(tmp_path))
+        assert result["recovery"]["stateFile"] == path
+        for where, value in _strings(result):
+            for secret in (data["preimage"], data["macaroon"], data["invoice"]):
+                assert secret not in value, where
+            if path in value:
+                assert where == ("recovery", "stateFile"), where
         for secret in (data["preimage"], data["macaroon"], data["invoice"]):
             assert secret not in raw
-        assert str(state_file(tmp_path)) not in raw
         assert wallet.pay_invoice.await_count == 1
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
@@ -695,3 +705,15 @@ class TestExistingBehaviour:
 
         assert result["success"] is False and result["error"] == "storage_not_durable", raw
         assert server.requests == [] and wallet.pay_invoice.await_count == 0
+
+
+def _strings(value, where=()):
+    """Every string in a decoded result, with the member path that holds it."""
+    if isinstance(value, str):
+        yield where, value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield from _strings(item, where + (key,))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            yield from _strings(item, where + (index,))

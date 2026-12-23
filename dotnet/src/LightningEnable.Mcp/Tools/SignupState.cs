@@ -11,8 +11,8 @@ namespace LightningEnable.Mcp.Tools;
 /// Contract <c>signupState</c> (<c>shared/credential-boundary.json</c>): one file per API base
 /// URL and email, <c>signup/signup-&lt;hash&gt;.json</c> beside config.json, owner-only, written
 /// through the one credential-file writer. Both ports write the same fields, so a signup
-/// started by one can be finished by the other. The phase only moves forward, except
-/// <c>paying</c> → <c>challenge</c> when the wallet provably was never asked.
+/// started by one can be finished by the other. The phase only moves forward: a
+/// <c>paying</c> state is never stepped back, deleted or given a new invoice.
 /// </summary>
 internal sealed class SignupState
 {
@@ -66,23 +66,49 @@ internal sealed class SignupState
     public string? CompletedAt { get; set; }
 
     /// <summary>
-    /// The API base URL without trailing slashes, its scheme and host lowercased (the port and
-    /// path are kept as written).
+    /// Contract <c>signupState.hash</c>, ASCII-only so both ports agree on every input: ASCII
+    /// whitespace (space, tab, CR, LF) trimmed, trailing '/' removed, the scheme and authority
+    /// lowercased (A-Z only), the path kept as given.
     /// </summary>
     public static string NormalizeApiUrl(string apiUrl)
     {
-        var url = apiUrl.Trim().TrimEnd('/');
+        var url = AsciiTrim(apiUrl).TrimEnd('/');
         var schemeEnd = url.IndexOf("://", StringComparison.Ordinal);
         if (schemeEnd < 0) return url;
         var authorityStart = schemeEnd + 3;
         var pathStart = url.IndexOf('/', authorityStart);
         var authority = pathStart < 0 ? url[authorityStart..] : url[authorityStart..pathStart];
-        // Lowercase the host, never user info (there is none on an API base URL) or the port digits.
         var rest = pathStart < 0 ? "" : url[pathStart..];
-        return url[..schemeEnd].ToLowerInvariant() + "://" + authority.ToLowerInvariant() + rest;
+        return AsciiLower(url[..schemeEnd]) + "://" + AsciiLower(authority) + rest;
     }
 
-    public static string NormalizeEmail(string email) => email.Trim().ToLowerInvariant();
+    /// <summary>
+    /// The hashed API URL from a raw <c>LIGHTNING_ENABLE_API_URL</c> value: trimmed (ASCII
+    /// whitespace) BEFORE the placeholder check, blank or an unexpanded <c>${...}</c> means the
+    /// production default, then <see cref="NormalizeApiUrl"/>. Both ports do exactly this.
+    /// </summary>
+    public static string ApiUrlFromEnvironment(string? raw)
+    {
+        var value = AsciiTrim(raw ?? string.Empty);
+        if (value.Length == 0 || value.StartsWith("${", StringComparison.Ordinal))
+            value = FirstPartyOrigin.DefaultApiBaseUrl;
+        return NormalizeApiUrl(value);
+    }
+
+    /// <summary>Trimmed (ASCII whitespace only) and lowercased (A-Z only).</summary>
+    public static string NormalizeEmail(string email) => AsciiLower(AsciiTrim(email));
+
+    /// <summary>Trims space, tab, CR and LF only (never other whitespace).</summary>
+    internal static string AsciiTrim(string value) => value.Trim(' ', '\t', '\r', '\n');
+
+    /// <summary>Lowercases A-Z only; every other character is kept as it is.</summary>
+    internal static string AsciiLower(string value)
+    {
+        var chars = value.ToCharArray();
+        for (var i = 0; i < chars.Length; i++)
+            if (chars[i] is >= 'A' and <= 'Z') chars[i] = (char)(chars[i] + 32);
+        return new string(chars);
+    }
 
     public static string HashFor(string normalizedApiUrl, string normalizedEmail) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalizedApiUrl + "|" + normalizedEmail)))
@@ -91,11 +117,16 @@ internal sealed class SignupState
     public static string FileNameFor(string normalizedApiUrl, string normalizedEmail) =>
         $"signup-{HashFor(normalizedApiUrl, normalizedEmail)}.json";
 
-    /// <summary>Only a <c>challenge</c> the wallet never saw can expire.</summary>
-    public bool IsExpired(DateTimeOffset now) =>
-        Phase == Challenge
-        && DateTimeOffset.TryParse(ExpiresAt, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var expires)
-        && expires <= now;
+    /// <summary>Only a <c>challenge</c> can be dropped as expired (contract phases.challenge).</summary>
+    public bool IsExpired(DateTimeOffset now) => Phase == Challenge && InvoiceExpired(now);
+
+    /// <summary>
+    /// Whether the saved invoice's own deadline has passed (any phase). An unreadable deadline
+    /// counts as expired: a paying state then pays nothing (contract phases.paying).
+    /// </summary>
+    public bool InvoiceExpired(DateTimeOffset now) =>
+        !DateTimeOffset.TryParse(ExpiresAt, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var expires)
+        || expires <= now;
 
     /// <summary>
     /// Reads the state for this API URL and email. Null when there is no file. A file that
@@ -161,26 +192,24 @@ internal sealed class SignupState
         Invoice = null;
         Macaroon = null;
         Preimage = null;
+        // Contract phases.paid: the done state never keeps pendingKeySha256 (the key* fields
+        // describe the key actually written, or nothing).
+        PendingKeySha256 = null;
         CompletedAt = now.UtcDateTime.ToString("O", CultureInfo.InvariantCulture);
         Save();
     }
 
     /// <summary>
-    /// Writes the state, re-reading the file first: a save never moves the phase backwards,
-    /// except <c>paying</c> → <c>challenge</c> when <paramref name="allowDowngradeFromPaying"/>
-    /// is set AND the file still says <c>paying</c>.
+    /// Writes the state, re-reading the file first: a save never moves the phase backwards
+    /// (contract phases.paying: a paying state is never stepped back to challenge).
     /// </summary>
-    public void Save(bool allowDowngradeFromPaying = false)
+    public void Save()
     {
         var directory = Path.GetDirectoryName(FilePath)!;
         var onDisk = Load(directory, ApiUrl, Email, out _);
         if (onDisk != null && Rank(onDisk.Phase) > Rank(Phase))
-        {
-            var permitted = allowDowngradeFromPaying && onDisk.Phase == Paying && Phase == Challenge;
-            if (!permitted)
-                throw new ProducerSellUrl.ClaimStateConflictException(
-                    $"The signup state moved to '{onDisk.Phase}' elsewhere; not overwriting it with '{Phase}'.");
-        }
+            throw new ProducerSellUrl.ClaimStateConflictException(
+                $"The signup state moved to '{onDisk.Phase}' elsewhere; not overwriting it with '{Phase}'.");
 
         var o = new JsonObject
         {
@@ -198,7 +227,7 @@ internal sealed class SignupState
         if (KeyLocation != null) o["keyLocation"] = KeyLocation;
         if (KeyPath != null) o["keyPath"] = KeyPath;
         if (KeySha256 != null) o["keySha256"] = KeySha256;
-        if (PendingKeySha256 != null) o["pendingKeySha256"] = PendingKeySha256;
+        if (PendingKeySha256 != null && Phase != Done) o["pendingKeySha256"] = PendingKeySha256;
         if (ChallengedAt != null) o["challengedAt"] = ChallengedAt;
         if (CompletedAt != null) o["completedAt"] = CompletedAt;
         if (TokenExpiresAt != null) o["tokenExpiresAt"] = TokenExpiresAt;

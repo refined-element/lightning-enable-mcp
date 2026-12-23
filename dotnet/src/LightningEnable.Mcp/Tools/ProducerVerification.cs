@@ -1,3 +1,4 @@
+using LightningEnable.Mcp.Models;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using LightningEnable.Mcp.Services;
@@ -412,7 +413,10 @@ internal static class ProducerVerification
     internal sealed record TokenStorage(bool Written, string Path, string? Error);
 
     /// <summary>A token read back from its file.</summary>
-    internal sealed record StoredToken(string Token, string Path, string? Source);
+    internal sealed record StoredToken(string Token, string Path, string? Source)
+    {
+        public override string ToString() => SafeRecordText.Of(this); // never prints a secret member
+    }
 
     /// <summary>
     /// <c>verification-&lt;proxyId&gt;.json</c> beside config.json; the id lowercased, anything but
@@ -426,8 +430,7 @@ internal static class ProducerVerification
 
     internal static string ConfigPathOrDefault(string? configPath) => !string.IsNullOrWhiteSpace(configPath)
         ? configPath
-        : System.IO.Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".lightning-enable", "config.json");
+        : HomePaths.ConfigFilePath();
 
     /// <summary>Writes the token owner-only. Never throws; reports where it went or why it did not.</summary>
     internal static TokenStorage StoreToken(string? configPath, string proxyId, string token, string source)

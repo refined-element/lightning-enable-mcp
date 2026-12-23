@@ -23,7 +23,7 @@ namespace LightningEnable.Mcp.Services;
 /// The operation id is <c>SHA256(normalized bolt11)</c> — a stable, non-secret key. The raw
 /// invoice, preimage, macaroon, and connection string are never persisted.
 /// </summary>
-public sealed class IdempotentWalletService : IWalletService
+public sealed class IdempotentWalletService : IWalletService, IPaymentLookup
 {
     private readonly IWalletService _inner;
     private readonly IOperationLedger _ledger;
@@ -42,7 +42,7 @@ public sealed class IdempotentWalletService : IWalletService
         var operationId = DeriveOperationId(bolt11);
 
         // Idempotency gate: refuse to re-submit an invoice already in a money-moving state.
-        var existing = _ledger.Lookup(operationId);
+        var existing = _ledger.LookupDurable(operationId); // from disk: another process may have paid it
         if (existing is not null && IsMoneyMoving(existing.State))
         {
             return NwcPaymentResult.Failed(
@@ -313,4 +313,10 @@ public sealed class IdempotentWalletService : IWalletService
         }
         catch { return null; }
     }
+
+    /// <summary>Forwards a payment lookup to the wrapped wallet; Unsupported when it has none.</summary>
+    public Task<PaymentLookupResult> LookupOutgoingPaymentAsync(string paymentHashHex, CancellationToken cancellationToken = default)
+        => _inner is IPaymentLookup lookup
+            ? lookup.LookupOutgoingPaymentAsync(paymentHashHex, cancellationToken)
+            : Task.FromResult(PaymentLookupResult.Unsupported);
 }

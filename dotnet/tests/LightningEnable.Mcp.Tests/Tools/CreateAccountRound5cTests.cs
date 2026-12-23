@@ -170,7 +170,9 @@ public partial class CreateAccountToolTests
             case "paying":
                 json.GetProperty("error").GetString().Should().Be("payment_state_unknown", raw);
                 json.GetProperty("paidThisCall").ValueKind.Should().Be(JsonValueKind.False);
-                json.GetProperty("recovery").GetProperty("tokenExpiresAt").GetString().Should().Be(RefTokenExpiry);
+                // Round 6: a final answer (retryable false) carries the final recovery shape.
+                json.GetProperty("recovery").GetProperty("method").GetString().Should().Be("support");
+                json.GetProperty("recovery").TryGetProperty("retryDeadlineNote", out _).Should().BeFalse();
                 PayCount.Should().Be(0);
                 _signup.Posts.Should().BeEmpty();
                 break;

@@ -45,6 +45,14 @@ public interface IOperationLedger
     /// through to disk so it is correct after a restart.</summary>
     OperationRecord? Lookup(string operationId);
 
+    /// <summary>
+    /// Latest known state for the operation id, read FROM DISK now (the current and the rotated
+    /// file), never from a per-process cache, so a line another process wrote since this one
+    /// loaded is seen. A record this process holds whose append failed counts too. Used where a
+    /// decision must not rest on a stale cache (contract <c>signupState.phases.paying</c>).
+    /// </summary>
+    OperationRecord? LookupDurable(string operationId);
+
     /// <summary>Records that an operation was submitted to the wallet, BEFORE the wallet
     /// call — so a crash immediately after submission still leaves a durable record.</summary>
     void RecordSubmitted(string operationId, long amountSats, string provider);
@@ -78,8 +86,7 @@ public sealed class OperationLedger : IOperationLedger
     public OperationLedger(IBudgetConfigurationService? configService = null)
     {
         var dir = TryGetConfigDir(configService)
-            ?? System.IO.Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".lightning-enable");
+            ?? HomePaths.LightningEnableDirectory();
         _path = System.IO.Path.Combine(dir, "operations.jsonl");
         _maxBytes = DefaultMaxBytes;
     }
@@ -103,6 +110,23 @@ public sealed class OperationLedger : IOperationLedger
         }
     }
 
+    public OperationRecord? LookupDurable(string operationId)
+    {
+        if (string.IsNullOrEmpty(operationId)) return null;
+        lock (_lock)
+        {
+            EnsureLoaded();
+            var onDisk = ReadFromDisk(operationId);
+            if (onDisk != null)
+            {
+                _index![operationId] = onDisk; // the cache catches up with the file
+                return onDisk;
+            }
+            // Not on disk: this process may still hold a record whose append failed.
+            return _index!.TryGetValue(operationId, out var rec) ? rec : null;
+        }
+    }
+
     public void RecordSubmitted(string operationId, long amountSats, string provider)
         => Write(operationId, OperationState.Submitted, amountSats, paymentHash: null, provider);
 
@@ -115,7 +139,9 @@ public sealed class OperationLedger : IOperationLedger
         lock (_lock)
         {
             EnsureLoaded();
-            if (_index!.TryGetValue(operationId, out var rec) && BlocksResubmission(rec.State))
+            // Another process may have written a line since this one loaded the file.
+            var rec = LookupDurable(operationId);
+            if (rec != null && BlocksResubmission(rec.State))
             {
                 existing = rec;
                 return false;
@@ -205,6 +231,20 @@ public sealed class OperationLedger : IOperationLedger
     {
         if (_index != null) return;
         _index = new Dictionary<string, OperationRecord>(StringComparer.Ordinal);
+        ReadLines(null, rec => _index[rec.OperationId] = rec);
+    }
+
+    /// <summary>The latest record for one id in the files as they are now, or null.</summary>
+    private OperationRecord? ReadFromDisk(string operationId)
+    {
+        OperationRecord? latest = null;
+        ReadLines(operationId, rec => latest = rec);
+        return latest;
+    }
+
+    /// <summary>Every parseable line (only <paramref name="onlyId"/>'s when given), oldest first.</summary>
+    private void ReadLines(string? onlyId, Action<OperationRecord> onRecord)
+    {
         try
         {
             foreach (var p in new[] { _path + ".1", _path })
@@ -221,13 +261,14 @@ public sealed class OperationLedger : IOperationLedger
                         var stateStr = obj["state"]?.GetValue<string>();
                         if (string.IsNullOrEmpty(id) || !TryParseState(stateStr, out var state))
                             continue;
+                        if (onlyId != null && !string.Equals(id, onlyId, StringComparison.Ordinal)) continue;
                         var amount = obj["amountSats"]?.GetValue<long>() ?? 0;
                         var hash = obj["paymentHash"]?.GetValue<string>();
                         var paymentId = obj["paymentId"]?.GetValue<string>();
                         var quoteId = obj["quoteId"]?.GetValue<string>();
                         var txId = obj["txId"]?.GetValue<string>();
                         // Last line wins — the file is append-only in chronological order.
-                        _index[id] = new OperationRecord(id, state, amount, hash, paymentId, quoteId, txId);
+                        onRecord(new OperationRecord(id, state, amount, hash, paymentId, quoteId, txId));
                     }
                     catch { /* skip a torn/partial line rather than fail the whole load */ }
                 }

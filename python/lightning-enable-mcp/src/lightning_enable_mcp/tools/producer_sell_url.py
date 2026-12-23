@@ -67,6 +67,7 @@ from ..credential_store import (
     ensure_private_directory,
     redact_secrets,
     register_issued_key,
+    register_scoped_secret,
     register_sensitive_members,
     release_lock_file,
     secret_scope,
@@ -236,7 +237,23 @@ def retry_deadline_note(
     deadline is the server's own ``tokenExpiresAt`` from the 402 when it sent one; an older
     server sends none, and then no timestamp is printed (the invoice's ``expiresAt`` is never
     this deadline)."""
-    when = f"; the challenge was issued at {challenged_at}" if challenged_at else ""
+    from ._signup_state import deadline_passed
+
+    if token_expires_at and deadline_passed(token_expires_at):
+        return (
+            f"This claim's paid token expired at {token_expires_at} (the tokenExpiresAt the "
+            "server stated with the challenge). The invoice's expiry is not this deadline. A "
+            "replay with the same arguments is most likely refused now (invalid_l402_token): "
+            "the payment is not lost and the account may already exist, but the API key can no "
+            "longer be re-issued through this tool. Recovery is the dashboard: sign in with the "
+            "claim's recovery email and regenerate the API key; with no recovery email, write "
+            "to support@lightningenable.com with the payment hash. Never pay again for the "
+            "same claim."
+        )
+    from ._signup_state import normalize_timestamp
+
+    issued = normalize_timestamp(challenged_at) if challenged_at else None
+    when = f"; the challenge was issued at {issued}" if issued else ""
     window = (
         f"until {token_expires_at} (the tokenExpiresAt the server stated with the challenge)"
         if token_expires_at
@@ -257,6 +274,14 @@ def retry_deadline_note(
 
 def retry_window_sentence(state: "ClaimState") -> str:
     """The retry promise in a paid claim's messages, with the same deadline as the note."""
+    from ._signup_state import deadline_passed
+
+    if state.token_expires_at and deadline_passed(state.token_expires_at):
+        return (
+            f" The paid token expired at {state.token_expires_at} (the server's "
+            "tokenExpiresAt), so a retry is most likely refused now; see "
+            "keyRecovery.retryDeadlineNote."
+        )
     window = (
         f"until {state.token_expires_at} (the server's tokenExpiresAt)"
         if state.token_expires_at
@@ -309,10 +334,9 @@ class ClaimHttpResponse:
 
 
 def _api_base_url() -> str:
-    base = (os.getenv("LIGHTNING_ENABLE_API_URL") or "").strip()
-    if not base or base.startswith("${"):
-        base = _DEFAULT_BASE_URL
-    return base.rstrip("/")
+    from ._signup_state import resolve_api_base
+
+    return resolve_api_base(os.getenv("LIGHTNING_ENABLE_API_URL"))
 
 
 class ProducerClaimClient:
@@ -411,13 +435,13 @@ class ClaimState:
     directory: Path
     body: str
     claim_url: Optional[str] = None
-    invoice: Optional[str] = None
-    macaroon: Optional[str] = None
+    invoice: Optional[str] = field(default=None, repr=False)
+    macaroon: Optional[str] = field(default=None, repr=False)
     payment_hash: Optional[str] = None
     expires_at: Optional[str] = None
     price_sats: int = 0
     phase: str = CHALLENGE
-    preimage: Optional[str] = None
+    preimage: Optional[str] = field(default=None, repr=False)
     proxy_id: Optional[str] = None
     proxy_url: Optional[str] = None
     manifest_url: Optional[str] = None
@@ -447,19 +471,27 @@ class ClaimState:
 
     def is_expired(self, now: datetime) -> bool:
         """Only a ``challenge`` the wallet never saw can expire."""
-        if self.phase != CHALLENGE or not self.expires_at:
+        if self.phase != CHALLENGE:
             return False
+        return self.invoice_expired(now, unknown=False)
+
+    def invoice_expired(self, now: datetime, unknown: bool = True) -> bool:
+        """Whether the saved invoice's own deadline has passed. ``unknown`` is the answer
+        when there is no readable deadline: by default passed, so an invoice of unknown age
+        is never paid (a ``challenge`` keeps its old rule: kept)."""
+        if not self.expires_at:
+            return unknown
         try:
             expires = datetime.fromisoformat(self.expires_at.replace("Z", "+00:00"))
         except ValueError:
             # .NET round-trip timestamps carry 7 fractional digits; trim to microseconds.
             m = re.match(r"^(.*?\.\d{6})\d*(.*)$", self.expires_at)
             if not m:
-                return False
+                return unknown
             try:
                 expires = datetime.fromisoformat((m.group(1) + m.group(2)).replace("Z", "+00:00"))
             except ValueError:
-                return False
+                return unknown
         if expires.tzinfo is None:
             expires = expires.replace(tzinfo=timezone.utc)
         return expires <= now
@@ -488,7 +520,13 @@ class ClaimState:
         state.token_expires_at = normalize_timestamp(data.get("tokenExpiresAt"))
         state.price_sats = int(data.get("priceSats") or 0)
         state.phase = data.get("phase") or CHALLENGE
+        state.register_token()
         return state
+
+    def register_token(self) -> None:
+        """The saved macaroon and preimage are literal secrets for the rest of this call."""
+        register_scoped_secret(self.macaroon if isinstance(self.macaroon, str) else None)
+        register_scoped_secret(self.preimage if isinstance(self.preimage, str) else None)
 
     def mark_redeemed(
         self,
@@ -510,6 +548,7 @@ class ClaimState:
     def save(self, allow_downgrade_from_paying: bool = False) -> None:
         """Write the state, re-reading the file first: never move the phase backwards, except
         ``paying`` -> ``challenge`` when allowed AND the file still says ``paying``."""
+        self.register_token()
         directory = self._file.parent
         ensure_private_directory(directory)
 
@@ -689,14 +728,44 @@ def _recovery_block(state: ClaimState) -> dict:
             "history for the payment hash, then contact support@lightningenable.com with the "
             "payment hash only. Keep the saved claim state: do not open, edit or share it."
         )
+    note = retry_deadline_note(state.challenged_at, state.token_expires_at)
     return {
         "paymentSpent": True if state.preimage else "unknown",
         "paymentHash": state.payment_hash,
         "stateFile": state.file_path,
         "tokenExpiresAt": state.token_expires_at,
         "instructions": instructions,
-        "retryDeadlineNote": retry_deadline_note(state.challenged_at, state.token_expires_at),
+        "retryDeadlineNote": note,
     }
+
+
+def _final_recovery(state: ClaimState) -> dict:
+    """The recovery block of a FINAL paid answer (``retryable: false``): who to contact, with
+    the payment hash. A same-argument retry cannot make progress, so no retry block
+    (``paymentSpent``/``stateFile``/``retryDeadlineNote``) is given."""
+    if state.preimage:
+        instructions = (
+            "The claim payment is spent; do not pay again and do not change the arguments or "
+            "claim again (a different body is a new claim and a new payment). Write to "
+            f"support@lightningenable.com with the payment hash ({state.payment_hash}), never "
+            "the saved claim state's contents."
+        )
+    else:
+        instructions = (
+            f"Check the wallet's payment history for the payment hash ({state.payment_hash}), "
+            "then write to support@lightningenable.com with it (never the saved claim state's "
+            "contents). Do not pay again. Calling sell_url again with the same arguments never "
+            "pays again: it answers from the saved claim, and finishes the claim only if the "
+            "wallet can confirm the payment (an LND node reporting it settled). Keep the saved "
+            "claim state."
+        )
+    return {"method": "support", "paymentHash": state.payment_hash, "instructions": instructions}
+
+
+def _paid_recovery(state: ClaimState, retryable: bool) -> dict:
+    """The block that matches ``retryable``: the retry block exactly when a same-argument
+    call can make progress, else the final block."""
+    return _recovery_block(state) if retryable else _final_recovery(state)
 
 
 def _claim_recovery_email(state: ClaimState) -> Optional[str]:
@@ -754,23 +823,29 @@ def _unknown(state: ClaimState, detail: Optional[str]) -> str:
         ),
         "retryable": False,
         "paid": "unknown",
-        "recovery": _recovery_block(state),
+        "recovery": _final_recovery(state),
     }
     if detail:
         result["detail"] = detail
     return _dumps(result)
 
 
-def _paid(state: ClaimState, code: str, message: str, detail: Optional[str] = None) -> str:
+def _paid(
+    state: ClaimState,
+    code: str,
+    message: str,
+    detail: Optional[str] = None,
+    retryable: bool = False,
+) -> str:
     result: dict[str, Any] = {
         "success": False,
         "action": "sell_url",
         "stage": "phase2" if state.phase == PAID else "payment",
         "error": code,
         "message": message,
-        "retryable": False,
+        "retryable": retryable,
         "paid": True,
-        "recovery": _recovery_block(state),
+        "recovery": _paid_recovery(state, retryable),
     }
     if detail:
         result["detail"] = detail
@@ -827,7 +902,9 @@ def _already_claimed(s: ClaimState, config_path: str) -> str:
 def _code_for(status: int, problem: Optional[dict]) -> str:
     code = problem.get("error") if problem else None
     if isinstance(code, str) and code:
-        return code
+        # The server's own code is server text (``redaction.scope.serverDetailText``): the
+        # registered values and the glued pass apply; a known table code is unchanged.
+        return code if code in ERROR_TABLE else sanitize_error(scrub_server_text(code), 200)
     if status == 404:
         return FEATURE_NOT_ENABLED
     if status == 429:
@@ -872,6 +949,8 @@ def _problem_result(
         message, retryable = PAID_TOKEN_REFUSED_MESSAGE, False
     elif paid:
         retry = retryable or code in RETRY_AFTER_PAYMENT_ALSO
+        # ``retryable`` is true exactly when a same-argument call can make progress.
+        retryable = retry
         message = (
             _NOTHING_WAS.sub("", message).strip() + " "
             + (PAID_RETRY_SENTENCE if retry else PAID_FINAL_SENTENCE)
@@ -910,7 +989,7 @@ def _problem_result(
     if token_refused:
         result["recovery"] = _paid_token_refused_recovery(state)
     elif paid and state is not None:
-        result["recovery"] = _recovery_block(state)
+        result["recovery"] = _paid_recovery(state, bool(result["retryable"]))
     elif not paid:
         result["note"] = (
             "A refusal before payment costs nothing. Fix the named field and call sell_url again."
@@ -1519,13 +1598,33 @@ def is_known_pre_wallet_refusal(pay: dict) -> bool:
 
 
 def _ledger_knows(ledger: "OperationLedger | None", invoice: Optional[str]) -> bool:
-    return bool(ledger is not None and invoice and ledger.lookup(_derive_operation_id(invoice)))
+    """Whether the ledger (this process's view or the file) records the invoice."""
+    from ..operation_ledger import OperationLedger
+
+    if ledger is None or not invoice:
+        return False
+    if isinstance(ledger, OperationLedger):
+        return not ledger.never_submitted_on_disk(_derive_operation_id(invoice))
+    return bool(ledger.lookup(_derive_operation_id(invoice)))
+
+
+def _ledger_never_submitted(ledger: "OperationLedger | None", invoice: Optional[str]) -> bool:
+    """Proven never submitted, from a fresh read of the operation ledger on disk (never a
+    per-process cache). Anything else proves nothing."""
+    from ..operation_ledger import OperationLedger
+
+    if not invoice or not isinstance(ledger, OperationLedger):
+        return False
+    return ledger.never_submitted_on_disk(_derive_operation_id(invoice))
 
 
 async def _pay_then_redeem(state: ClaimState, ctx: "_Ctx") -> str:
     if not ctx.wallet:
         return _no_wallet("payment")
 
+    # A claim that was already ``paying`` when this call began (an earlier call may have
+    # asked the wallet) is never stepped back, whatever this call is refused for.
+    resumed_paying = state.phase == PAYING
     state.phase = PAYING
     await asyncio.to_thread(state.save)
 
@@ -1562,11 +1661,17 @@ async def _pay_then_redeem(state: ClaimState, ctx: "_Ctx") -> str:
         )
 
     # Anything not provably refused before the wallet is ambiguous: keep 'paying'.
-    if not is_known_pre_wallet_refusal(pay) or _ledger_knows(ctx.ledger, state.invoice):
+    refused_before_wallet = is_known_pre_wallet_refusal(pay) and not _ledger_knows(
+        ctx.ledger, state.invoice
+    )
+    if not refused_before_wallet or (resumed_paying and pay.get("requiresConfirmation") is not True):
         return _unknown(state, detail)
 
-    state.phase = CHALLENGE
-    await asyncio.to_thread(state.save, True)
+    if not resumed_paying:
+        # This call moved the claim to 'paying' and was refused before the wallet: the
+        # challenge is unpaid and stays reusable.
+        state.phase = CHALLENGE
+        await asyncio.to_thread(state.save, True)
 
     if pay.get("requiresConfirmation") is True:
         return _dumps(
@@ -1753,6 +1858,21 @@ def _preflight(ctx: "_Ctx") -> Optional[str]:
     return _dumps({"success": False, "action": "sell_url", **refusal})
 
 
+def _paying_storage_refusal(refusal: str) -> str:
+    """The storage preflight refused a claim in phase ``paying``: same shape and wording as the
+    signup's (``create_account.paying_storage_refusal``), no recovery block."""
+    from .create_account import paying_storage_refusal
+
+    result = json.loads(refusal)
+    result.pop("success", None)
+    return _dumps({
+        **paying_storage_refusal(
+            result, "claim", "call sell_url again with exactly the same arguments"
+        ),
+        "action": result.get("action", "sell_url"),
+    })
+
+
 def _paid_claim_not_writable(state: "ClaimState", ctx: "_Ctx") -> Optional[str]:
     """The token is not sent when the key it would issue could not be stored; the claim
     stays paid and the retryable recovery block says until when it can be finished."""
@@ -1799,13 +1919,37 @@ async def _run(
                     return not_writable
                 return await _redeem(saved, ctx)
             if saved.phase == PAYING:
-                # The wallet may have been asked. Only the ledger can prove it was not.
-                if ctx.ledger is not None and not _ledger_knows(ctx.ledger, saved.invoice):
+                # The wallet may have been asked. The claim is never deleted, replaced,
+                # expired or stepped back, and no new invoice is requested for it. A wallet
+                # that can report on the payment hash is asked first (settled with its
+                # preimage -> paid, redeemed without paying; anything not certain -> unknown).
+                # Otherwise only THE SAME unexpired saved invoice is paid, and only when a
+                # fresh read of the ledger proves it was never submitted
+                # (signupState.phases.paying's rule).
+                from ..wallet_errors import PaymentLookup
+                from .create_account import ask_wallet_about_payment
+
+                outcome = await ask_wallet_about_payment(ctx.wallet, saved.payment_hash)
+                if outcome is not None and outcome.status == PaymentLookup.SETTLED:
+                    register_scoped_secret(outcome.preimage)
+                    saved.preimage = outcome.preimage
+                    saved.phase = PAID
+                    await asyncio.to_thread(saved.save)
+                    not_writable = _paid_claim_not_writable(saved, ctx)
+                    if not_writable is not None:
+                        return not_writable
+                    return await _redeem(saved, ctx)
+                lookup_allows = outcome is None or outcome.status in (
+                    PaymentLookup.FAILED, PaymentLookup.NOT_FOUND, PaymentLookup.UNSUPPORTED
+                )
+                if (
+                    lookup_allows
+                    and not saved.invoice_expired(ctx.clock())
+                    and _ledger_never_submitted(ctx.ledger, saved.invoice)
+                ):
                     refusal = _preflight(ctx)
                     if refusal is not None:
-                        return refusal
-                    saved.phase = CHALLENGE
-                    await asyncio.to_thread(saved.save, True)
+                        return _paying_storage_refusal(refusal)
                     return await _pay_then_redeem(saved, ctx)
                 return _unknown(saved, None)
             if not saved.is_expired(ctx.clock()):
@@ -2045,10 +2189,14 @@ async def _sell_url(
         logger.warning("sell_url stopped: %s", type(e).__name__)  # never the message
         saved = ClaimState.load(state_dir, body) if body is not None else None
         if saved is not None and saved.phase == PAID:
+            # The proof is saved: a same-argument call redeems it without paying.
             return _paid(
                 saved,
                 "sell_url_failed",
-                f"sell_url stopped after the claim was paid: {sanitize_error(str(e))}",
+                f"sell_url stopped after the claim was paid: {sanitize_error(str(e))}. Do not "
+                "pay again: call sell_url again with exactly the same arguments promptly (see "
+                "recovery.retryDeadlineNote); it redeems the paid claim without paying.",
+                retryable=True,
             )
         if saved is not None and saved.phase == PAYING:
             return _unknown(saved, sanitize_error(str(e), 300))

@@ -513,17 +513,23 @@ def glued_text() -> str:
 
 
 def fragments_absent(text: str, key: str) -> bool:
-    return key[:12] not in text and key.replace("+", "\\u002B")[:12] not in text
+    from tests.secret_checks import searchable_texts
+
+    return all(  # raw AND decoded: an escape is no false pass
+        key[:12] not in searched and key.replace("+", "\\u002B")[:12] not in searched
+        for searched in searchable_texts(text)
+    )
 
 
 class TestServerDetailText:
     """``redaction.scope.serverDetailText``: free text copied from a server error into
     ``detail`` or ``message`` gets the unanchored key-shape pass, in both tools."""
 
-    def test_the_client_error_text_drops_a_key_glued_on_both_sides(self):
+    def test_other_tools_client_error_text_is_not_given_the_glued_pass(self):
+        """Round 6, L4: the pass is for create_lightning_enable_account and sell_url only; a
+        third-party body seen by another tool may legitimately hold such a value."""
         shown = cs.describe_response_body(json.dumps({"message": glued_text()}), limit=500)
-        assert fragments_absent(shown, GLUED), shown
-        assert "tail and more" in shown
+        assert GLUED in shown, shown
 
     async def test_signup_unpaid_error_message(self, tmp_path):
         import httpx
@@ -557,3 +563,89 @@ class TestServerDetailText:
         hash_ = "a" * 64
         text = f"payment hash {hash_} at C:/fixture-dir/claim/sell-2859e1e143bc0000.json id 123"
         assert cs.scrub_server_text(text) == text
+
+
+# ══ Linux CI (6696e38): a path below a regular file ═══════════════════════════════════
+#
+# Reading ``<file>/signup/x.json`` raises FileNotFoundError on Windows but
+# NotADirectoryError (ENOTDIR) on Linux and macOS. These tests reproduce the POSIX error on
+# every platform, so the Linux path runs on Windows too.
+
+
+@pytest.fixture
+def posix_enotdir(monkeypatch):
+    """``Path.read_text``/``open`` below a regular file raise ENOTDIR, as on POSIX."""
+    import errno
+    import pathlib
+
+    real_read_text = pathlib.Path.read_text
+
+    def below_a_file(path: pathlib.Path) -> bool:
+        return any(parent.is_file() for parent in path.parents)
+
+    def read_text(self, *args, **kwargs):
+        if below_a_file(self):
+            raise NotADirectoryError(errno.ENOTDIR, "Not a directory", str(self))
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "read_text", read_text)
+
+
+class TestPathBelowAFile:
+    def test_signup_state_below_a_file_is_no_state(self, tmp_path, posix_enotdir):
+        from lightning_enable_mcp.tools import _signup_state as ss
+
+        blocker = tmp_path / "blocker"
+        blocker.write_text("fixture-string a file", encoding="utf-8")
+
+        assert ss.SignupState.load(blocker / "signup", "https://api.example.test", "a@b.test") is None
+
+    async def test_signup_into_a_directory_below_a_file_is_the_storage_refusal(
+        self, tmp_path, posix_enotdir
+    ):
+        from tests.test_create_account_boundary import paid_client, signup
+
+        blocker = tmp_path / "blocker"
+        blocker.write_text("fixture-string a file", encoding="utf-8")
+        client = paid_client()
+
+        result, _ = await signup(tmp_path, client=client, config_path=str(blocker / "config.json"))
+
+        assert result["error"] == "storage_not_writable", result
+        assert result["stage"] == "preflight" and result["paid"] is False
+        assert result["directory"] == str(blocker) and result["host"] == "mcp_server"
+        client.fetch.assert_not_called()
+
+    def test_claim_state_below_a_file_is_no_state(self, tmp_path, posix_enotdir):
+        blocker = tmp_path / "blocker"
+        blocker.write_text("fixture-string a file", encoding="utf-8")
+
+        assert sell.ClaimState.load(blocker / "claim", "fixture-string-body") is None
+
+
+class TestServerTextIsScrubbedBeforeTheCut:
+    """Round 6, L4 follow-on: the client cuts an error body at 200 characters; the signup
+    scrubs the WHOLE body (glued pass included) before its own cut, so a key straddling the
+    client's cut leaves no fragment."""
+
+    async def test_a_glued_key_across_the_client_cut(self, tmp_path, caplog):
+        import logging
+
+        import httpx
+
+        from tests.test_signup_result_parity import make_client, run, Server
+
+        filler = "x" * 150
+
+        class Refusing(Server):
+            def handler(self, request):
+                self.requests.append(request)
+                return httpx.Response(400, json={"message": filler + glued_text()})
+
+        caplog.set_level(logging.DEBUG)
+        result = await run(tmp_path, make_client(Refusing())[0])
+        raw = json.dumps(result)
+
+        assert result["error"] == "signup_rejected", raw
+        for text in (raw, caplog.text):
+            assert GLUED[:12] not in text and GLUED[20:32] not in text, text

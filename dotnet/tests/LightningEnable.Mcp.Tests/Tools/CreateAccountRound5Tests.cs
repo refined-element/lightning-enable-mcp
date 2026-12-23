@@ -156,7 +156,7 @@ public partial class CreateAccountToolTests
     {
         SaveSignupState(SignupState.Paying);
         _ledger = new Mock<IOperationLedger>();
-        _ledger.Setup(l => l.Lookup(It.IsAny<string>()))
+        _ledger.Setup(l => l.LookupDurable(It.IsAny<string>()))
             .Returns(new OperationRecord("fixture-string-op", default, 100, SignupPaymentHash));
         SetupPay();
 
@@ -172,7 +172,7 @@ public partial class CreateAccountToolTests
     {
         SaveSignupState(SignupState.Paying);
         _ledger = new Mock<IOperationLedger>();
-        _ledger.Setup(l => l.Lookup(It.IsAny<string>())).Returns((OperationRecord?)null);
+        _ledger.Setup(l => l.LookupDurable(It.IsAny<string>())).Returns((OperationRecord?)null);
         SetupPay();
         _signup.Enqueue(200, AccountJson);
 

@@ -186,6 +186,12 @@ public class L402HttpClient : IL402HttpClient
         }
     }
 
+    /// <inheritdoc />
+    public Task<PaymentLookupResult> LookupOutgoingPaymentAsync(string paymentHashHex, CancellationToken cancellationToken = default)
+        => _walletService is IPaymentLookup lookup
+            ? lookup.LookupOutgoingPaymentAsync(paymentHashHex, cancellationToken)
+            : Task.FromResult(PaymentLookupResult.Unsupported);
+
     public async Task<string> PayChallengeAsync(
         string? macaroonBase64,
         string invoice,

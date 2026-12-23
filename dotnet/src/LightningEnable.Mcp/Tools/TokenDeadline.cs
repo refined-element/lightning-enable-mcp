@@ -33,9 +33,34 @@ internal static class TokenDeadline
     /// <summary>The saved token deadline as ISO 8601 UTC, or null.</summary>
     public static string? Iso(string? saved) => Normalize(saved);
 
-    /// <summary>"until 2026-12-29T04:04:48Z (...)" or the limited-time wording.</summary>
+    private static readonly AsyncLocal<Func<DateTimeOffset>?> Clock = new();
+
+    /// <summary>The tools' clock for the wording below (each tool sets its own, so tests can too).</summary>
+    public static IDisposable UseClock(Func<DateTimeOffset> clock)
+    {
+        var previous = Clock.Value;
+        Clock.Value = clock;
+        return new Undo(() => Clock.Value = previous);
+    }
+
+    private static DateTimeOffset Now => Clock.Value?.Invoke() ?? DateTimeOffset.UtcNow;
+
+    /// <summary>The server-stated deadline has already passed (false when none was stated).</summary>
+    public static bool IsExpired(string? saved) => Parse(saved) is { } at && at <= Now;
+
+    /// <summary>
+    /// "until 2026-12-29T04:04:48Z (...)", "expired at 2026-12-29T04:04:48Z (...)" once that time
+    /// has passed (contract retryDeadline: never "until" a past time), or the limited-time wording.
+    /// </summary>
     public static string Window(string? saved) =>
-        Iso(saved) is { } iso
-            ? $"until {iso} (the paid token's own expiry, as the server stated it)"
-            : Unknown;
+        Iso(saved) is not { } iso
+            ? Unknown
+            : IsExpired(saved)
+                ? $"expired at {iso} (the paid token's own expiry, as the server stated it)"
+                : $"until {iso} (the paid token's own expiry, as the server stated it)";
+
+    private sealed class Undo(Action undo) : IDisposable
+    {
+        public void Dispose() => undo();
+    }
 }

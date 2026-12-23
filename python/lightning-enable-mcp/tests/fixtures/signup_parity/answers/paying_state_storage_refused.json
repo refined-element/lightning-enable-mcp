@@ -1,0 +1,11 @@
+{
+  "success": false,
+  "stage": "preflight",
+  "error": "storage_not_writable",
+  "message": "The MCP server cannot create an owner-only file in C:\\Users\\Administrator\\AppData\\Local\\Temp\\2\\le-mcp-test-9d6cba9f53cb4b0dbfe3c7d58027095c, so a new API key could not be saved. This call paid nothing and sent nothing, but this signup was already at the payment step, so its saved invoice may have reached the wallet. Do not pay again. A person can fix that directory\u0027s permissions on the machine running the MCP server; then call create_lightning_enable_account again with the same email. The next call asks the wallet (when the wallet can answer) or the operation ledger about this payment: it never pays this signup a second time, and it finishes only if the payment can be confirmed.",
+  "paid": "unknown",
+  "retryable": true,
+  "directory": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\2\\le-mcp-test-9d6cba9f53cb4b0dbfe3c7d58027095c",
+  "host": "mcp_server",
+  "paidThisCall": false
+}

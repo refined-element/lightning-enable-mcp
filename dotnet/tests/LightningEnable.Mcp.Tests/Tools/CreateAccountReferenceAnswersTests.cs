@@ -90,6 +90,9 @@ public partial class CreateAccountToolTests
         "paid_retry_5xx_no_token_deadline", "paid_retry_network", "api_key_not_returned", "api_key_not_saved",
         "payment_unproven", "unexpected_redirect", "key_missing_unpaid_2xx", "storage_refusal_with_paid_state",
         "first_request_transport_failure", "paid_state_not_writable", "conflict_409_not_merchant_exists",
+        // Round 6.
+        "paid_save_failed_then_5xx", "already_activated_key_gone", "merchant_exists_with_key_on_disk",
+        "paid_retry_5xx_token_expired", "paying_state_storage_refused",
     }.Select(n => new object[] { n });
 
     [Theory]
@@ -97,6 +100,9 @@ public partial class CreateAccountToolTests
     public async Task R5b_ReferenceAnswer(string scenario)
     {
         _lockTimeout = TimeSpan.FromMilliseconds(200);
+        // A fixed clock (round 6): the token deadline is before or after "now" on purpose, never by the date the
+        // suite happens to run, and every timestamp in the answers is the same on every run.
+        _now = new DateTimeOffset(2026, 12, 22, 4, 30, 0, TimeSpan.Zero);
         string raw;
         switch (scenario)
         {
@@ -246,6 +252,15 @@ public partial class CreateAccountToolTests
                 raw = await RefSignup();
                 J(raw).GetProperty("paid").GetBoolean().Should().BeFalse(raw);
                 break;
+            case "paying_state_storage_refused":
+                _realLedger = new OperationLedger(LedgerPath); // never saw the invoice: the preflight decides
+                SaveRefState(SignupState.Paying);
+                using (UnwritableDirectories())
+                    raw = await RefSignup();
+                J(raw).GetProperty("error").GetString().Should().Be("storage_not_writable", raw);
+                J(raw).GetProperty("paid").GetString().Should().Be("unknown", raw);
+                PayCount.Should().Be(0);
+                break;
             case "paid_state_not_writable":
                 SaveRefState(SignupState.Paid, preimage: true); _signup.Enqueue(200, RefAccount);
                 using (UnwritableDirectories())
@@ -261,6 +276,43 @@ public partial class CreateAccountToolTests
                 J(raw).GetProperty("error").GetString().Should().Be("signup_refused", raw);
                 PayCount.Should().Be(0);
                 break;
+            case "paid_save_failed_then_5xx":
+                _signup.Enqueue(402, RefChallenge()); _signup.Enqueue(503, "{\"error\":\"unavailable\"}");
+                using (FailSignupStateWritesAfterPaying())
+                    raw = await RefSignup();
+                J(raw).GetProperty("error").GetString().Should().Be("payment_state_unknown", raw);
+                PayCount.Should().Be(1);
+                break;
+            case "already_activated_key_gone":
+                _signup.Enqueue(402, RefChallenge()); _signup.Enqueue(200, RefAccount); SetupPay();
+                await RefSignup();
+                File.WriteAllText(ConfigPath, "{}"); // the stored key is no longer there
+                raw = await RefSignup();
+                J(raw).GetProperty("error").GetString().Should().Be("already_activated", raw);
+                PayCount.Should().Be(1);
+                break;
+            case "merchant_exists_with_key_on_disk":
+                File.WriteAllText(ConfigPath, new JsonObject { ["lightningEnableApiKey"] = TestKey }.ToJsonString());
+                new SignupState(SignupDir, SignupApiUrl, RefEmail)
+                {
+                    PaymentHash = RefHash, ExpiresAt = "2026-12-22T05:00:00Z", TokenExpiresAt = RefTokenExpiry,
+                    PriceSats = 100, Phase = SignupState.Paid, Invoice = SignupInvoice, Macaroon = SignupMacaroon,
+                    Preimage = SignupPreimage, ChallengedAt = "2026-12-22T04:04:48.0000000Z",
+                    PendingKeySha256 = MerchantKeyStore.KeySha256(TestKey),
+                }.Save();
+                _signup.Enqueue(409, "{\"error\":\"merchant_exists\"}");
+                raw = await RefSignup();
+                J(raw).GetProperty("stage").GetString().Should().Be("already_activated", raw);
+                PayCount.Should().Be(0);
+                break;
+            case "paid_retry_5xx_token_expired":
+                _now = new DateTimeOffset(2026, 12, 30, 0, 0, 0, TimeSpan.Zero); // after RefTokenExpiry
+                SaveRefState(SignupState.Paid, preimage: true);
+                _signup.Enqueue(503, "{\"error\":\"unavailable\"}");
+                raw = await RefSignup();
+                J(raw).GetProperty("recovery").GetProperty("retryDeadlineNote").GetString()
+                    .Should().Contain($"expired at {RefTokenExpiry}").And.NotContain("until");
+                break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(scenario));
         }
@@ -273,6 +325,7 @@ public partial class CreateAccountToolTests
     public async Task R5b_ReferenceStateFiles_OnePerPhase()
     {
         var seen = new Dictionary<string, string>();
+        _now = new DateTimeOffset(2026, 12, 22, 4, 30, 0, TimeSpan.Zero);
         _crash = point => seen[point] = File.ReadAllText(RefStatePath);
         _signup.Enqueue(402, RefChallenge());
         _signup.Enqueue(200, RefAccount);

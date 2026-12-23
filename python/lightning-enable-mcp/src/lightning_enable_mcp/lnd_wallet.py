@@ -36,12 +36,13 @@ import logging
 import math
 import os
 import ssl
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
 from .wallet_errors import (
+    PaymentLookup,
     PaymentPendingError,
     PaymentProofUnavailableError,
     PreimageUnavailableError,
@@ -80,6 +81,14 @@ MIN_FEE_LIMIT_SATS = 2
 
 # Payment states that end the SendPaymentV2 stream.
 TERMINAL_PAYMENT_STATUSES = frozenset({"SUCCEEDED", "FAILED"})
+
+# routerrpc TrackPaymentV2: the current state of an outgoing payment, by payment hash
+# (base64url in the path). With ``no_inflight_updates`` an in-flight payment sends no frame
+# until it ends, so the read is bounded and silence means "unknown".
+ROUTER_TRACK_PATH = "/v2/router/track/"
+PAYMENT_LOOKUP_TIMEOUT_SECONDS = 10.0
+# gRPC NOT_FOUND, which LND returns for a payment hash it never sent.
+_GRPC_NOT_FOUND = 5
 
 # LND fills payment_preimage with 32 zero bytes when no proof exists. It is 64 valid
 # hex characters, so a length/format check alone accepts it as a preimage.
@@ -201,7 +210,7 @@ def build_tls_verify(
 class LndConfig:
     """LND connection configuration."""
     rest_host: str
-    macaroon_hex: str
+    macaroon_hex: str = field(repr=False)
     skip_tls_verify: bool = False
     tls_cert_path: str | None = None
 
@@ -482,6 +491,97 @@ class LndWallet:
             raise
         except Exception as e:
             raise LndPaymentError(f"Payment failed: {e!s}") from e
+
+    async def lookup_payment(self, payment_hash: object) -> PaymentLookup:
+        """What this node knows about an outgoing payment (TrackPaymentV2).
+
+        ``SETTLED`` only with a preimage whose SHA-256 is the hash; ``FAILED`` for a failed
+        payment; ``NOT_FOUND`` only for LND's own NOT_FOUND answer (the node never sent it).
+        Anything else, including a missing route, a timeout or any error, is ``UNKNOWN``.
+        Never raises; never logs a preimage."""
+        unknown = PaymentLookup(PaymentLookup.UNKNOWN)
+        if not isinstance(payment_hash, str):
+            return unknown
+        wanted = payment_hash.strip().lower()
+        try:
+            raw = bytes.fromhex(wanted)
+        except ValueError:
+            return unknown
+        if len(raw) != 32:
+            return unknown
+        try:
+            if not self._connected or not self._client:
+                await self.connect()
+            encoded = base64.urlsafe_b64encode(raw).decode("ascii")
+            url = f"{self._base_host}{ROUTER_TRACK_PATH}{encoded}"
+            return await asyncio.wait_for(
+                self._read_track_stream(url, wanted), timeout=PAYMENT_LOOKUP_TIMEOUT_SECONDS
+            )
+        except Exception as e:  # noqa: BLE001 — any failure is "unknown", never "failed"
+            logger.warning("LND payment lookup gave no answer: %s", type(e).__name__)
+            return unknown
+
+    async def _read_track_stream(self, url: str, wanted: str) -> PaymentLookup:
+        import hashlib
+
+        assert self._client is not None  # connect() ran in the caller
+        unknown = PaymentLookup(PaymentLookup.UNKNOWN)
+
+        def not_found(error: object) -> bool:
+            if not isinstance(error, dict):
+                return False
+            message = error.get("message")
+            return error.get("code") == _GRPC_NOT_FOUND or (
+                isinstance(message, str) and "payment isn't initiated" in message
+            )
+
+        async with self._client.stream(
+            "GET", url, params={"no_inflight_updates": "true"}
+        ) as response:
+            if response.status_code >= 400:
+                await response.aread()
+                try:
+                    body = json.loads(response.text)
+                except ValueError:
+                    body = None
+                if not_found(body):
+                    return PaymentLookup(PaymentLookup.NOT_FOUND)
+                if response.status_code == 404:
+                    # No routerrpc on this node: it cannot answer by payment hash.
+                    return PaymentLookup(PaymentLookup.UNSUPPORTED)
+                return unknown
+            async for raw_line in response.aiter_lines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    frame = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(frame, dict):
+                    continue
+                if frame.get("error"):
+                    error = frame["error"]
+                    return PaymentLookup(PaymentLookup.NOT_FOUND) if not_found(error) else unknown
+                payment = frame.get("result")
+                if not isinstance(payment, dict):
+                    continue
+                status = str(payment.get("status") or "").upper()
+                if status == "FAILED":
+                    return PaymentLookup(PaymentLookup.FAILED)
+                if status != "SUCCEEDED":
+                    return unknown
+                preimage = payment.get("payment_preimage")
+                candidate = preimage.strip().lower() if isinstance(preimage, str) else None
+                if (
+                    candidate
+                    and is_valid_preimage(candidate)
+                    and candidate != ZERO_PREIMAGE_HEX
+                    and hashlib.sha256(bytes.fromhex(candidate)).hexdigest() == wanted
+                ):
+                    return PaymentLookup(PaymentLookup.SETTLED, candidate)
+                return unknown
+        return unknown
 
     async def _router_send_payment(self, bolt11: str) -> dict[str, Any] | None:
         """Pay via routerrpc SendPaymentV2.

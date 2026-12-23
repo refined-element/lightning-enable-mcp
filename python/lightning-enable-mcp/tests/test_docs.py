@@ -509,7 +509,9 @@ class TestTool:
         assert annotations.idempotentHint is True
         assert annotations.openWorldHint is True
 
-    async def test_server_dispatches_docs_without_a_wallet(self, monkeypatch):
+    async def test_server_dispatches_docs_without_a_wallet(self, monkeypatch, tmp_path):
+        # The server reads its config from the home directory: never the real one.
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: cls(tmp_path)))
         server = LightningEnableServer()
         server.docs_service = DocsService("https://x.test/a", Fetcher(), Clock())
         assert server.wallet is None

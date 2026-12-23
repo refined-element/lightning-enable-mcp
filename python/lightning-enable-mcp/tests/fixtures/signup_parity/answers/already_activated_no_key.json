@@ -6,7 +6,7 @@
   "paidThisCall": false,
   "email": "agent@example.test",
   "paymentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "completedAt": "2026-12-23T04:25:33.7738762Z",
+  "completedAt": "2026-12-22T04:30:00.0000000Z",
   "apiKeyStorage": {
     "written": false,
     "location": "none",
@@ -15,8 +15,9 @@
     "host": "mcp_server",
     "error": "This tool stored no API key for this signup."
   },
-  "message": "The signup for this email was already completed at 2026-12-23T04:25:33.7738762Z. Nothing was paid again. No API key was stored by this tool for it (the server answered that the account exists, or no key came back); recover the key from the dashboard as described in recovery.instructions.",
+  "message": "The signup for this email was already completed at 2026-12-22T04:30:00.0000000Z. Nothing was paid again. No API key was stored by this tool for it (the server answered that the account exists, or no key came back); recover the key from the dashboard as described in recovery.instructions.",
   "error": "already_activated",
+  "retryable": false,
   "recovery": {
     "method": "dashboard",
     "dashboardUrl": "https://api.lightningenable.com/dashboard",

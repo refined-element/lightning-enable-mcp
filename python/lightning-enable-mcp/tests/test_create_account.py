@@ -95,8 +95,12 @@ class TestCreateAccountValidation:
         client.fetch.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_missing_wallet_returns_error(self):
-        result = json.loads(await create_lightning_enable_account(email=TEST_EMAIL, l402_client=None))
+    async def test_missing_wallet_returns_error(self, tmp_path):
+        # The config path is always given: with none, the tool falls back to the real
+        # ~/.lightning-enable (testIsolation).
+        result = json.loads(await create_lightning_enable_account(
+            email=TEST_EMAIL, l402_client=None, config_path=str(tmp_path / "config.json")
+        ))
         assert result["success"] is False
         assert "No wallet configured" in result["error"]
 

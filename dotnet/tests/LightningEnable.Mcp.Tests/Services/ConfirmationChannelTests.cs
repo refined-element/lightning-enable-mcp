@@ -215,12 +215,17 @@ public class ConfirmationChannelTests
     [Fact]
     public void Factory_FileChannel_FallsBackToDefaultPath()
     {
+        // Compares the default path as a string only: building the channel opens no file, and
+        // nothing is delivered. AllowNameOnly lets this one flow compute the name (testIsolation).
+        using var _ = HomeGuard.AllowNameOnly();
         var channel = ConfirmationChannelFactory.Create(
             new ConfirmationSettings { Channel = "file" },
             webhookClientFactory: null, warn: null, stdinIsTty: true, environment: Env());
 
         channel.Should().BeOfType<FileConfirmationChannel>()
             .Which.FilePath.Should().Be(FileConfirmationChannel.DefaultPath);
+        Path.GetFileName(Path.GetDirectoryName(channel.Should().BeOfType<FileConfirmationChannel>().Subject.FilePath))
+            .Should().Be(".lightning-enable");
     }
 
     [Fact]

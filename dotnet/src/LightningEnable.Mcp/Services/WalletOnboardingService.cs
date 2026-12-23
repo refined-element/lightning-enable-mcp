@@ -123,10 +123,7 @@ public sealed class WalletOnboardingService : IWalletOnboardingService
         _configFilePath = configFilePath;
     }
 
-    private static string DefaultConfigFilePath() => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-        ".lightning-enable",
-        "config.json");
+    private static string DefaultConfigFilePath() => HomePaths.ConfigFilePath();
 
     /// <inheritdoc />
     public WalletSetupState Describe()

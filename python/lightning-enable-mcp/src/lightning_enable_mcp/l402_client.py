@@ -13,7 +13,7 @@ import logging
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
@@ -115,8 +115,8 @@ class L402BudgetExceededError(L402Error):
 class L402Challenge:
     """Parsed L402 challenge from WWW-Authenticate header."""
 
-    macaroon: str
-    invoice: str
+    macaroon: str = field(repr=False)
+    invoice: str = field(repr=False)
     amount_msat: int | None = None
 
     @property
@@ -140,7 +140,7 @@ class MppChallenge:
     for the credential echo (``request_encoded`` is never decoded/re-encoded).
     """
 
-    invoice: str
+    invoice: str = field(repr=False)
     amount: str | None = None
     realm: str | None = None
     amount_msat: int | None = None
@@ -225,8 +225,8 @@ class MppChallenge:
 class L402Token:
     """L402 authorization token (macaroon + preimage)."""
 
-    macaroon: str
-    preimage: str
+    macaroon: str = field(repr=False)
+    preimage: str = field(repr=False)
 
     def to_header(self) -> str:
         """Format as Authorization header value."""
@@ -237,7 +237,7 @@ class L402Token:
 class MppToken:
     """MPP authorization token (preimage only, no macaroon)."""
 
-    preimage: str
+    preimage: str = field(repr=False)
 
     def to_header(self) -> str:
         """Format as Authorization header value."""
@@ -975,6 +975,8 @@ class L402Client:
             )
             # Nothing was paid: ``amount_paid`` stays unset.
             unpaid.unpaid_status_code = response.status_code  # type: ignore[attr-defined]
+            # The whole body, so a caller that applies a stricter scrub does it BEFORE the cut.
+            unpaid.response_body = response.text  # type: ignore[attr-defined]
             raise unpaid
 
         return FetchResult(response.text, None, None, status_code=response.status_code)
@@ -1153,6 +1155,7 @@ class L402Client:
             err.status_code = response.status_code
             err.error_code = _response_error_code(response.text)
             err.error_detail = _response_error_detail(response.text)
+            err.response_body = response.text
             raise err
 
         # Payment-Receipt (draft-00): parsed tolerantly — a missing or malformed

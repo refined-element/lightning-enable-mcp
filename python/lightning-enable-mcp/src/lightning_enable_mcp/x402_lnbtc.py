@@ -775,7 +775,7 @@ class X402LnbtcOffer:
     requirement: dict[str, Any]  # unmodified — echoed as PaymentPayload.accepted
     network: str
     scheme: str
-    invoice: str
+    invoice: str = field(repr=False)
     amount_msat: int
     payment_hash: str  # lowercase hex
     pay_to: str

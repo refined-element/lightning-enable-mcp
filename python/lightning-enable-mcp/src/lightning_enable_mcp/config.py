@@ -124,20 +124,20 @@ class WalletSettings:
     Note: This dataclass is frozen (immutable) - AI cannot modify at runtime.
     """
 
-    nwc_connection_string: Optional[str] = None
+    nwc_connection_string: Optional[str] = field(default=None, repr=False)
     """
     NWC (Nostr Wallet Connect) connection string.
     Format: nostr+walletconnect://pubkey?relay=...&secret=...
     Recommended for L402 - always returns preimage.
     """
 
-    strike_api_key: Optional[str] = None
+    strike_api_key: Optional[str] = field(default=None, repr=False)
     """
     Strike API key from https://dashboard.strike.me/
     Strike returns preimage via lightning.preImage - L402 supported.
     """
 
-    opennode_api_key: Optional[str] = None
+    opennode_api_key: Optional[str] = field(default=None, repr=False)
     """
     OpenNode API key.
     WARNING: OpenNode does NOT return preimage - L402 will not work.
@@ -155,7 +155,7 @@ class WalletSettings:
     Recommended for L402 - always returns preimage.
     """
 
-    lnd_macaroon_hex: Optional[str] = None
+    lnd_macaroon_hex: Optional[str] = field(default=None, repr=False)
     """
     LND macaroon in hex format (admin.macaroon).
     Required for LND wallet to make payments.
@@ -442,7 +442,7 @@ class ConfirmationSettings:
     webhook_url: str | None = None
     """Operator URL the "webhook" channel POSTs to. Required for that channel."""
 
-    webhook_secret: str | None = None
+    webhook_secret: str | None = field(default=None, repr=False)
     """
     Shared secret for the X-LightningEnable-Signature HMAC. Required for the "webhook"
     channel — an unsigned approval POST is spoofable.

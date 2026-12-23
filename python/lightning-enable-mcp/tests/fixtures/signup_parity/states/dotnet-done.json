@@ -9,7 +9,7 @@
   "keyLocation": "config",
   "keyPath": "C:\\fixture-dir\\config.json",
   "keySha256": "0000000000000000000000000000000000000000000000000000000000000000",
-  "challengedAt": "2026-12-23T04:25:35.7977203Z",
-  "completedAt": "2026-12-23T04:25:35.7977203Z",
+  "challengedAt": "2026-12-22T04:30:00.0000000Z",
+  "completedAt": "2026-12-22T04:30:00.0000000Z",
   "tokenExpiresAt": "2026-12-29T04:04:48Z"
 }

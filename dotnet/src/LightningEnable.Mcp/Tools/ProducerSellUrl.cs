@@ -146,8 +146,9 @@ internal sealed class SellUrlOptions
 /// (a secret-free marker, written only once the returned API key is stored; if storing it fails
 /// the claim stays <c>paid</c> with its token, and the next call replays it without paying and
 /// stores the rotated key). The only step back is <c>paying</c> → <c>challenge</c>, and only
-/// when the pay path refused before the wallet was asked and the operation ledger has no
-/// record of the invoice. Only a <c>challenge</c> file may expire. Calls for the same body are
+/// when, in the SAME call that moved it from <c>challenge</c>, the pay path refused before the
+/// wallet was asked and the operation ledger has no record of the invoice. A claim that was
+/// already <c>paying</c> when a call began is never stepped back or given a new invoice. Only a <c>challenge</c> file may expire. Calls for the same body are
 /// serialized by a per-file lock, and every save re-reads the file and refuses to move it
 /// backwards.</para>
 ///
@@ -304,15 +305,20 @@ internal static class ProducerSellUrl
                 }
             }
 
-            return Finish(ctx, await RunAsync(ctx, stateDir, body, acceptTerms, serviceName, cancellationToken));
+            using (TokenDeadline.UseClock(ctx.Options.UtcNow))
+                return Finish(ctx, await RunAsync(ctx, stateDir, body, acceptTerms, serviceName, cancellationToken));
         }
         catch (Exception ex)
         {
             // Whatever escaped, the file says whether money may have moved.
             var saved = body == null ? null : ClaimState.Load(stateDir, body);
+            using var clock = TokenDeadline.UseClock(ctx.Options.UtcNow);
             if (saved?.Phase == ClaimState.Paid)
                 return Finish(ctx, Paid(saved, "sell_url_failed",
-                    $"sell_url stopped after the claim was paid: {CreateAccountTool.Scrub(ex.Message, 200, ctx.Redactor)}", paid: true));
+                    $"sell_url stopped after the claim was paid: {CreateAccountTool.Scrub(ex.Message, 200, ctx.Redactor)}. "
+                    + "Do not pay again and do not change the arguments: call sell_url again with exactly the same "
+                    + "arguments promptly (see recovery.retryDeadlineNote); it finishes the paid claim without paying.",
+                    paid: true, retryable: true));
             if (saved?.Phase == ClaimState.Paying)
                 return Finish(ctx, Unknown(saved, CreateAccountTool.Scrub(ex.Message, 300, ctx.Redactor)));
             if (saved?.Phase == ClaimState.Redeemed)
@@ -442,11 +448,22 @@ internal static class ProducerSellUrl
         public string StateDirectory => Path.Combine(Path.GetDirectoryName(Path.GetFullPath(ConfigPath)) ?? ".", "claim");
 
         /// <summary>Null, or a refusal before any invoice is requested or paid.</summary>
-        public string? Preflight()
+        public string? Preflight(bool paying = false)
         {
             var refusal = CredentialPreflight.Check(Options.Environment,
                 Path.GetDirectoryName(Path.GetFullPath(ConfigPath))!, StateDirectory);
-            return refusal == null ? null : JsonSerializer.Serialize(CredentialPreflight.ToJson(refusal, "sell_url"), Indented);
+            if (refusal == null) return null;
+            var json = CredentialPreflight.ToJson(refusal, "sell_url");
+            // A claim already in phase paying: never "nothing was paid", never a free-retry promise.
+            if (paying)
+            {
+                // The saved invoice may have reached the wallet: paid is unknown, not false.
+                json["paid"] = "unknown";
+                json["paidThisCall"] = false;
+                json["message"] = CredentialPreflight.PayingStateMessage(refusal, "claim",
+                    "call sell_url again with exactly the same arguments");
+            }
+            return JsonSerializer.Serialize(json, Indented);
         }
     }
 
@@ -465,13 +482,25 @@ internal static class ProducerSellUrl
                         return notWritable;
                     return await RedeemAsync(saved, ctx, resumed: true, ct);
                 case ClaimState.Paying:
-                    // The wallet may have been asked. Only the ledger can prove it was not.
-                    if (ctx.Ledger != null && !LedgerKnows(ctx.Ledger, saved.Invoice))
+                    // A wallet that can report on the payment hash is asked first (contract
+                    // signupState.phases.paying, applied to the claim).
+                    var looked = await PaymentLookup.AskAsync(ctx.L402Client, saved.PaymentHash, ct);
+                    if (looked.Status == PaymentLookupStatus.Settled)
                     {
-                        saved.Phase = ClaimState.Challenge;
-                        saved.Save(allowDowngradeFromPaying: true);
-                        return await PayThenRedeemAsync(saved, ctx, ct);
+                        saved.Preimage = looked.Preimage;
+                        saved.Phase = ClaimState.Paid;
+                        saved.Save(); // the preimage first, before anything else can fail
+                        return await RedeemAsync(saved, ctx, resumed: true, ct);
                     }
+                    if (looked.Status == PaymentLookupStatus.Unknown)
+                        return Unknown(saved, CreateAccountTool.WalletLookupUnclear);
+                    // The wallet may have been asked. Same rule as the signup (contract
+                    // signupState.phases.paying): never stepped back, deleted or given a new invoice;
+                    // only a ledger read from disk that never saw the saved invoice, with that invoice
+                    // unexpired, lets this call pay THAT SAME invoice, and the state stays paying.
+                    if (ctx.Ledger != null && !LedgerKnows(ctx.Ledger, saved.Invoice)
+                                           && !saved.InvoiceExpired(ctx.Options.UtcNow()))
+                        return await PayThenRedeemAsync(saved, ctx, ct);
                     return Unknown(saved, null);
                 default:
                     if (!saved.IsExpired(ctx.Options.UtcNow()))
@@ -571,9 +600,11 @@ internal static class ProducerSellUrl
 
         // Before paying (also a resumed, unpaid challenge). A PAID claim never comes here: it
         // always finishes, whatever the storage looks like.
-        if (ctx.Preflight() is { } paymentRefusal)
+        if (ctx.Preflight(paying: state.Phase == ClaimState.Paying) is { } paymentRefusal)
             return paymentRefusal;
 
+        // A state resumed in phase paying is never stepped back, whatever the pay path answers.
+        var resumedPaying = state.Phase == ClaimState.Paying;
         state.Phase = ClaimState.Paying;
         state.Save();
 
@@ -621,8 +652,14 @@ internal static class ProducerSellUrl
             return Unknown(state, CreateAccountTool.Scrub(pay["error"]?.ToString(), 300));
         }
 
-        state.Phase = ClaimState.Challenge;
-        state.Save(allowDowngradeFromPaying: true);
+        // Refused before the wallet was asked, in THIS call, for a state this call moved from
+        // challenge: it goes back to challenge (the invoice can then expire and be replaced, as the
+        // wallet never saw it). A state that was already paying when this call began stays paying.
+        if (!resumedPaying)
+        {
+            state.Phase = ClaimState.Challenge;
+            state.Save(allowDowngradeFromPaying: true);
+        }
 
         if (GetBool(pay["requiresConfirmation"]))
         {
@@ -686,9 +723,14 @@ internal static class ProducerSellUrl
                    && error.Contains(" exceeds maximum ", StringComparison.Ordinal));
     }
 
+    /// <summary>
+    /// Whether the operation ledger has a record of this invoice being submitted, read FROM DISK
+    /// (never a per-process cache: another process may have paid it since this one loaded the
+    /// file), plus any record this process holds whose append failed.
+    /// </summary>
     internal static bool LedgerKnows(IOperationLedger? ledger, string? invoice) =>
         ledger != null && !string.IsNullOrEmpty(invoice)
-        && ledger.Lookup(IdempotentWalletService.DeriveOperationId(invoice)) != null;
+        && ledger.LookupDurable(IdempotentWalletService.DeriveOperationId(invoice)) != null;
 
     // ── Phase 2 ──────────────────────────────────────────────────────────────────────
 
@@ -896,8 +938,12 @@ internal static class ProducerSellUrl
                        + (replayed || keyRotated ? " " + ReplayRotatedNote : "");
             var where = !stored.Written
                 ? $" It could not be saved ({stored.Error}). The claim stays open: make the location writable, then "
-                  + "call sell_url again with exactly the same arguments, promptly: the server accepts the paid token "
-                  + $"{TokenDeadline.Window(state.TokenExpiresAt)}. That replays the paid claim without "
+                  + "call sell_url again with exactly the same arguments, promptly: "
+                  + (TokenDeadline.IsExpired(state.TokenExpiresAt)
+                      ? $"the paid token {TokenDeadline.Window(state.TokenExpiresAt)}, so the server will most likely "
+                        + "refuse it (see keyRecovery.retryDeadlineNote)"
+                      : $"the server accepts the paid token {TokenDeadline.Window(state.TokenExpiresAt)}")
+                  + ". That replays the paid claim without "
                   + "paying, the server rotates the key (this one then stops working), and the new key is stored."
                 : stored.Location == MerchantKeyStore.LocationConfig
                     ? (stored.ReplacedRotatedKey
@@ -924,6 +970,15 @@ internal static class ProducerSellUrl
                           + "(readable only by the account running the MCP server) instead. It is not active yet: a "
                           + $"person fixes the config file and sets {ConfigKey} to that file's contents, or sets "
                           + $"{CredentialEnvironment.ApiKey} to them, and restarts the server."
+                        : keyRotated
+                        // Contract L8: the configured key could not be recognised as this claim's
+                        // earlier key, so it was left in place. If it IS that key, it no longer works.
+                        ? $" The key already configured on this server could not be recognised as this claim's earlier "
+                          + $"key, so it was left in place and this key was stored in {stored.Path} (readable only by the "
+                          + "account running the MCP server) instead of the config file. If the configured key is the "
+                          + "earlier key from this claim, it no longer works: the server rotated it. To manage this "
+                          + $"proxy, a person opens that file on that machine, sets {CredentialEnvironment.ApiKey} (or "
+                          + $"{ConfigKey} in the config file) to its contents, and restarts the server."
                         : $" Another account's key is already configured, so this one was stored in {stored.Path} (readable "
                           + "only by the account running the MCP server) instead of the config file. It is not active: to "
                           + $"manage this proxy, a person opens that file on that machine, sets {CredentialEnvironment.ApiKey} "
@@ -970,8 +1025,11 @@ internal static class ProducerSellUrl
             result["message"] = "Paid, and the account and endpoint were created, but the API key was not saved, so "
                                 + "the claim is not finished. Do not pay again and do not change the arguments. Make the "
                                 + "key location writable, then call sell_url again with exactly the same arguments, "
-                                + "promptly: it replays the paid claim without paying and stores the new key, but only "
-                                + $"{TokenDeadline.Window(state.TokenExpiresAt)}. See "
+                                + "promptly: it replays the paid claim without paying and stores the new key, "
+                                + (TokenDeadline.IsExpired(state.TokenExpiresAt)
+                                    ? $"but the paid token {TokenDeadline.Window(state.TokenExpiresAt)}, so the server "
+                                      + "will most likely refuse it. See "
+                                    : $"but only {TokenDeadline.Window(state.TokenExpiresAt)}. See ")
                                 + "keyRecovery.retryDeadlineNote.";
             if (!ctx.HasRecovery)
                 result["recoveryWarning"] = RecoveryWarning;
@@ -1065,6 +1123,30 @@ internal static class ProducerSellUrl
         return new KeyStorage(written, location, written ? s.KeyPath : null, active,
             written ? null : "This claim's result carried no API key, so none was stored.");
     }
+
+    /// <summary>The final recovery block: support, with the payment hash.</summary>
+    private static JsonObject SupportRecovery(ClaimState state, string never) => new()
+    {
+        ["method"] = "support",
+        ["paymentHash"] = state.PaymentHash,
+        ["instructions"] = $"Write to support@lightningenable.com with the payment hash {state.PaymentHash} (never the "
+                           + "saved state file's contents)." + never,
+    };
+
+    /// <summary>
+    /// The final recovery block for a payment whose outcome this tool cannot learn (retryable false).
+    /// </summary>
+    private static JsonObject PaymentCheckRecovery(ClaimState state) => new()
+    {
+        ["method"] = "support",
+        ["paymentHash"] = state.PaymentHash,
+        ["instructions"] = $"Check the wallet's payment history for the payment hash {state.PaymentHash}, then write to "
+                           + "support@lightningenable.com with it (never the saved state file's contents). Do not pay "
+                           + "again and do not change the arguments. Calling sell_url again with the same arguments "
+                           + "never pays again: it answers from the saved claim, and finishes the claim only if the "
+                           + "wallet can confirm the payment (an LND node reporting it settled). Keep the saved claim "
+                           + "state.",
+    };
 
     /// <summary>The recovery block of a paid claim whose key this tool cannot give back.</summary>
     private static JsonObject DashboardRecovery(ClaimState state, string never)
@@ -1209,13 +1291,19 @@ internal static class ProducerSellUrl
                 + "for the payment hash, then contact support@lightningenable.com with it.",
             ["retryable"] = false,
             ["paid"] = "unknown",
-            ["recovery"] = RecoveryBlock(state),
+            // Final answer: the final recovery shape, never the retry block.
+            ["recovery"] = PaymentCheckRecovery(state),
         };
         if (!string.IsNullOrEmpty(detail)) result["detail"] = detail;
         return JsonSerializer.Serialize(result, Indented);
     }
 
-    private static string Paid(ClaimState state, string code, string message, bool paid, string? detail = null)
+    /// <summary>
+    /// A paid answer. <paramref name="retryable"/> true only when the same arguments can finish the
+    /// claim (a saved paid token), and then the retry recovery block; otherwise the final block.
+    /// </summary>
+    private static string Paid(ClaimState state, string code, string message, bool paid, string? detail = null,
+        bool retryable = false)
     {
         var result = new JsonObject
         {
@@ -1224,9 +1312,9 @@ internal static class ProducerSellUrl
             ["stage"] = state.Phase == ClaimState.Paid ? "phase2" : "payment",
             ["error"] = code,
             ["message"] = message,
-            ["retryable"] = false,
+            ["retryable"] = retryable,
             ["paid"] = paid,
-            ["recovery"] = RecoveryBlock(state),
+            ["recovery"] = retryable ? RecoveryBlock(state) : PaymentCheckRecovery(state),
         };
         if (!string.IsNullOrEmpty(detail)) result["detail"] = detail;
         return JsonSerializer.Serialize(result, Indented);
@@ -1269,7 +1357,13 @@ internal static class ProducerSellUrl
         string code, int status, JsonObject? problem, int? retryAfter, ClaimState? state, string stage, bool paid,
         int? attempts = null, SecretRedactor? redactor = null)
     {
+        // The code may be the server's own "error" member: a copied server string like any other
+        // (contract redaction.scope.serverDetailText). A table code passes through unchanged.
+        code = CreateAccountTool.ScrubServerText(code, 100, redactor);
         var info = ProducerClaimErrors.Describe(code, status);
+        // After payment, a refusal phase 2 re-checks (a resolver or provider briefly down) can clear
+        // on a later call with the same arguments: retryable.
+        var retryable = info.Retryable || (paid && ProducerClaimErrors.RetryAfterPaymentAlso.Contains(code));
         var message = paid && code == "merchant_exists"
             ? ProducerClaimErrors.MerchantExistsAfterPayment
             : paid ? PaidWording(info.Message) : info.Message;
@@ -1280,7 +1374,7 @@ internal static class ProducerSellUrl
             ["stage"] = stage,
             ["error"] = code,
             ["message"] = message,
-            ["retryable"] = info.Retryable,
+            ["retryable"] = retryable,
             ["paid"] = paid,
         };
         if (status > 0) result["httpStatus"] = status;
@@ -1303,7 +1397,11 @@ internal static class ProducerSellUrl
 
         if (paid && state != null)
         {
-            result["recovery"] = RecoveryBlock(state);
+            // The recovery shape always matches retryable: the retry block only when the same
+            // arguments can finish the claim; otherwise the final block (support, payment hash).
+            result["recovery"] = retryable
+                ? RecoveryBlock(state)
+                : SupportRecovery(state, " Do not pay again and do not start a new claim for the same URL.");
         }
         else if (!paid)
         {
@@ -1334,13 +1432,17 @@ internal static class ProducerSellUrl
     /// <c>expiresAt</c> is the invoice's expiry (minutes) and is never given as the deadline.
     /// </summary>
     internal static string RetryDeadlineNote(ClaimState state) =>
-        $"The server accepts this claim's paid token {TokenDeadline.Window(state.TokenExpiresAt)}"
-        + (TokenDeadline.Iso(state.TokenExpiresAt) == null && !string.IsNullOrEmpty(state.ChallengedAt)
-            ? $" (the challenge was issued at {state.ChallengedAt})"
-            : "")
-        + ". Fix the problem and call sell_url again with "
-        + "exactly the same arguments promptly. After that the server refuses the replay (invalid_l402_token): "
-        + "the payment is not lost and the account may already exist, but the API key can no longer be re-issued "
+        (TokenDeadline.IsExpired(state.TokenExpiresAt)
+            ? $"This claim's paid token {TokenDeadline.Window(state.TokenExpiresAt)}, so the server will most likely "
+              + "refuse the replay (invalid_l402_token). A call to sell_url with exactly the same arguments still tries "
+              + "once and pays nothing. When the replay is refused:"
+            : $"The server accepts this claim's paid token {TokenDeadline.Window(state.TokenExpiresAt)}"
+              + (TokenDeadline.Iso(state.TokenExpiresAt) == null && TokenDeadline.Iso(state.ChallengedAt) is { } issued
+                  ? $" (the challenge was issued at {issued})"
+                  : "")
+              + ". Fix the problem and call sell_url again with exactly the same arguments promptly. After that the "
+              + "server refuses the replay (invalid_l402_token):")
+        + " the payment is not lost and the account may already exist, but the API key can no longer be re-issued "
         + "through this tool. Recovery is then the dashboard, signing in with the claim's recovery email and "
         + "regenerating the API key, or, with no recovery email, support@lightningenable.com with the payment hash. "
         + "Never pay again for the same claim.";
@@ -1371,7 +1473,11 @@ internal static class ProducerSellUrl
         return JsonSerializer.Serialize(result, Indented);
     }
 
-    /// <summary>The pattern scrub on every string inside a server-supplied JSON value.</summary>
+    /// <summary>
+    /// Contract redaction.scope.serverDetailText: every string inside a copied problem member, whatever
+    /// the member's name, gets the server-error scrub (registered values, the unanchored key-shape
+    /// pass and the credential-prefix patterns), never the anchored pass alone.
+    /// </summary>
     private static JsonNode ScrubStrings(JsonNode node, SecretRedactor? redactor)
     {
         switch (node)
@@ -1385,7 +1491,7 @@ internal static class ProducerSellUrl
                     if (a[i] is { } item) a[i] = ScrubStrings(item.DeepClone(), redactor);
                 return a;
             case JsonValue v when v.TryGetValue<string>(out var text):
-                return JsonValue.Create(CreateAccountTool.Scrub(text, 300, redactor))!;
+                return JsonValue.Create(CreateAccountTool.ScrubServerText(text, 300, redactor))!;
             default:
                 return node;
         }
@@ -1539,8 +1645,7 @@ internal static class ProducerSellUrl
     private static bool GetBool(JsonNode? node) =>
         node is JsonValue v && v.TryGetValue<bool>(out var b) && b;
 
-    private static string DefaultConfigPath() => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".lightning-enable", "config.json");
+    private static string DefaultConfigPath() => HomePaths.ConfigFilePath();
 
     // ── Scratch state ────────────────────────────────────────────────────────────────
 
@@ -1617,10 +1722,12 @@ internal static class ProducerSellUrl
         }
 
         /// <summary>Only a <c>challenge</c> the wallet never saw can expire.</summary>
-        public bool IsExpired(DateTimeOffset now) =>
-            Phase == Challenge
-            && DateTimeOffset.TryParse(ExpiresAt, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var expires)
-            && expires <= now;
+        public bool IsExpired(DateTimeOffset now) => Phase == Challenge && InvoiceExpired(now);
+
+        /// <summary>The saved invoice's own deadline has passed (any phase); unreadable counts as passed.</summary>
+        public bool InvoiceExpired(DateTimeOffset now) =>
+            !DateTimeOffset.TryParse(ExpiresAt, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var expires)
+            || expires <= now;
 
         public static ClaimState? Load(string directory, string body)
         {

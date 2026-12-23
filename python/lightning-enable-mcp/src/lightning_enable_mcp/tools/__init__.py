@@ -4,17 +4,7 @@ Lightning Enable MCP Tools
 Tool implementations for L402 operations.
 """
 
-import re
-
-_CREDENTIAL_PATTERNS = [
-    re.compile(r"Bearer\s+\S+", re.IGNORECASE),
-    re.compile(r"shpat_\S+", re.IGNORECASE),
-    re.compile(r"sk_live_\S+", re.IGNORECASE),
-    re.compile(r"sk_test_\S+", re.IGNORECASE),
-    # Lightning Enable merchant API keys — create_lightning_enable_account can echo a
-    # server error body containing one. Mirrors .NET's CreateAccountTool.Scrub().
-    re.compile(r"le_(?:live|test)_\S+", re.IGNORECASE),
-]
+from ..credential_store import CREDENTIAL_PREFIX_PATTERNS as _CREDENTIAL_PATTERNS
 
 _MAX_ERROR_LEN = 200
 

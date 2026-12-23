@@ -567,7 +567,8 @@ class LockHeartbeat:
     daemon thread, so a holder that runs longer than the stale limit is not taken over
     (``claimLock.heartbeatSeconds``). It touches the file only while the file still holds
     this holder's token, and stops for good on :meth:`stop` (called on release, on error and
-    on cancellation, from a ``finally``)."""
+    on cancellation, from a ``finally``), when the file is gone, or when another holder has
+    taken it over. Any other I/O error is retried on the next beat."""
 
     def __init__(self, lock: str | Path, token: bytes, interval: float) -> None:
         self._lock = Path(lock)
@@ -586,8 +587,12 @@ class LockHeartbeat:
                 if self._lock.read_bytes() != self._token:
                     return  # taken over: never refresh another holder's lock
                 os.utime(self._lock, None)
-            except OSError:
+            except FileNotFoundError:
                 return  # gone: nothing left to keep alive
+            except OSError:
+                # ``lock.heartbeatErrors``: a sharing violation or another transient I/O
+                # error is retried on the next beat; the heartbeat never stops for good.
+                continue
 
     def stop(self) -> None:
         self._stop.set()
@@ -868,6 +873,14 @@ def register_secret(value: Optional[str]) -> None:
         _secret_values.set(tuple(current) + (value,))
 
 
+def register_scoped_secret(value: Optional[str]) -> None:
+    """:func:`register_secret`, but only inside a tool call's :func:`secret_scope` (a state
+    file loaded or saved outside one, as a test or a helper does, registers nothing that could
+    outlive the call)."""
+    if _in_secret_scope.get():
+        register_secret(value)
+
+
 def register_issued_key(api_key: Optional[str]) -> None:
     """Register the issued merchant key for literal redaction, with and without its trailing
     '=' padding (a key written without its padding is still that key)."""
@@ -882,13 +895,17 @@ def is_sensitive_member_name(name: Any) -> bool:
 
 #: An ISO 8601 date-time (``redaction.scope.timestampsAreNotSecrets``): whole or fractional
 #: seconds, ``Z`` or an offset.
+#: ``redaction.scope.timestampsAreNotSecrets``, exactly: YYYY-MM-DDTHH:MM:SS, optional
+#: fractional seconds, then 'Z' or +hh:mm/-hh:mm; ASCII digits only; no surrounding
+#: whitespace (``[0-9]``, not ``\d``, which matches any Unicode digit; ``\Z``, not ``$``,
+#: which also matches before a trailing newline).
 _ISO_TIMESTAMP = re.compile(
-    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|z|[+-]\d{2}:?\d{2})?$"
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})\Z"
 )
 
 
 def is_timestamp(value: Any) -> bool:
-    return isinstance(value, str) and _ISO_TIMESTAMP.match(value.strip()) is not None
+    return isinstance(value, str) and _ISO_TIMESTAMP.match(value) is not None
 
 
 def is_sensitive_member(name: Any, value: Any) -> bool:
@@ -1002,20 +1019,34 @@ def server_copy(value: Any, drop_sensitive: bool = False) -> Any:
 
 _GLUED_KEY_SHAPE = re.compile(r"[A-Za-z0-9+/]{43}=")
 
+#: Credential-shaped tokens redacted from model-visible error text (the same set as .NET's
+#: ``CreateAccountTool.CredentialPatterns``); ``sanitize_error`` uses this list too.
+CREDENTIAL_PREFIX_PATTERNS = [
+    re.compile(r"Bearer\s+\S+", re.IGNORECASE),
+    re.compile(r"shpat_\S+", re.IGNORECASE),
+    re.compile(r"sk_live_\S+", re.IGNORECASE),
+    re.compile(r"sk_test_\S+", re.IGNORECASE),
+    # Lightning Enable merchant API keys (an older key format).
+    re.compile(r"le_(?:live|test)_\S+", re.IGNORECASE),
+]
+
 
 def scrub_server_text(text: Any) -> Any:
     """``redaction.scope.serverDetailText``: free text copied from a server error into a
     result's ``detail`` or ``message``. Registered values and anchored key shapes are
     redacted (``scrub_text``), then an UNANCHORED key-shape pass catches a key glued to other
-    characters on either side. Only for server error text, which is never a verification
+    characters on either side, then the credential-prefix patterns (as .NET). Only for server error text, which is never a verification
     block, path, id or hash (a hex hash, a BOLT11, a path or an id has no '=' after 43
     base64 characters). Cut the result only after this."""
     if not isinstance(text, str) or not text:
         return text
-    return _GLUED_KEY_SHAPE.sub(REDACTED, scrub_text(text))
+    text = _GLUED_KEY_SHAPE.sub(REDACTED, scrub_text(text))
+    for pattern in CREDENTIAL_PREFIX_PATTERNS:
+        text = pattern.sub(REDACTED, text)
+    return text
 
 
-def describe_response_body(text: Any, limit: int = 200) -> str:
+def describe_response_body(text: Any, limit: int = 200, server_text: bool = False) -> str:
     """A server response body made safe for an error message (``redaction`` rule 5).
 
     The whole body is parsed first: every string under a sensitive member name is registered
@@ -1033,8 +1064,13 @@ def describe_response_body(text: Any, limit: int = 200) -> str:
         register_sensitive_members(parsed)
         shown = json.dumps(server_copy(parsed, drop_sensitive=True), ensure_ascii=False)
     else:
-        shown = text
-    shown = scrub_server_text(shown)
+        shown = scrub_text(text)
+    # No unanchored glued-key pass here: ``redaction.scope.serverDetailText`` applies it to
+    # create_lightning_enable_account and sell_url only (another tool's third-party body may
+    # legitimately hold such a value). Those tools ask for it with ``server_text=True``,
+    # which applies it BEFORE the cut.
+    if server_text:
+        shown = scrub_server_text(shown)
     return shown if len(shown) <= limit else shown[:limit] + "..."
 
 

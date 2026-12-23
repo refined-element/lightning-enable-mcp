@@ -532,9 +532,16 @@ always safe:
   directory and call again with the same arguments.
 - **Already claimed:** it answers from a marker with the proxy URL and where the key is
   stored. It does not mint or pay a second claim.
-- **Payment outcome unknown** (the wallet may have paid but gave no answer): it reports
-  `payment_state_unknown` with the payment hash and never pays that claim again. Check the
-  wallet's payment history and contact support.
+- **Payment outcome unknown** (the wallet may have paid but gave no answer): an LND wallet is
+  asked about the payment hash first, and a settled payment is redeemed without paying. Otherwise
+  it pays THE SAME saved invoice only when the operation ledger, re-read from disk, shows it was never submitted
+  and it has not expired. Otherwise it reports `payment_state_unknown` (not retryable) with the
+  payment hash and never pays that claim again. Check the wallet's payment history and contact
+  support.
+
+`retryable` is true exactly when calling again with the same arguments can make progress, and
+the result's `recovery` matches it: a retry block (with `retryDeadlineNote`) when it is true, a
+final block (`method`, `paymentHash`, `instructions`) when it is false.
 
 Until a claim is redeemed, its state file lets the tool finish the paid claim, which can
 rotate the account's key, so treat it like the key file: do not open, edit or share it. A

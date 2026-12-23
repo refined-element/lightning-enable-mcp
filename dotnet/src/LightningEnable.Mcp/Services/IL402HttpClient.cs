@@ -79,4 +79,11 @@ public interface IL402HttpClient
         string invoice,
         long maxSats = 1000,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Asks the configured wallet about an outgoing payment by its payment hash (see
+    /// <see cref="IPaymentLookup"/>). Unsupported unless the wallet can answer.
+    /// </summary>
+    Task<PaymentLookupResult> LookupOutgoingPaymentAsync(string paymentHashHex, CancellationToken cancellationToken = default)
+        => Task.FromResult(PaymentLookupResult.Unsupported);
 }

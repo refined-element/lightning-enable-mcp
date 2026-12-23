@@ -286,7 +286,11 @@ class TestOtherPaidRecoveryDeadlines:
         result, _ = await call(env)
 
         assert result["error"] == "payment_unproven"
-        assert "about an hour" in result["recovery"]["retryDeadlineNote"]
+        # A final answer (no preimage saved, a retry cannot redeem): the support block,
+        # never a retry block or a retryDeadlineNote (phases.paying, resultParity).
+        assert result["retryable"] is False
+        assert set(result["recovery"]) == {"method", "paymentHash", "instructions"}
+        assert "payment history" in result["recovery"]["instructions"]
 
     async def test_payment_state_unknown(self, env):
         save_state(env, sell.PAYING)
@@ -294,7 +298,11 @@ class TestOtherPaidRecoveryDeadlines:
         result, _ = await call(env)
 
         assert result["error"] == "payment_state_unknown"
-        assert "about an hour" in result["recovery"]["retryDeadlineNote"]
+        # A final answer (no preimage saved, a retry cannot redeem): the support block,
+        # never a retry block or a retryDeadlineNote (phases.paying, resultParity).
+        assert result["retryable"] is False
+        assert set(result["recovery"]) == {"method", "paymentHash", "instructions"}
+        assert "payment history" in result["recovery"]["instructions"]
 
     async def test_sell_url_failed_after_payment(self, env):
         save_state(env, sell.PAID, PREIMAGE)
@@ -447,12 +455,13 @@ class TestChallengedAt:
         assert "the challenge was issued at" not in note
         assert "about an hour" in note
 
-    async def test_every_paid_recovery_block_uses_the_same_note(self, env):
-        save_state(env, sell.PAYING, challenged_at="2026-12-22T10:00:00Z")
+    async def test_every_paid_retry_block_uses_the_same_note(self, env):
+        save_state(env, sell.PAID, PREIMAGE, challenged_at="2026-12-22T10:00:00Z")
+        env["stub"].posts.append(RuntimeError("fixture-string-unexpected"))
 
         result, _ = await call(env)
 
-        assert result["error"] == "payment_state_unknown"
+        assert result["error"] == "sell_url_failed" and result["retryable"] is True
         assert result["recovery"]["retryDeadlineNote"] == sell.retry_deadline_note(
             "2026-12-22T10:00:00Z"
         )

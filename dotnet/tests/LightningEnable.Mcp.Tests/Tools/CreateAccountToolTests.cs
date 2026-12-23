@@ -112,7 +112,7 @@ public partial class CreateAccountToolTests : IDisposable
         using var _ = CredentialEnvironment.Use(_env);
         return await CreateAccountTool.RunAsync(
             email, maxSats, confirmationNonce, server: null, l402Client: l402Client, budgetService: budgetService,
-            paymentHistory: null, configService: configService, signupClient: _signup, operationLedger: _ledger?.Object,
+            paymentHistory: null, configService: configService, signupClient: _signup, operationLedger: _realLedger ?? _ledger?.Object,
             options: new SignupOptions
             {
                 // Never the real home directory, whatever the test passes.

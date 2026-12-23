@@ -19,7 +19,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from ..credential_store import ensure_private_directory, write_credential_file
+from ..credential_store import (
+    ensure_private_directory,
+    register_scoped_secret,
+    write_credential_file,
+)
 
 CHALLENGE = "challenge"
 PAYING = "paying"
@@ -40,13 +44,38 @@ class SignupStateUnreadable(OSError):
     nothing paid, so the caller pays nothing on top of it."""
 
 
-def normalize_api_url(api_url: str) -> str:
-    """The API base URL as hashed, exactly as the .NET port does it: trimmed, no trailing
-    slashes, the scheme and the authority (host and port) in lower case, the rest as
-    written."""
-    from .producer_sell_url import net_trim
+#: ``signupState.hash``: only these are trimmed (never NBSP, the U+001C..U+001F separators
+#: Python's ``str.strip`` would remove, or any other Unicode space).
+_ASCII_WHITESPACE = " \t\r\n"
+#: Lowercase A-Z only (never a Unicode case mapping: ``"\u0130".lower()`` is two characters).
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
-    url = net_trim(api_url or "").rstrip("/")
+#: The default API base URL when ``LIGHTNING_ENABLE_API_URL`` is unset, blank or a placeholder.
+DEFAULT_API_BASE = "https://api.lightningenable.com"
+
+
+def ascii_trim(value: str) -> str:
+    return (value or "").strip(_ASCII_WHITESPACE)
+
+
+def ascii_lower(value: str) -> str:
+    return value.translate(_ASCII_LOWER)
+
+
+def resolve_api_base(raw: Optional[str]) -> str:
+    """The ``LIGHTNING_ENABLE_API_URL`` value as the tool uses it: trimmed (ASCII whitespace)
+    BEFORE the placeholder check, the default when blank or a ``${...}`` placeholder, and
+    no trailing ``/``. The same handling in both ports."""
+    base = ascii_trim(raw or "")
+    if not base or base.startswith("${"):
+        base = DEFAULT_API_BASE
+    return base.rstrip("/")
+
+
+def normalize_api_url(api_url: str) -> str:
+    """The API base URL as hashed (``signupState.hash``): ASCII whitespace trimmed, trailing
+    ``/`` removed, the scheme and the authority lowercased (A-Z only), the path as given."""
+    url = ascii_trim(api_url or "").rstrip("/")
     scheme_end = url.find("://")
     if scheme_end < 0:
         return url
@@ -54,13 +83,12 @@ def normalize_api_url(api_url: str) -> str:
     path_start = url.find("/", authority_start)
     authority = url[authority_start:] if path_start < 0 else url[authority_start:path_start]
     rest = "" if path_start < 0 else url[path_start:]
-    return url[:scheme_end].lower() + "://" + authority.lower() + rest
+    return ascii_lower(url[:scheme_end]) + "://" + ascii_lower(authority) + rest
 
 
 def normalize_email(email: str) -> str:
-    from .producer_sell_url import net_trim
-
-    return net_trim(email or "").lower()
+    """The email as hashed: ASCII whitespace trimmed, A-Z lowercased, nothing else."""
+    return ascii_lower(ascii_trim(email or ""))
 
 
 def signup_hash(api_url: str, email: str) -> str:
@@ -101,6 +129,13 @@ def parse_utc(value: Optional[str]) -> Optional[datetime]:
     except ValueError:
         return None
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def deadline_passed(value: Optional[str], now: Optional[datetime] = None) -> bool:
+    """``retryDeadline``: whether a stated ``tokenExpiresAt`` is already in the past (then it
+    is worded "expired at X", never "until X"). Unreadable: False."""
+    parsed = parse_utc(value)
+    return parsed is not None and parsed <= (now or datetime.now(timezone.utc))
 
 
 def normalize_timestamp(value: Optional[str]) -> Optional[str]:
@@ -148,9 +183,9 @@ class SignupState:
     token_expires_at: Optional[str] = None
     price_sats: int = 0
     phase: str = CHALLENGE
-    invoice: Optional[str] = None
-    macaroon: Optional[str] = None
-    preimage: Optional[str] = None
+    invoice: Optional[str] = field(default=None, repr=False)
+    macaroon: Optional[str] = field(default=None, repr=False)
+    preimage: Optional[str] = field(default=None, repr=False)
     key_location: Optional[str] = None
     key_path: Optional[str] = None
     key_sha256: Optional[str] = None
@@ -183,7 +218,9 @@ class SignupState:
         path = Path(directory) / state_file_name(api_url, email)
         try:
             text = path.read_text(encoding="utf-8-sig")
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
+            # No file. ENOTDIR is how POSIX says a component of the path is a regular file
+            # (Windows says FileNotFoundError): no state file can exist there either.
             return None
         except OSError:
             raise
@@ -214,11 +251,19 @@ class SignupState:
             if key == "tokenExpiresAt":
                 value = normalize_timestamp(value)
             setattr(state, attr, value)
+        state.register_token()
         return state
+
+    def register_token(self) -> None:
+        """``signupState.secrets``: the saved macaroon and preimage are literal secrets for
+        the rest of this tool call (a server echoing the token is redacted too)."""
+        register_scoped_secret(self.macaroon)
+        register_scoped_secret(self.preimage)
 
     def save(self, allow_downgrade_from_paying: bool = False) -> None:
         """Write the state, re-reading the file first: the phase never moves backwards, except
         ``paying`` -> ``challenge`` when allowed AND the file still says ``paying``."""
+        self.register_token()
         ensure_private_directory(self._file.parent)
         on_disk = SignupState.load(self._file.parent, self.api_url, self.email)
         if on_disk is not None and _RANK[on_disk.phase] > _RANK[self.phase]:
@@ -241,6 +286,7 @@ class SignupState:
         """``done``: the secrets go (invoice, macaroon, preimage); the record stays."""
         self.phase = DONE
         self.invoice = self.macaroon = self.preimage = None
-        self.pending_key_sha256 = None if self.key_sha256 else self.pending_key_sha256
+        # ``signupState.phases.done``: a done state never keeps pendingKeySha256.
+        self.pending_key_sha256 = None
         self.completed_at = utc_now_z(now)
         self.save()

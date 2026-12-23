@@ -196,7 +196,7 @@ public sealed partial class ProducerSellUrlTests : IDisposable
         _claim.Responses.Enqueue(new ClaimHttpResponse(402, ChallengeJson()));
     }
 
-    private void SaveState(string phase, string? preimage = null, string? recoveryEmail = null)
+    private void SaveState(string phase, string? preimage = null, string? recoveryEmail = null, string? paymentHash = null)
     {
         var body = ProducerSellUrl.BuildBody(TargetUrl, "api.example-weather.dev", "Weather for agents", 21, Address,
             recoveryEmail, null, false, Terms);
@@ -205,7 +205,7 @@ public sealed partial class ProducerSellUrlTests : IDisposable
             ClaimUrl = "https://api.example.test/api/producer/claim",
             Invoice = Invoice,
             Macaroon = Macaroon,
-            PaymentHash = "2859e1e143bc0000",
+            PaymentHash = paymentHash ?? "2859e1e143bc0000",
             ExpiresAt = _now.AddMinutes(5).UtcDateTime.ToString("O"),
             PriceSats = 150,
             Phase = phase,
@@ -216,7 +216,7 @@ public sealed partial class ProducerSellUrlTests : IDisposable
     private static Mock<IOperationLedger> LedgerWithRecord()
     {
         var ledger = new Mock<IOperationLedger>();
-        ledger.Setup(l => l.Lookup(It.IsAny<string>()))
+        ledger.Setup(l => l.LookupDurable(It.IsAny<string>()))
             .Returns(new OperationRecord("ln:x", OperationState.Submitted, 150, null));
         return ledger;
     }
@@ -644,7 +644,7 @@ public sealed partial class ProducerSellUrlTests : IDisposable
     }
 
     [Fact]
-    public async Task PaymentUnproven_BoundsTheRetryPromise()
+    public async Task PaymentUnproven_IsFinal_WithTheFinalRecoveryShape()
     {
         _l402.Setup(c => c.PayChallengeAsync(Macaroon, It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
             .Returns(() =>
@@ -657,7 +657,10 @@ public sealed partial class ProducerSellUrlTests : IDisposable
         var result = Parse(await SellAsync());
 
         result.GetProperty("error").GetString().Should().Be("payment_unproven");
-        AssertRetryDeadline(result.GetProperty("recovery"));
+        // Round 6: a final answer (retryable false) carries the final recovery shape, never a retry promise.
+        result.GetProperty("retryable").GetBoolean().Should().BeFalse();
+        result.GetProperty("recovery").GetProperty("method").GetString().Should().Be("support");
+        result.GetProperty("recovery").TryGetProperty("retryDeadlineNote", out _).Should().BeFalse();
     }
 
     [Fact]
@@ -674,14 +677,16 @@ public sealed partial class ProducerSellUrlTests : IDisposable
     }
 
     [Fact]
-    public async Task PaymentStateUnknown_BoundsTheRetryPromise()
+    public async Task PaymentStateUnknown_IsFinal_WithTheFinalRecoveryShape()
     {
         SaveState(ProducerSellUrl.ClaimState.Paying);
 
         var result = Parse(await SellAsync());
 
         result.GetProperty("error").GetString().Should().Be("payment_state_unknown");
-        AssertRetryDeadline(result.GetProperty("recovery"));
+        result.GetProperty("retryable").GetBoolean().Should().BeFalse();
+        result.GetProperty("recovery").GetProperty("method").GetString().Should().Be("support");
+        result.GetProperty("recovery").TryGetProperty("retryDeadlineNote", out _).Should().BeFalse();
     }
 
     [Fact]
@@ -1266,7 +1271,7 @@ public sealed partial class ProducerSellUrlTests : IDisposable
     public async Task ResumeFromPaying_WhenTheLedgerNeverSawTheInvoice_Pays()
     {
         var ledger = new Mock<IOperationLedger>();
-        ledger.Setup(l => l.Lookup(It.IsAny<string>())).Returns((OperationRecord?)null);
+        ledger.Setup(l => l.LookupDurable(It.IsAny<string>())).Returns((OperationRecord?)null);
         _ledger = ledger.Object;
         SaveState(ProducerSellUrl.ClaimState.Paying);
         _claim.Responses.Enqueue(new ClaimHttpResponse(200, ClaimedJson()));

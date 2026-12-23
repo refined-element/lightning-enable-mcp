@@ -316,6 +316,42 @@ async def scenario(name: str, tmp_path: Path, monkeypatch) -> dict:
         return await run(tmp_path, make_client(Server())[0])
     if name == "first_request_transport_failure":
         return await run(tmp_path, make_client(Server(first="drop"))[0])
+    if name == "already_activated_key_gone":
+        from lightning_enable_mcp.tools import _api_key_storage as keys
+
+        # The recorded key is no longer where the state says it was.
+        write_state(
+            tmp_path, "done", keyLocation="config", keyPath=str(tmp_path / "config.json"),
+            keySha256=keys.fingerprint(ISSUED),
+        )
+        return await run(tmp_path, make_client(Server())[0])
+    if name == "merchant_exists_with_key_on_disk":
+        from lightning_enable_mcp.tools import _api_key_storage as keys
+
+        (tmp_path / "config.json").write_text(
+            json.dumps({"lightningEnableApiKey": ISSUED}), encoding="utf-8"
+        )
+        write_state(tmp_path, "paid", pendingKeySha256=keys.fingerprint(ISSUED))
+        return await run(tmp_path, make_client(Server("409"))[0])
+    if name == "paid_retry_5xx_token_expired":
+        write_state(tmp_path, "paid", tokenExpiresAt="2020-01-01T00:00:00Z")
+        return await run(tmp_path, make_client(Server("503"))[0])
+    if name == "paid_save_failed_then_5xx":
+        real_save = ss.SignupState.save
+
+        def save(self, allow_downgrade_from_paying=False):
+            if self.phase == ss.PAID:
+                raise OSError(28, "fixture-string disk full")
+            return real_save(self, allow_downgrade_from_paying)
+
+        monkeypatch.setattr(ss.SignupState, "save", save)
+        return await run(tmp_path, make_client(Server("503"))[0])
+    if name == "paying_state_storage_refused":
+        from lightning_enable_mcp import credential_store as store
+
+        write_state(tmp_path, "paying")
+        monkeypatch.setattr(store, "probe_writable", lambda d: "fixture-string blocked")
+        return await run(tmp_path, make_client(Server())[0])
     raise AssertionError(f"no scenario {name}")
 
 
@@ -323,7 +359,7 @@ SCENARIOS = sorted(p.stem for p in (FIXTURES / "answers").glob("*.json"))
 
 
 def test_the_reference_set_is_complete():
-    assert len(SCENARIOS) == 25
+    assert len(SCENARIOS) == 30
     assert "success_fresh" in SCENARIOS and "first_request_transport_failure" in SCENARIOS
 
 
@@ -430,7 +466,10 @@ class TestNetStateInterop:
         result = await run(tmp_path, client)
 
         assert result["error"] == "payment_state_unknown" and result["paidThisCall"] is False
-        assert result["recovery"]["tokenExpiresAt"] == TOKEN_EXPIRES_AT
+        # A final answer: the support block with the hash, no retry block (resultParity).
+        assert result["retryable"] is False
+        assert set(result["recovery"]) == {"method", "paymentHash", "instructions"}
+        assert result["recovery"]["paymentHash"] == PAYMENT_HASH
         assert wallet.pay_invoice.await_count == 0
 
     async def test_paid_is_redeemed_with_the_saved_token_and_pays_nothing(self, tmp_path):

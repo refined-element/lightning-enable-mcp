@@ -276,8 +276,11 @@ def save_state(env, phase: str, preimage=None, **extra) -> Path:
 
 
 def assert_no_secrets(raw: str) -> None:
-    assert MACAROON not in raw, "the macaroon never enters a tool result"
-    assert PREIMAGE not in raw, "the preimage never enters a tool result"
+    from tests.secret_checks import searchable_texts
+
+    for text in searchable_texts(raw):  # raw AND decoded: an escape is no false pass
+        assert MACAROON not in text, "the macaroon never enters a tool result"
+        assert PREIMAGE not in text, "the preimage never enters a tool result"
 
 
 VERIFY_FIXTURE = json.loads(_find_shared("l402-producer-verify.json").read_text(encoding="utf-8"))
@@ -788,9 +791,10 @@ class TestAmbiguousPayments:
         env["wallet"].pay_invoice.assert_not_called()
 
     async def test_resume_from_paying_when_the_ledger_never_saw_the_invoice_pays(self, env):
-        ledger = MagicMock()
-        ledger.lookup = MagicMock(return_value=None)
-        env["ledger"] = ledger
+        from lightning_enable_mcp.operation_ledger import OperationLedger
+
+        # A real ledger: the decision is a fresh read of its file (round 6, C1).
+        env["ledger"] = OperationLedger(env["dir"] / "ops.jsonl")
         save_state(env, sell.PAYING)
         env["stub"].posts.append((200, claimed_json(), None))
 

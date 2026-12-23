@@ -1,0 +1,23 @@
+{
+  "success": false,
+  "error": "payment_state_unknown",
+  "stage": "signup_retry",
+  "message": "The activation fee was paid, but the server's answer did not finish the signup and the proof of payment could not be saved, so this tool cannot retry it. Do NOT pay again. Contact support@lightningenable.com with the payment hash in recovery.paymentHash.",
+  "retryable": false,
+  "paid": true,
+  "paidThisCall": true,
+  "receipt_written": false,
+  "activation": {
+    "paid": true,
+    "amountSats": 100
+  },
+  "recovery": {
+    "method": "support",
+    "paymentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "instructions": "Write to support@lightningenable.com with the payment hash aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa and this email (never the saved state file's contents). The activation is already paid: do not pay again, and do not start the signup over for this email."
+  },
+  "stateNote": "The wallet's proof of payment could not be saved to the signup state file (fixture-string disk full), so this call sent the paid token from memory. A later call cannot resume this signup from the file: it answers payment_state_unknown and pays nothing.",
+  "warning": "Do NOT pay again. Calling create_lightning_enable_account again for agent@example.test answers from the saved signup and never pays it twice; if the payment cannot be confirmed, contact support@lightningenable.com with the payment hash in recovery.paymentHash.",
+  "httpStatus": 503,
+  "detail": "unavailable"
+}

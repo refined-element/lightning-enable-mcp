@@ -94,9 +94,12 @@ def key_forms(key: str) -> list[str]:
 def assert_absent(text: str, *values: str) -> None:
     """No value appears raw, escaped or URL-encoded, nor as a prefix longer than 8
     characters (what a cut after a missed redaction would leave)."""
-    for value in values:
-        for form in key_forms(value):
-            assert form[:9] not in text, f"a fragment of a key survived: {form[:4]}..."
+    from tests.secret_checks import searchable_texts
+
+    for searched in searchable_texts(text):  # raw AND decoded: an escape is no false pass
+        for value in values:
+            for form in key_forms(value):
+                assert form[:9] not in searched, f"a fragment of a key survived: {form[:4]}..."
 
 
 def captured_text(caplog, capsys) -> str:
@@ -597,7 +600,10 @@ class TestClaimLockAnswers:
             "success", "action", "error", "stage", "retryable", "paid", "paidThisCall", "message"
         }
         assert "ten minutes" in result["message"]
-        assert str(lock) not in raw
+        from tests.test_signup_state import _strings
+
+        # Decoded values: in the raw JSON a Windows path is escaped, so ``raw`` proves nothing.
+        assert all(str(lock) not in value for _, value in _strings(result))
 
     def _deny_lock(self, monkeypatch):
         def refuse(*a, **k):

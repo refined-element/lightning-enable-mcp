@@ -137,35 +137,17 @@ public class SecurityAuditTests
     [Fact]
     public void NwcWalletService_DoesNotWriteDebugLogFile()
     {
-        // Verify the file-based debug logging has been removed
-        // The DebugLog method should only write to Console.Error, not to file
-        var logPath = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            ".lightning-enable",
-            "nwc-debug-test.log");
+        // The file-based debug logging was removed: DebugLog writes to Console.Error only.
+        // Checked on the source, so the test never looks in (or deletes from) the real
+        // ~/.lightning-enable (contract testIsolation; this test used to File.Delete there).
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir != null && !Directory.Exists(Path.Combine(dir.FullName, "src", "LightningEnable.Mcp")))
+            dir = dir.Parent;
+        dir.Should().NotBeNull();
+        var source = File.ReadAllText(Path.Combine(dir!.FullName, "src", "LightningEnable.Mcp", "Services", "NwcWalletService.cs"));
 
-        // Clean up any existing test log
-        if (File.Exists(logPath))
-            File.Delete(logPath);
-
-        // The NwcWalletService's DebugLog should NOT create files
-        // This is verified by code inspection - the file writing code was removed
-        // We verify the method signature change by checking that
-        // NwcWalletService can be instantiated without file system side effects
-        var httpClient = new HttpClient();
-        var service = new NwcWalletService(httpClient);
-
-        // No nwc-debug.log should be created just from instantiation
-        var debugLogPath = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            ".lightning-enable",
-            "nwc-debug.log");
-
-        // Note: we can't fully test PayInvoiceAsync without a real NWC connection,
-        // but we verified at the code level that File.AppendAllText was removed
-
-        service.Dispose();
-        httpClient.Dispose();
+        source.Should().NotContain("File.AppendAllText").And.NotContain("File.WriteAllText")
+            .And.NotContain("nwc-debug");
     }
 
     #endregion

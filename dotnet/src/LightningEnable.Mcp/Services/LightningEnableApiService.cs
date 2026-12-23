@@ -1,3 +1,4 @@
+using LightningEnable.Mcp.Models;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -188,6 +189,8 @@ public sealed record ApiCallResult
 /// </summary>
 public record CreateChallengeResult
 {
+    public override string ToString() => SafeRecordText.Of(this); // never prints a secret member
+
     public bool Success { get; init; }
     public string? Invoice { get; init; }
     public string? Macaroon { get; init; }

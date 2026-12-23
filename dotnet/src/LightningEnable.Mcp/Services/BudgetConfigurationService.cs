@@ -61,8 +61,7 @@ public class BudgetConfigurationService : IBudgetConfigurationService
     public BudgetConfigurationService()
     {
         // Determine config directory based on platform
-        var homeDir = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        _configDirectory = Path.Combine(homeDir, ".lightning-enable");
+        _configDirectory = HomePaths.LightningEnableDirectory();
         _configFilePath = Path.Combine(_configDirectory, "config.json");
 
         _configuration = LoadConfiguration();

@@ -1,3 +1,4 @@
+using LightningEnable.Mcp.Models;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -97,6 +98,8 @@ public record AgentCapability
 /// </summary>
 public record AgentPublishResult
 {
+    public override string ToString() => SafeRecordText.Of(this); // never prints a secret member
+
     public bool Success { get; init; }
     public string? EventId { get; init; }
     public string? L402Endpoint { get; init; }

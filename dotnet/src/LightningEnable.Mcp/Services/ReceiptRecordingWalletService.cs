@@ -18,7 +18,7 @@ namespace LightningEnable.Mcp.Services;
 /// is surfaced via <see cref="PaymentReceiptScope.ReceiptWritten"/> so tools can
 /// report <c>receipt_written: false</c> instead of hiding it.
 /// </summary>
-public sealed class ReceiptRecordingWalletService : IWalletService
+public sealed class ReceiptRecordingWalletService : IWalletService, IPaymentLookup
 {
     private readonly IWalletService _inner;
     private readonly IReceiptService _receipts;
@@ -213,4 +213,10 @@ public sealed class ReceiptRecordingWalletService : IWalletService
             return null;
         }
     }
+
+    /// <summary>Forwards a payment lookup to the wrapped wallet; Unsupported when it has none.</summary>
+    public Task<PaymentLookupResult> LookupOutgoingPaymentAsync(string paymentHashHex, CancellationToken cancellationToken = default)
+        => _inner is IPaymentLookup lookup
+            ? lookup.LookupOutgoingPaymentAsync(paymentHashHex, cancellationToken)
+            : Task.FromResult(PaymentLookupResult.Unsupported);
 }

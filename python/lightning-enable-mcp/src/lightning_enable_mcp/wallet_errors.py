@@ -123,3 +123,37 @@ def onchain_signal(exc: BaseException, name: str, default=None):
         if e is not None and hasattr(e, name):
             return getattr(e, name)
     return default
+
+
+class PaymentLookup:
+    """What a wallet reports about an outgoing payment, by payment hash
+    (``shared/credential-boundary.json`` ``signupState.phases.paying``).
+
+    ``SETTLED`` carries a preimage whose SHA-256 is the hash. ``FAILED`` and ``NOT_FOUND`` are
+    certain. ``UNSUPPORTED``: the wallet cannot answer by payment hash (the ledger decides, as
+    for a wallet with no lookup). Everything else is ``UNKNOWN``, which never allows a
+    payment."""
+
+    SETTLED = "settled"
+    FAILED = "failed"
+    NOT_FOUND = "not_found"
+    UNSUPPORTED = "unsupported"
+    UNKNOWN = "unknown"
+
+    __slots__ = ("status", "preimage")
+
+    def __init__(self, status: str, preimage: Optional[str] = None) -> None:
+        self.status = status
+        self.preimage = preimage if status == self.SETTLED else None
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, PaymentLookup)
+            and (self.status, self.preimage) == (other.status, other.preimage)
+        )
+
+    def __hash__(self) -> int:
+        return hash((self.status, self.preimage))
+
+    def __repr__(self) -> str:  # never the preimage
+        return f"PaymentLookup({self.status!r})"

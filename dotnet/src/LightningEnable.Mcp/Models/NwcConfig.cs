@@ -53,6 +53,8 @@ public static class NwcEncryption
 /// </summary>
 public record NwcConfig
 {
+    public override string ToString() => SafeRecordText.Of(this); // never prints a secret member
+
     /// <summary>
     /// The public key (hex) of the wallet service.
     /// </summary>
@@ -302,6 +304,8 @@ public static class Preimage
 /// </summary>
 public record NwcPaymentResult
 {
+    public override string ToString() => SafeRecordText.Of(this); // never prints a secret member
+
     /// <summary>
     /// Whether the payment reached a SETTLED state. False for both hard failures
     /// and payments still in flight (see <see cref="IsPending"/>) — an in-flight
@@ -423,6 +427,8 @@ public record NwcBalanceInfo
 /// </summary>
 public record WalletInvoiceResult
 {
+    public override string ToString() => SafeRecordText.Of(this); // never prints a secret member
+
     /// <summary>
     /// Whether the invoice was created successfully.
     /// </summary>

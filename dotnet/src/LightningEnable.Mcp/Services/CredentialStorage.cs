@@ -719,13 +719,15 @@ internal static class CredentialRedaction
 
     public static bool IsSensitiveName(string name) => SensitiveName.IsMatch(name);
 
+    // Contract redaction.scope.timestampsAreNotSecrets, exactly: YYYY-MM-DDTHH:MM:SS, optional
+    // fractional seconds, then 'Z' or +hh:mm/-hh:mm; ASCII digits only ([0-9], never \d, which
+    // matches other scripts' digits); \z, never $, which also matches before a final newline.
     private static readonly System.Text.RegularExpressions.Regex IsoTimestamp =
-        new(@"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})$",
+        new(@"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})\z",
             System.Text.RegularExpressions.RegexOptions.Compiled | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
-    /// <summary>An ISO 8601 date-time with a zone ('Z' or an offset), whole or fractional seconds.</summary>
-    public static bool IsIsoTimestamp(string? value) =>
-        value is { Length: <= 40 } && IsoTimestamp.IsMatch(value);
+    /// <summary>An ISO 8601 date-time exactly as the contract defines it (see the pattern above).</summary>
+    public static bool IsIsoTimestamp(string? value) => value != null && IsoTimestamp.IsMatch(value);
 
     /// <summary>
     /// Contract <c>redaction.scope.timestampsAreNotSecrets</c>: a member is sensitive when its name
@@ -1173,6 +1175,29 @@ internal static class CredentialPreflight
             }
         }
         return null;
+    }
+
+    /// <summary>
+    /// The refusal message for a state already in phase <c>paying</c> (its saved invoice may have
+    /// reached the wallet): this call paid and sent nothing, and the next call decides from the
+    /// wallet or the ledger, never paying a second time. Never "nothing was paid", never a promise
+    /// that a retry finishes for free.
+    /// </summary>
+    public static string PayingStateMessage(PreflightRefusal refusal, string subject, string callAgain)
+    {
+        var (cause, fix) = refusal.Error == NotDurable
+            ? ($"runs in a container or a hosted deployment ({CredentialEnvironment.Container} or "
+               + $"{CredentialEnvironment.Hosted} is set) without {CredentialEnvironment.PersistentStorage}=1, where a "
+               + "saved API key can be lost on restart",
+               $"mount persistent storage at the config directory ({refusal.Directory}), set "
+               + $"{CredentialEnvironment.PersistentStorage}=1 and restart the server")
+            : ($"cannot create an owner-only file in {refusal.Directory}, so a new API key could not be saved",
+               "fix that directory's permissions on the machine running the MCP server");
+        return $"The MCP server {cause}. This call paid nothing and sent nothing, but this {subject} was already at the "
+               + "payment step, so its saved invoice may have reached the wallet. Do not pay again. A person can "
+               + $"{fix}; then {callAgain}. The next call asks the wallet (when the wallet can answer) or the operation "
+               + $"ledger about this payment: it never pays this {subject} a second time, and it finishes only if "
+               + "the payment can be confirmed.";
     }
 
     public static JsonObject ToJson(PreflightRefusal refusal, string? action)

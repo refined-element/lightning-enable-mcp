@@ -54,7 +54,7 @@ class StrikePaymentError(StrikeError):
 @dataclass
 class StrikeConfig:
     """Strike configuration."""
-    api_key: str
+    api_key: str = field(repr=False)
 
 
 @dataclass

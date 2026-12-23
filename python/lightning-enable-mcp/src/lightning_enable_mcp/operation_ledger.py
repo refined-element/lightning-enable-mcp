@@ -114,6 +114,24 @@ class OperationLedger:
         self._ensure_loaded()
         return self._index.get(operation_id)  # type: ignore[union-attr]
 
+    def never_submitted_on_disk(self, operation_id: str) -> bool:
+        """True only when it is PROVEN that this operation was never submitted: no record in
+        this process (a submission whose durable append failed is still known here) AND none
+        in a fresh read of the ledger files (not the per-process index, which another server
+        process sharing the file cannot update). A file that cannot be read proves nothing:
+        False. Rotation drops the oldest lines, so callers also bound the question by the
+        invoice's own expiry."""
+        if not operation_id:
+            return False
+        if self._index is not None and operation_id in self._index:
+            return False
+        try:
+            fresh = self._read_files(strict=True)
+        except Exception as e:  # noqa: BLE001 — unreadable: nothing is proven
+            logger.warning("Operation ledger could not be read: %s", type(e).__name__)
+            return False
+        return operation_id not in fresh
+
     def record_submitted(
         self, operation_id: str, amount_sats: int, provider: str, kind: Optional[str] = None
     ) -> None:
@@ -190,7 +208,12 @@ class OperationLedger:
     def _ensure_loaded(self) -> None:
         if self._index is not None:
             return
-        self._index = {}
+        self._index = self._read_files(strict=False)
+
+    def _read_files(self, strict: bool) -> dict:
+        """Every record in the ledger files, last line winning. ``strict`` raises when a file
+        that exists cannot be read (instead of logging and skipping it)."""
+        index: dict = {}
         # Read the rotated ".1" backup first (older) then the live file (newer).
         for p in (self._path.with_name(self._path.name + ".1"), self._path):
             try:
@@ -215,7 +238,7 @@ class OperationLedger:
                         if state is None:
                             continue
                         # Last line wins — append-only file is in chronological order.
-                        self._index[op_id] = OperationRecord(
+                        index[op_id] = OperationRecord(
                             op_id,
                             state,
                             int(obj.get("amountSats", 0) or 0),
@@ -227,7 +250,10 @@ class OperationLedger:
                             tx_id=obj.get("txId"),
                         )
             except Exception as e:  # pragma: no cover - defensive
+                if strict:
+                    raise
                 logger.warning("Failed to load operation ledger from %s: %s", p, e)
+        return index
 
     def _append(self, line: str) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)

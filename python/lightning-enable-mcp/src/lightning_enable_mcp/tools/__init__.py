@@ -29,6 +29,11 @@ def sanitize_error(msg: str, max_len: int = _MAX_ERROR_LEN) -> str:
     if not msg:
         return ""
 
+    # Redact BEFORE truncating: values registered by the running tool and anything shaped
+    # like a merchant key (``shared/credential-boundary.json`` ``redaction``).
+    from ..credential_store import scrub_text
+
+    msg = scrub_text(msg)
     for pattern in _CREDENTIAL_PATTERNS:
         msg = pattern.sub("[REDACTED]", msg)
 

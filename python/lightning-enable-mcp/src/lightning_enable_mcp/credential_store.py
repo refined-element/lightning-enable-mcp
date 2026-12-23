@@ -25,6 +25,8 @@ import contextlib
 import json
 import logging
 import os
+import random
+import re
 import secrets as _secrets_mod
 import stat
 import time
@@ -38,7 +40,17 @@ logger = logging.getLogger("lightning-enable-mcp.credential_store")
 LOCK_SUFFIX = ".lock"
 LOCK_ACQUIRE_TIMEOUT_SECONDS = 10.0
 LOCK_STALE_AFTER_SECONDS = 30.0
-_LOCK_POLL_SECONDS = 0.05
+#: Wait between attempts: a short base plus random jitter, so a waiter does not lose every
+#: race to a faster-polling process (fairness with the .NET port).
+_LOCK_POLL_SECONDS = 0.01
+_LOCK_POLL_JITTER_SECONDS = 0.02
+#: Windows answers "access denied" for a lock file its holder is deleting. That many denials
+#: in a row with no lock file present mean the file cannot be created at all.
+_LOCK_DENIED_LIMIT = 5
+
+#: Pinned against ``shared/credential-boundary.json`` ``claimLock``.
+CLAIM_LOCK_ACQUIRE_TIMEOUT_SECONDS = 10.0
+CLAIM_LOCK_STALE_AFTER_SECONDS = 600.0
 
 #: Pinned against ``shared/credential-boundary.json`` ``environment``.
 CONTAINER_ENV = "LIGHTNING_ENABLE_CONTAINER"
@@ -60,7 +72,7 @@ class ConfigNotUpdatable(CredentialWriteError):
 
 
 class ConfigLockTimeout(CredentialWriteError):
-    """``config.json.lock`` could not be acquired in time."""
+    """A lock file (``config.json.lock`` or a claim lock) could not be acquired in time."""
 
 
 # ── Permissions ───────────────────────────────────────────────────────────────────────
@@ -77,13 +89,72 @@ def restrict_permissions(path: Path) -> None:
             raise CredentialWriteError(f"permissions on {path} are still {oct(mode)} after chmod")
         return
 
-    import getpass
+    _icacls_owner_only(path, "F")
+
+
+_SID_CACHE: list[str] = []
+
+
+def current_user_sid() -> str:
+    """The current process user's SID (``S-1-5-...``), read from the process token. Granting
+    by SID, not by the ``USERNAME`` text, cannot resolve to another account of the same name
+    (a domain user versus a local one)."""
+    if _SID_CACHE:
+        return _SID_CACHE[0]
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    advapi32.OpenProcessToken.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)
+    ]
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    token_query, token_user = 0x0008, 1
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), token_query, ctypes.byref(token)):
+        raise CredentialWriteError("could not read the current user's SID (OpenProcessToken)")
+    try:
+        needed = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(token, token_user, None, 0, ctypes.byref(needed))
+        buffer = ctypes.create_string_buffer(needed.value)
+        if not advapi32.GetTokenInformation(
+            token, token_user, buffer, needed, ctypes.byref(needed)
+        ):
+            raise CredentialWriteError("could not read the current user's SID (GetTokenInformation)")
+        # TOKEN_USER starts with SID_AND_ATTRIBUTES, whose first member is the PSID.
+        sid_pointer = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p))[0]
+        text = wintypes.LPWSTR()
+        if not advapi32.ConvertSidToStringSidW(sid_pointer, ctypes.byref(text)):
+            raise CredentialWriteError("could not read the current user's SID (ConvertSidToStringSid)")
+        try:
+            sid = text.value or ""
+        finally:
+            kernel32.LocalFree(text)
+    finally:
+        kernel32.CloseHandle(token)
+    if not sid.startswith("S-1-"):
+        raise CredentialWriteError("could not read the current user's SID")
+    _SID_CACHE.append(sid)
+    return sid
+
+
+def _icacls_owner_only(path: Path, rights: str) -> None:
+    """Windows: remove inherited entries and grant only the current user's SID."""
     import subprocess
 
-    user = os.environ.get("USERNAME") or getpass.getuser()
+    sid = current_user_sid()
     try:
         result = subprocess.run(
-            ["icacls", str(path), "/inheritance:r", "/grant", f"{user}:F"],
+            ["icacls", str(path), "/inheritance:r", "/grant", f"*{sid}:{rights}"],
             check=False,
             capture_output=True,
             text=True,
@@ -97,6 +168,43 @@ def restrict_permissions(path: Path) -> None:
         raise CredentialWriteError(
             f"could not restrict permissions on {path} (icacls exit {result.returncode})"
         )
+
+
+def ensure_private_directory(directory: Path) -> list[Path]:
+    """Create ``directory`` and any missing parents owner-only (POSIX 0700; Windows the
+    current user's SID, inherited by new files). Directories that already exist are left
+    exactly as they are. Returns the directories it created, outermost first.
+
+    Raises :class:`CredentialWriteError` when a directory cannot be created or restricted."""
+    directory = Path(directory)
+    missing: list[Path] = []
+    current = directory
+    while not current.exists() and current.parent != current:
+        missing.append(current)
+        current = current.parent
+    created: list[Path] = []
+    for d in reversed(missing):
+        try:
+            d.mkdir(mode=0o700)
+        except FileExistsError:
+            continue  # another process created it meanwhile: not ours to restrict
+        except OSError as ex:
+            raise CredentialWriteError(
+                f"cannot create the directory {d}: {ex.strerror or type(ex).__name__}"
+            ) from None
+        created.append(d)
+        try:
+            if os.name == "posix":
+                os.chmod(d, stat.S_IRWXU)
+            else:
+                _icacls_owner_only(d, "(OI)(CI)F")
+        except CredentialWriteError:
+            raise
+        except OSError as ex:
+            raise CredentialWriteError(
+                f"cannot restrict the directory {d}: {ex.strerror or type(ex).__name__}"
+            ) from None
+    return created
 
 
 # ── The one writer ────────────────────────────────────────────────────────────────────
@@ -134,18 +242,38 @@ def _read_back(path: Path) -> str:
         return f.read()
 
 
-def write_credential_file(path: str | Path, contents: str) -> None:
+class CredentialFileExists(CredentialWriteError):
+    """``write_credential_file(..., replace=False)``: the target already exists. Nothing was
+    changed."""
+
+
+def _place_new(source: Path, target: Path) -> None:
+    """Move ``source`` to ``target`` only if ``target`` does not exist (atomic either way):
+    a hard link on POSIX (``os.rename`` there would replace), ``os.rename`` on Windows (which
+    refuses an existing target)."""
+    if os.name == "posix":
+        try:
+            os.link(source, target)
+        except FileExistsError:
+            raise CredentialFileExists(f"{target} already exists") from None
+        _discard(source)
+        return
+    try:
+        os.rename(source, target)
+    except FileExistsError:
+        raise CredentialFileExists(f"{target} already exists") from None
+
+
+def write_credential_file(path: str | Path, contents: str, replace: bool = True) -> None:
     """Atomically write ``contents`` to ``path`` (see the module docstring), or raise
     :class:`CredentialWriteError`. The target is never left half-written: a failure before the
-    rename leaves it exactly as it was, and the temporary file is removed."""
+    rename leaves it exactly as it was, and the temporary file is removed.
+
+    ``replace=False`` never replaces an existing target: it raises
+    :class:`CredentialFileExists` instead, atomically (no check-then-write window)."""
     target = Path(path)
     directory = target.parent
-    try:
-        directory.mkdir(parents=True, exist_ok=True)
-    except OSError as ex:
-        raise CredentialWriteError(
-            f"cannot create the directory {directory}: {ex.strerror or type(ex).__name__}"
-        ) from None
+    ensure_private_directory(directory)
 
     tmp = directory / f".{target.name}.{os.getpid()}.{_secrets_mod.token_hex(4)}.tmp"
     data = contents.encode("utf-8")
@@ -164,7 +292,10 @@ def write_credential_file(path: str | Path, contents: str) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
-        _replace(tmp, target)
+        if replace:
+            _replace(tmp, target)
+        else:
+            _place_new(tmp, target)
     except CredentialWriteError:
         _discard(tmp)
         raise
@@ -186,6 +317,24 @@ def write_credential_file(path: str | Path, contents: str) -> None:
         ) from None
 
 
+def _discard_lock(path: Path) -> None:
+    """Delete a lock file this process holds. On Windows a waiter reading it at that instant
+    makes the delete fail for a moment, so it is retried briefly."""
+    for attempt in range(40):
+        try:
+            path.unlink()
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            if os.name == "posix" or attempt == 39:
+                logger.warning("A lock file could not be removed: %s", path.name)
+                return
+            time.sleep(0.005)
+        except OSError:
+            return
+
+
 def _discard(path: Path) -> None:
     try:
         path.unlink()
@@ -193,7 +342,22 @@ def _discard(path: Path) -> None:
         pass
 
 
-# ── The config lock ───────────────────────────────────────────────────────────────────
+# ── Lock files (config.json.lock and the claim locks) ─────────────────────────────────
+#
+# Protocol, shared with the .NET port (``shared/credential-boundary.json`` ``lock`` and
+# ``claimLock``):
+#
+# * Acquire: create the lock file with O_CREAT|O_EXCL (O_BINARY on Windows), mode 0600, and
+#   write this holder's token, ``"{pid} {unix time, 3 decimals} {16 hex}\n"`` in ASCII.
+#   Holders compare only against their own token, so the format is free-form.
+# * Wait: every unsuccessful attempt checks the deadline, then sleeps a short, jittered
+#   interval. Past the deadline: :class:`ConfigLockTimeout`.
+# * Stale: a lock file whose mtime is older than the stale limit is taken over by renaming it
+#   to ``{lock name}.stale.{16 hex}`` in the same directory. Only the process whose rename
+#   succeeds proceeds: it checks that the renamed file still holds the bytes it judged stale
+#   (else it renames it back, see :func:`_take_over_stale`), deletes it, and creates its own
+#   lock as above (where it can still lose to another creator). A missing lock is never stale.
+# * Release: remove the lock only while it still holds this holder's token.
 
 
 def lock_path_for(config_path: str | Path) -> Path:
@@ -201,29 +365,64 @@ def lock_path_for(config_path: str | Path) -> Path:
     return config.with_name(config.name + LOCK_SUFFIX)
 
 
-@contextlib.contextmanager
-def config_lock(
-    config_path: str | Path,
-    timeout_seconds: float = LOCK_ACQUIRE_TIMEOUT_SECONDS,
-    stale_after_seconds: float = LOCK_STALE_AFTER_SECONDS,
-) -> Iterator[None]:
-    """Hold ``config.json.lock`` (exclusive creation) for one read-modify-write.
+def _new_token() -> bytes:
+    return f"{os.getpid()} {time.time():.3f} {_secrets_mod.token_hex(8)}\n".encode("ascii")
 
-    Retried for ``timeout_seconds``; a lock file older than ``stale_after_seconds`` is left by
-    a process that died and is removed so the next attempt can take it. On release the file is
-    removed only while it still holds the token this process wrote, so a holder that was taken
-    over as stale never deletes the new holder's lock."""
-    lock = lock_path_for(config_path)
+
+def _poll_sleep() -> None:
+    time.sleep(_LOCK_POLL_SECONDS + random.uniform(0.0, _LOCK_POLL_JITTER_SECONDS))
+
+
+def _take_over_stale(lock: Path, stale_after_seconds: float) -> None:
+    """Take a stale lock over by atomic rename; a no-op for anyone who loses the rename.
+
+    The bytes are read before the rename and compared after it: if they differ, a new holder
+    created a fresh lock between this process's age check and its rename, and the renamed
+    file is that holder's live lock, so it is put back (only if no other lock appeared
+    meanwhile; never over one)."""
+    # Age first, by stat (which does not hold the file open): opening a live lock on Windows
+    # would make its holder's delete fail.
     try:
-        lock.parent.mkdir(parents=True, exist_ok=True)
-    except OSError as ex:
-        raise CredentialWriteError(
-            f"cannot create the directory {lock.parent}: {ex.strerror or type(ex).__name__}"
-        ) from None
+        age = time.time() - os.stat(lock).st_mtime
+    except OSError:
+        return  # gone, or being deleted: the next attempt sees
+    if age <= stale_after_seconds:
+        return
+    try:
+        judged = lock.read_bytes()
+    except OSError:
+        return
+    taken = lock.with_name(f"{lock.name}.stale.{_secrets_mod.token_hex(8)}")
+    try:
+        os.rename(lock, taken)  # atomic; exactly one taker succeeds
+    except OSError:
+        return  # someone else won the rename, or the holder released it
+    try:
+        still_judged = taken.read_bytes() == judged
+    except OSError:
+        still_judged = False
+    if still_judged:
+        logger.warning("Took over a stale lock file (%.0f s old)", age)
+        _discard(taken)
+        return
+    # Not the file judged stale: a live lock. Put it back without replacing anything.
+    try:
+        _place_new(taken, lock)
+    except (OSError, CredentialWriteError):
+        _discard(taken)
 
-    # Free-form contents: each holder compares only against what it wrote itself.
-    token = f"{os.getpid()} {time.time():.3f} {_secrets_mod.token_hex(8)}\n".encode("ascii")
+
+def acquire_lock_file(
+    lock: Path,
+    timeout_seconds: float,
+    stale_after_seconds: float,
+) -> bytes:
+    """Acquire ``lock`` (see the protocol above) and return this holder's token."""
+    lock = Path(lock)
+    ensure_private_directory(lock.parent)
+    token = _new_token()
     deadline = time.monotonic() + timeout_seconds
+    denied_without_lock = 0
     while True:
         try:
             # O_BINARY: Windows text mode would turn the token's newline into CRLF.
@@ -231,14 +430,27 @@ def config_lock(
                 lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600
             )
         except FileExistsError:
-            pass
+            denied_without_lock = 0
+            _take_over_stale(lock, stale_after_seconds)
         except PermissionError:
-            # Windows: a lock file being deleted by its holder answers access-denied.
             if os.name == "posix":
-                raise CredentialWriteError(f"cannot create {lock}: permission denied") from None
+                raise CredentialWriteError(
+                    f"cannot create the lock file in {lock.parent}: permission denied"
+                ) from None
+            # Windows answers access-denied for a lock file its holder is deleting. With no
+            # lock file there, repeatedly, the directory does not let us create it.
+            if lock.exists():
+                denied_without_lock = 0
+            else:
+                denied_without_lock += 1
+                if denied_without_lock >= _LOCK_DENIED_LIMIT:
+                    raise CredentialWriteError(
+                        f"cannot create the lock file in {lock.parent}: permission denied"
+                    ) from None
         except OSError as ex:
             raise CredentialWriteError(
-                f"cannot create {lock}: {ex.strerror or type(ex).__name__}"
+                f"cannot create the lock file in {lock.parent}: "
+                f"{ex.strerror or type(ex).__name__}"
             ) from None
         else:
             try:
@@ -247,41 +459,71 @@ def config_lock(
                 os.close(fd)
                 _discard(lock)  # never leave a lock behind that nobody holds
                 raise CredentialWriteError(
-                    f"cannot write {lock}: {ex.strerror or type(ex).__name__}"
+                    f"cannot write the lock file {lock}: {ex.strerror or type(ex).__name__}"
                 ) from None
             os.close(fd)
-            break
+            return token
 
-        try:
-            age = time.time() - os.stat(lock).st_mtime
-        except OSError:
-            continue  # released between the attempt and the stat: try again now
-        if age > stale_after_seconds:
-            logger.warning("Taking over a stale config lock (%.0f s old)", age)
-            _discard(lock)
-            continue
         if time.monotonic() >= deadline:
             raise ConfigLockTimeout(
                 f"another process held {lock} for more than {timeout_seconds:.0f} seconds"
             )
-        time.sleep(_LOCK_POLL_SECONDS)
+        _poll_sleep()
 
+
+@contextlib.contextmanager
+def lock_file(
+    lock: str | Path,
+    timeout_seconds: float,
+    stale_after_seconds: float,
+) -> Iterator[None]:
+    """Hold ``lock`` for the duration of the block."""
+    path = Path(lock)
+    token = acquire_lock_file(path, timeout_seconds, stale_after_seconds)
     try:
         yield
     finally:
-        _release_lock(lock, token)
+        release_lock_file(path, token)
 
 
-def _release_lock(lock: Path, token: bytes) -> None:
+@contextlib.contextmanager
+def config_lock(
+    config_path: str | Path,
+    timeout_seconds: float = LOCK_ACQUIRE_TIMEOUT_SECONDS,
+    stale_after_seconds: float = LOCK_STALE_AFTER_SECONDS,
+) -> Iterator[None]:
+    """Hold ``config.json.lock`` for one read-modify-write of ``config.json``."""
+    with lock_file(lock_path_for(config_path), timeout_seconds, stale_after_seconds):
+        yield
+
+
+def release_lock_file(lock: Path, token: bytes) -> None:
     """Remove ``lock`` only if it still holds ``token``."""
     try:
-        current = lock.read_bytes()
+        current = Path(lock).read_bytes()
     except OSError:
         return  # already gone (taken over and released, or removed by hand)
     if current == token:
-        _discard(lock)
+        _discard_lock(Path(lock))
     else:
-        logger.warning("The config lock was taken over by another process; leaving its lock")
+        logger.warning("A lock file was taken over by another process; leaving its lock")
+
+
+#: Kept for callers and tests of the earlier name.
+_release_lock = release_lock_file
+
+
+def read_config_text(path: str | Path) -> str:
+    """The config file's text (``shared/credential-boundary.json`` ``config``): a leading
+    UTF-8 byte-order mark is accepted and dropped. Writers never write one."""
+    return Path(path).read_text(encoding="utf-8-sig")
+
+
+def parse_config_text(raw: str) -> Any:
+    """``{}`` for empty or whitespace-only content, else the parsed JSON (may raise)."""
+    if not raw.strip():
+        return {}
+    return json.loads(raw)
 
 
 def read_config_object(config_path: str | Path) -> dict:
@@ -291,7 +533,11 @@ def read_config_object(config_path: str | Path) -> dict:
     if not path.exists():
         return {}
     try:
-        raw = path.read_text(encoding="utf-8")
+        raw = read_config_text(path)
+    except UnicodeDecodeError:
+        raise ConfigNotUpdatable(
+            f"existing config {path} is not UTF-8 text; it was not overwritten"
+        ) from None
     except OSError as ex:
         raise CredentialWriteError(
             f"cannot read {path}: {ex.strerror or type(ex).__name__}"
@@ -348,30 +594,35 @@ def storage_is_durable() -> bool:
     return not (_flag(CONTAINER_ENV) or _flag(HOSTED_ENV))
 
 
-def probe_writable(directory: Path) -> Optional[str]:
-    """Create, restrict, write and remove a fresh probe file in ``directory``.
+_PROBE_BYTES = b"lightning-enable write probe\n"
 
-    Never touches an existing file and leaves nothing behind (directories it had to create
-    are removed again). Returns ``None`` when writable, else a short reason."""
+
+def probe_writable(directory: Path) -> Optional[str]:
+    """Create, restrict, write, read back and remove a fresh probe file in ``directory``.
+
+    Never touches an existing file. Directories it had to create are created owner-only and
+    removed again; it removes only the probe file and the directories it created itself
+    (one that another process created meanwhile is left alone). Returns ``None`` when
+    writable, else a short reason."""
+    directory = Path(directory)
     created: list[Path] = []
-    missing = []
-    current = directory
-    while not current.exists() and current.parent != current:
-        missing.append(current)
-        current = current.parent
     try:
-        for d in reversed(missing):
-            d.mkdir()
-            created.append(d)
+        created = ensure_private_directory(directory)
         probe = directory / f".write-probe-{os.getpid()}-{_secrets_mod.token_hex(6)}.tmp"
-        fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        fd = os.open(probe, flags, 0o600)
         try:
             try:
                 restrict_permissions(probe)
-                os.write(fd, b"probe")
+                view = memoryview(_PROBE_BYTES)
+                while view:
+                    view = view[os.write(fd, view):]
                 os.fsync(fd)
             finally:
                 os.close(fd)
+            with open(probe, "rb") as f:
+                if f.read() != _PROBE_BYTES:
+                    return f"a file written in {directory} did not read back as written"
         finally:
             _discard(probe)
         return None
@@ -431,11 +682,22 @@ def storage_preflight(directories: Sequence[Path], config_dir: Path) -> Optional
     return None
 
 
-# ── Literal-value redaction ──────────────────────────────────────────────────────────
+# ── Redaction ─────────────────────────────────────────────────────────────────────────
+#
+# ``shared/credential-boundary.json`` ``redaction``. Real merchant keys are base64 of 32
+# random bytes (43 characters and one '='), with no prefix, so they are matched by shape as
+# well as by literal value. Hex payment hashes, BOLT11 invoices, URLs and proxy ids do not
+# match the shape.
 
 REDACTED = "[REDACTED]"
 
+MERCHANT_KEY_PATTERN = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{43}=(?![A-Za-z0-9+/=])")
+SENSITIVE_MEMBER_NAME_PATTERN = re.compile(
+    r"api.?key|secret|token|macaroon|preimage|password|credential", re.IGNORECASE
+)
+
 _secret_values: ContextVar[tuple[str, ...]] = ContextVar("le_secret_values", default=())
+_in_secret_scope: ContextVar[bool] = ContextVar("le_in_secret_scope", default=False)
 
 
 def register_secret(value: Optional[str]) -> None:
@@ -446,13 +708,58 @@ def register_secret(value: Optional[str]) -> None:
             _secret_values.set(current + (value,))
 
 
+def is_sensitive_member_name(name: Any) -> bool:
+    return isinstance(name, str) and SENSITIVE_MEMBER_NAME_PATTERN.search(name) is not None
+
+
+def register_sensitive_members(value: Any, _under_sensitive: bool = False) -> None:
+    """Walk a parsed server body and register, for literal redaction, every string found
+    under a member whose name matches :data:`SENSITIVE_MEMBER_NAME_PATTERN`, at any depth."""
+    if isinstance(value, str):
+        if _under_sensitive:
+            register_secret(value)
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            register_sensitive_members(v, _under_sensitive or is_sensitive_member_name(k))
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            register_sensitive_members(v, _under_sensitive)
+
+
+def scrub_text(text: Any) -> Any:
+    """Registered values and anything shaped like a merchant key replaced. No truncation."""
+    if not isinstance(text, str):
+        return text
+    return MERCHANT_KEY_PATTERN.sub(REDACTED, redact_secrets(text))
+
+
+def server_copy(value: Any, drop_sensitive: bool = False) -> Any:
+    """A value copied from a server body into a result: every string through
+    :func:`scrub_text`; with ``drop_sensitive`` (error and problem bodies), members whose name
+    matches :data:`SENSITIVE_MEMBER_NAME_PATTERN` removed at any depth. Never truncated."""
+    if isinstance(value, str):
+        return scrub_text(value)
+    if isinstance(value, dict):
+        return {
+            k: server_copy(v, drop_sensitive)
+            for k, v in value.items()
+            if not (drop_sensitive and is_sensitive_member_name(k))
+        }
+    if isinstance(value, (list, tuple)):
+        return [server_copy(v, drop_sensitive) for v in value]
+    return value
+
+
 @contextlib.contextmanager
 def secret_scope() -> Iterator[None]:
-    """A fresh set of values to redact, dropped when the tool call ends."""
+    """A fresh set of values to redact, dropped when the tool call ends. While a scope is
+    open, log records whose text is shaped like a merchant key are redacted too."""
     token = _secret_values.set(())
+    scope = _in_secret_scope.set(True)
     try:
         yield
     finally:
+        _in_secret_scope.reset(scope)
         _secret_values.reset(token)
 
 
@@ -468,29 +775,50 @@ def redact_secrets(text: Any) -> Any:
     return text
 
 
+def _needs_redaction(text: Optional[str]) -> bool:
+    if not text:
+        return False
+    if any(value in text or json.dumps(value)[1:-1] in text for value in _secret_values.get()):
+        return True
+    return MERCHANT_KEY_PATTERN.search(text) is not None
+
+
 def _install_log_redaction() -> None:
-    """Wrap the log record factory once: while a tool has registered a value, every record
-    created in that context (any logger) carries the value redacted, exception text too."""
+    """Wrap the log record factory once. While a tool's secret scope is open, a record whose
+    formatted text (message, exception or stack) contains a registered value or a
+    merchant-key-shaped string is rewritten with those redacted; every other record is left
+    exactly as created, ``args`` and ``exc_info`` included."""
     previous = logging.getLogRecordFactory()
     if getattr(previous, "_le_redacting", False):
         return
 
     def factory(*args: Any, **kwargs: Any) -> logging.LogRecord:
         record = previous(*args, **kwargs)
-        if not _secret_values.get():
+        if not _in_secret_scope.get():
             return record
         try:
             message = record.getMessage()
         except Exception:  # noqa: BLE001 — a bad format string must not break logging
             message = str(record.msg)
-        record.msg = redact_secrets(message)
+        exc_text = None
+        if record.exc_info:
+            try:
+                exc_text = logging.Formatter().formatException(record.exc_info)
+            except Exception:  # noqa: BLE001
+                exc_text = None
+        if not (
+            _needs_redaction(message)
+            or _needs_redaction(exc_text)
+            or _needs_redaction(record.stack_info)
+        ):
+            return record
+        record.msg = scrub_text(message)
         record.args = None
         if record.exc_info:
-            text = logging.Formatter().formatException(record.exc_info)
-            record.exc_text = redact_secrets(text)
+            record.exc_text = scrub_text(exc_text or "")
             record.exc_info = None
         if record.stack_info:
-            record.stack_info = redact_secrets(record.stack_info)
+            record.stack_info = scrub_text(record.stack_info)
         return record
 
     factory._le_redacting = True  # type: ignore[attr-defined]

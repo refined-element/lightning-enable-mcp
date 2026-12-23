@@ -147,15 +147,7 @@ public static class SetupWalletTool
             // Whatever a parser, relay or file system echoes back, the connection string and its
             // secret never reach the result.
             var redactor = new SecretRedactor();
-            redactor.Add(nwcConnectionString!.Trim());
-            redactor.Add(nwcConnectionString);
-            var secretMatch = System.Text.RegularExpressions.Regex.Match(
-                nwcConnectionString, @"[?&]secret=([^&#\s]+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-            if (secretMatch.Success)
-            {
-                redactor.Add(secretMatch.Groups[1].Value);
-                redactor.Add(Uri.UnescapeDataString(secretMatch.Groups[1].Value));
-            }
+            redactor.AddNwcConnectionString(nwcConnectionString);
             return redactor.Redact(
                 await ConnectNwcAsync(nwcConnectionString, state, onboarding, walletConnect, cancellationToken));
         }
@@ -305,8 +297,8 @@ public static class SetupWalletTool
                 error = $"That is not a valid NWC connection string: {ex.Message}",
                 expectedShape = "nostr+walletconnect://<64-hex wallet pubkey>?relay=wss://<relay>"
                     + "&secret=<64-hex client secret>",
-                hint = "Copy the string again from your wallet app - it must be complete, including "
-                    + "the relay and secret parameters.",
+                hint = "The string must be complete, including the relay and secret parameters. Prefer "
+                    + "setup_wallet(action=\"connect\"); do not ask a person to paste the string in chat.",
                 security = PasteSecurityNote,
             });
         }

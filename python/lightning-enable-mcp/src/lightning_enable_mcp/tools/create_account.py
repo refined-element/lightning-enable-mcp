@@ -36,7 +36,6 @@ import json
 import logging
 import os
 import re
-import secrets
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional
 
@@ -44,7 +43,10 @@ from ..credential_store import (
     CredentialWriteError,
     redact_secrets,
     register_secret,
+    register_sensitive_members,
+    scrub_text,
     secret_scope,
+    server_copy,
     storage_preflight,
     update_config,
 )
@@ -98,9 +100,10 @@ def _merge_api_key_into_config(
     """Merge the API key into config.json without touching any other key (wallets, tiers,
     limits, ...), under the config lock and through the one credential writer.
 
-    An unparseable or non-object config is never overwritten. When ``may_replace`` is given,
-    a DIFFERENT key already in the slot is replaced only if it returns True (checked under the
-    lock, so a concurrent writer cannot slip another account's key in between).
+    An unparseable or non-object config is never overwritten. A DIFFERENT key already in the
+    slot is replaced only if ``may_replace`` is given and returns True for it (checked under
+    the lock, so a concurrent writer cannot slip another account's key in between). Without
+    ``may_replace`` a different key is never replaced.
 
     Returns (success, path, error); ``error`` is scrubbed and never carries the key.
     """
@@ -109,11 +112,10 @@ def _merge_api_key_into_config(
     def mutate(data: dict) -> None:
         current = data.get(_CONFIG_KEY)
         if (
-            may_replace is not None
-            and isinstance(current, str)
+            isinstance(current, str)
             and current
             and current != api_key
-            and not may_replace(current)
+            and (may_replace is None or not may_replace(current))
         ):
             raise _SlotTaken("the config slot holds another account's API key; not replaced")
         data[_CONFIG_KEY] = api_key
@@ -128,10 +130,17 @@ def _merge_api_key_into_config(
         return False, str(path), sanitize_error(type(e).__name__)
 
 
+def _server_value(value):
+    """A value copied from the server's success body into a result
+    (``shared/credential-boundary.json`` ``redaction``): strings scrubbed of registered values
+    and merchant-key-shaped text; members with a sensitive name dropped."""
+    return server_copy(value, drop_sensitive=True)
+
+
 def _dashboard_url(account: dict) -> str:
     url = account.get("dashboardUrl")
     if isinstance(url, str) and url.startswith("https://"):
-        return url
+        return scrub_text(url)
     base = os.getenv("LIGHTNING_ENABLE_API_URL")
     if not base or base.startswith("${"):
         base = _DEFAULT_BASE_URL
@@ -153,9 +162,12 @@ def _store_and_report(
 
     config_file = str(Path(config_path) if config_path else _default_config_path())
     merchant_id = account.get("merchantId")
-    # No merchant id: a random name, so this key file can never replace another one.
+    # A JSON number or a string. No merchant id: ``account-unknown-<random>.key``, so this
+    # key file can never collide with another one.
     key_file = keys.key_file_path(
-        config_file, "account", merchant_id or f"unknown-{secrets.token_hex(8)}"
+        config_file, "account",
+        merchant_id if isinstance(merchant_id, (int, str)) and not isinstance(merchant_id, bool)
+        else None,
     )
     location, _ = keys.plan_key_target(config_file, key_file, api_key, replace_config=False)
     attempts: list = []
@@ -177,12 +189,15 @@ def _store_and_report(
         )
 
     account_fields = {
-        "merchantId": merchant_id,
-        "email": account.get("email", email),
-        "planTier": account.get("planTier"),
-        "subscriptionStatus": account.get("subscriptionStatus"),
-        "trialEndsAt": account.get("trialEndsAt"),
-        "dashboardUrl": account.get("dashboardUrl"),
+        name: _server_value(value)
+        for name, value in (
+            ("merchantId", merchant_id),
+            ("email", account.get("email", email)),
+            ("planTier", account.get("planTier")),
+            ("subscriptionStatus", account.get("subscriptionStatus")),
+            ("trialEndsAt", account.get("trialEndsAt")),
+            ("dashboardUrl", account.get("dashboardUrl")),
+        )
     }
 
     if not storage["written"]:
@@ -205,7 +220,7 @@ def _store_and_report(
                 "instructions": (
                     f"The account exists and the activation fee is paid; do not pay again. To get "
                     f"a working API key, a person signs in at {dashboard} with the signup email "
-                    f"({account.get('email', email)}) using the emailed sign-in link, opens "
+                    f"({account_fields['email']}) using the emailed sign-in link, opens "
                     "Settings, and regenerates the API key, then puts the new key in this MCP "
                     f"server's configuration ({_CONFIG_KEY} in {config_file}, or "
                     "LIGHTNING_ENABLE_API_KEY) themselves and restarts the server."
@@ -477,6 +492,9 @@ async def _create_account(
                 "activation": {"paid": paid, "amountSats": amount_paid},
             })
 
+        # Before anything is built from the body: every string under a sensitive member name
+        # (apiKey, any *secret*, *token*, ...) at any depth is redacted from here on.
+        register_sensitive_members(account)
         api_key = account.get("apiKey") if isinstance(account, dict) else None
         if not isinstance(api_key, str) or not api_key:
             # Never echo the server body: it could carry a credential in a shape the scrub

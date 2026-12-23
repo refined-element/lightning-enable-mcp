@@ -56,7 +56,7 @@ def _isolated(tmp_path, monkeypatch):
 
 # The three ways a credential reaches disk, as (name, write(path, value), read(path)).
 def _write_merge(path: Path, value: str):
-    ok, _, err = _merge_api_key_into_config(value, str(path))
+    ok, _, err = _merge_api_key_into_config(value, str(path), may_replace=lambda c: True)
     if not ok:
         raise OSError(err)
 
@@ -287,7 +287,7 @@ class TestConfigLock:
             "for n in range(15):\n"
             "    v = value + ('' if n == 14 else str(n))\n"
             "    if kind == 'key':\n"
-            "        ok, _, err = _merge_api_key_into_config(v, path)\n"
+            "        ok, _, err = _merge_api_key_into_config(v, path, may_replace=lambda c: True)\n"
             "        assert ok, err\n"
             "    else:\n"
             "        save_nwc_connection_string(Path(path), v)\n"

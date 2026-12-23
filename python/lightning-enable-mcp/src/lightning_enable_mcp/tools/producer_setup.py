@@ -27,7 +27,12 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from . import sanitize_error
-from .setup_wallet import _env, describe_wallet_state, parse_nwc_connection_string
+from .setup_wallet import (
+    _env,
+    describe_wallet_state,
+    parse_nwc_connection_string,
+    scrub_wallet_secret,
+)
 
 if TYPE_CHECKING:
     from ..config import ConfigurationService
@@ -178,7 +183,7 @@ async def configure_receive(
     # credential is never put on the wire. The parse error names the bad field and never
     # quotes the value.
     try:
-        parse_nwc_connection_string(nwc_connection_string)
+        parsed = parse_nwc_connection_string(nwc_connection_string)
     except ValueError as e:
         return _fail(str(e))
 
@@ -186,7 +191,9 @@ async def configure_receive(
 
     def scrub(text: str) -> str:
         """Last line of defence: the credential never leaves, whoever put it in the text."""
-        return text.replace(connection, SET_MARKER)
+        return scrub_wallet_secret(
+            text.replace(connection, SET_MARKER), connection, parsed.secret
+        )
 
     try:
         saved = await api_client.save_nwc_connection(connection)
@@ -234,8 +241,10 @@ async def configure_receive(
             )
         )
     except Exception as e:  # noqa: BLE001 — a tool must never raise at the agent
-        logger.exception("Error configuring the receiving wallet")
-        return _fail(scrub(sanitize_error(str(e))))
+        # The type only: the exception text (and its traceback) can quote the credential.
+        logger.warning("Error configuring the receiving wallet: %s", type(e).__name__)
+        # Scrub BEFORE sanitize_error truncates, so a cut never leaves part of it behind.
+        return _fail(sanitize_error(scrub(str(e))))
 
 
 def _derive_provider(account: dict[str, Any]) -> str | None:

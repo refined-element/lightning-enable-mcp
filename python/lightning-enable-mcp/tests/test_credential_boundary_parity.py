@@ -21,6 +21,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.key_file_blocker import block_key_files
+
 from lightning_enable_mcp import credential_store as cs
 from lightning_enable_mcp.tools import _api_key_storage as keys
 from lightning_enable_mcp.tools import producer_sell_url as sell
@@ -240,9 +242,11 @@ def _assert_deadline_note(block: dict) -> None:
 
 
 class TestKeyNotSavedDeadline:
-    async def test_the_retry_window_is_stated_and_the_invoice_expiry_is_not_the_deadline(self, env):
+    async def test_the_retry_window_is_stated_and_the_invoice_expiry_is_not_the_deadline(
+        self, env, monkeypatch
+    ):
         env["config"].write_text("fixture-string-not-json {", encoding="utf-8")
-        (env["dir"] / "claim-claimed-weather-api.key").mkdir()
+        block_key_files(monkeypatch)
         queue_quote_and_challenge(env)
         env["stub"].posts.append((200, claimed_json(api_key=KEY), None))
 
@@ -410,9 +414,11 @@ def _iso(dt) -> str:
 
 
 class TestChallengedAt:
-    async def test_the_state_records_when_the_challenge_arrived_and_the_note_names_it(self, env):
+    async def test_the_state_records_when_the_challenge_arrived_and_the_note_names_it(
+        self, env, monkeypatch
+    ):
         env["config"].write_text("fixture-string-not-json {", encoding="utf-8")
-        (env["dir"] / "claim-claimed-weather-api.key").mkdir()
+        block_key_files(monkeypatch)
         queue_quote_and_challenge(env)
         env["stub"].posts.append((200, claimed_json(api_key=KEY), None))
 

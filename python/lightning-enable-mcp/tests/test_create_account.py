@@ -25,7 +25,7 @@ TEST_EMAIL = "agent@example.com"
 # What the /api/signup/l402 endpoint returns after the L402 payment settles.
 _ACCOUNT_PAYLOAD = json.dumps({
     "status": "active",
-    "merchantId": "merch_123",
+    "merchantId": 123,  # a JSON number, as the server sends it
     "apiKey": "le_live_abc123",
     "email": TEST_EMAIL,
     "planTier": "individual",
@@ -185,7 +185,7 @@ class TestCreateAccountSignupFlow:
         assert "apiKey" not in result
         assert "le_live_abc123" not in json.dumps(result)
         assert result["apiKeyStorage"]["location"] == "config"
-        assert result["merchantId"] == "merch_123"
+        assert result["merchantId"] == 123
         assert result["planTier"] == "individual"
         assert result["subscriptionStatus"] == "trialing"
         assert result["activation"]["paid"] is True
@@ -433,7 +433,7 @@ class TestConfigClobberProtection:
         assert result["success"] is True
         assert "apiKey" not in result
         assert result["apiKeyStorage"]["location"] == "key_file"
-        assert (tmp_path / "account-merch-123.key").read_text(encoding="utf-8").strip() == "le_live_abc123"
+        assert (tmp_path / "account-123.key").read_text(encoding="utf-8").strip() == "le_live_abc123"
         # ...and the malformed file was NOT overwritten.
         assert result["config"]["written"] is False
         assert "error" in result["config"]
@@ -451,7 +451,8 @@ class TestMergeApiKeyHelper:
     def test_overwrites_only_the_api_key(self, tmp_path):
         path = tmp_path / "config.json"
         path.write_text(json.dumps({"lightningEnableApiKey": "old", "currency": "USD"}), encoding="utf-8")
-        _merge_api_key_into_config("new_key", str(path))
+        # Replacing a different key needs an explicit may_replace (the default denies).
+        _merge_api_key_into_config("new_key", str(path), may_replace=lambda current: True)
         saved = json.loads(path.read_text(encoding="utf-8"))
         assert saved["lightningEnableApiKey"] == "new_key"
         assert saved["currency"] == "USD"

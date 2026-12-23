@@ -930,6 +930,20 @@ public class WalletConnectTests
         save.Should().NotContain(connection).And.NotContain(secret);
     }
 
+    [Fact]
+    public async Task B8_Tool_ProbeError_EchoingTheSecretInAnotherCase_IsScrubbed()
+    {
+        var secret = "ab" + new string('e', 62);
+        var connection = "nostr+walletconnect://" + new string('c', 64) + "?relay=wss%3A%2F%2Frelay.example.com&secret=" + secret;
+
+        var rig = NewRig();
+        rig.Onboarding.Probes.Enqueue(NwcProbeResult.Failed("relay refused key " + secret.ToUpperInvariant()));
+        var probe = await SetupWalletTool.SetupWallet(
+            nwcConnectionString: connection, onboarding: rig.Onboarding, walletConnect: rig.Service);
+
+        probe.Should().NotContainEquivalentOf(secret);
+    }
+
     private sealed class ThrowingSaveOnboarding(string message) : IWalletOnboardingService
     {
         public WalletSetupState Describe() => new(false, null, null, false, Array.Empty<string>(), "/tmp/config.json");

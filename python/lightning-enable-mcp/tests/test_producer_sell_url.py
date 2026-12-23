@@ -23,6 +23,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
+from tests.key_file_blocker import block_key_files
+
 from lightning_enable_mcp.budget_service import SpendReservationResult
 from lightning_enable_mcp.config import ApprovalLevel
 from lightning_enable_mcp.operation_ledger import OperationRecord, OperationState
@@ -507,17 +509,18 @@ class TestHappyPath:
         assert not (env["dir"] / "claim-claimed-weather-api.key").exists()
         env["wallet"].pay_invoice.assert_not_called()
 
-    async def test_replay_without_a_key_does_not_claim_the_server_never_returns_it(self, env):
+    async def test_replay_without_a_key_and_none_stored_is_api_key_not_returned(self, env):
+        # shared/credential-boundary.json keyNotReturned: an unauthenticated claim answered
+        # 200 without a key, with no key stored before, is never a success.
         queue_quote_and_challenge(env)
         env["stub"].posts.append((200, claimed_json(replayed=True, api_key=None), None))
 
         result, _ = await call(env)
 
-        assert result["success"] is True
+        assert result["success"] is False
+        assert result["error"] == "api_key_not_returned"
         assert "apiKey" not in result
-        assert "without an API key" in result["apiKeyNote"]
-        assert "rotates" in result["apiKeyNote"]
-        assert "only the first answer" not in result["apiKeyNote"]
+        assert only_state(env)["phase"] == "paid"
 
 
 # ── Key not saved: the claim stays open until the key is on disk ─────────────────────
@@ -527,13 +530,13 @@ ROTATED_KEY = "test-rotated-key-not-a-credential-0002"  # gitleaks:allow
 
 class TestKeyNotSaved:
     async def test_unwritable_key_location_keeps_the_paid_token_and_a_retry_replays_and_finalizes(
-        self, env
+        self, env, monkeypatch
     ):
         # Both places the key can go are unwritable: config.json is malformed (never
-        # overwritten) and the per-claim key file path is occupied by a directory.
+        # overwritten) and the per-claim key file cannot be written.
         env["config"].write_text("fixture-string-not-json {", encoding="utf-8")
         blocker = env["dir"] / "claim-claimed-weather-api.key"
-        blocker.mkdir()
+        unblock = block_key_files(monkeypatch)
         queue_quote_and_challenge(env)
         env["stub"].posts.append((200, claimed_json(), None))
 
@@ -557,7 +560,7 @@ class TestKeyNotSaved:
 
         # The location becomes writable; the same arguments replay without paying, and the
         # server's rotated key is stored before the claim is finalized.
-        blocker.rmdir()
+        unblock()
         env["stub"].posts.append(
             (200, claimed_json(replayed=True, key_rotated=True, api_key=ROTATED_KEY), None)
         )

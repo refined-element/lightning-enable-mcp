@@ -9,9 +9,10 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
 
 - **The new merchant API key is no longer returned in any tool result.** `create_lightning_enable_account`
   and `l402_producer(action="sell_url")` save the key on the machine running the MCP server and report
-  where it went; the key never enters the conversation, the transcript or the model's context. This is
-  transcript hygiene: it keeps the key out of the chat, it does not sandbox the agent from the server's
-  own files. The `apiKey` field is removed from every result on every path (success, replay,
+  where it went. The key is not returned in tool results, and the Python server redacts it from its own
+  log records on these paths (the .NET port writes no log records on these paths). This is transcript
+  hygiene, not a sandbox: an agent that can read files on the server's machine can still open the key
+  file. The `apiKey` field is removed from every result on every path (success, replay,
   already-claimed, key-not-saved).
   - **New field `apiKeyStorage`:** `{ written, location, path, active, host, error }`. `location` is
     `config` (the `lightningEnableApiKey` slot in `~/.lightning-enable/config.json`), `key_file` or
@@ -21,13 +22,21 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
     Signup keeps `config { written, path, key }` (`key` is the field name, never the value).
   - **Where the key goes:** the config slot when it is empty or already holds the same key; otherwise
     its own owner-only file beside the config, `account-<merchantId>.key` (signup) or
-    `claim-<proxyId>.key` (sell_url). A `LIGHTNING_ENABLE_API_KEY` in the environment counts as another
-    account's key. A different key is never overwritten. **Signup used to overwrite the config's key;
-    it no longer does.**
-  - **Migration:** a script or agent that read `result.apiKey` now reads `apiKeyStorage.path` (and
-    `apiKeyStorage.active`). A person who needs the key itself opens that file on the MCP server's
-    machine; `apiKeyNote` says where it is and does not tell the agent to read it. The `sell_url`
-    `verification.token` is unchanged.
+    `claim-<proxyId>.key` (sell_url). The id is lowercased, every character outside `a-z0-9-` becomes
+    `-`, and it is cut to 64 characters; with no id the name is `account-unknown-<random>.key` or
+    `claim-unknown-<random>.key`. A key file that already holds a different key is never replaced: the
+    new key goes to the same name with a random suffix (`claim-<proxyId>-<random>.key`). A
+    `LIGHTNING_ENABLE_API_KEY` in the environment counts as another account's key. A different key is
+    never overwritten. **Signup used to overwrite the config's key; it no longer does.**
+  - **`active`, the same rule in both ports:** true when the server will use the stored key after a
+    restart. With `LIGHTNING_ENABLE_API_KEY` set, only when it equals the stored key (in the config slot
+    or a key file). Without it, only for the config slot while it still holds that key. For a claim
+    stored before fingerprints were recorded, a config-slot key is active unless a different
+    environment key is set.
+  - **Migration:** a script or agent that used `result.apiKey` gets no key from the result any more.
+    `apiKeyStorage.path` and `apiKeyStorage.active` say where the key was saved and whether the server
+    will use it; a person who needs the key itself opens that file on the MCP server's machine, and
+    `apiKeyNote` does not tell the agent to read it. The `sell_url` `verification.token` is unchanged.
 - **Storage preflight before paying (both tools).** Before any invoice is minted or paid, the tools refuse
   with `storage_not_durable` when `LIGHTNING_ENABLE_CONTAINER=1` or `LIGHTNING_ENABLE_HOSTED=1` is set
   without `LIGHTNING_ENABLE_PERSISTENT_STORAGE=1`, and with `storage_not_writable` when a probe file
@@ -65,6 +74,25 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
   stores its key in `account-unknown-<random>.key`; the `sell_url` redeemed marker keeps the key's
   SHA-256 so an already-claimed answer can report `active`; both preflight refusals carry `directory`
   and `host: "mcp_server"`.
+- **One claim at a time, across processes (`sell_url`).** The whole resume, pay, redeem and store
+  sequence of one claim runs under a lock file beside its state file, `claim/sell-<hash>.json.lock`
+  (same protocol as `config.json.lock`; 10 s to acquire, taken over after 600 s stale). Two MCP server
+  processes sharing one config directory no longer both replay a paid claim (each replay rotated the
+  key, which could leave a dead key stored). A call that cannot get the lock in time answers
+  `claim_busy` (`stage: "claim_lock"`, `retryable: true`, `paid: "unknown"`, `paidThisCall: false`)
+  and requests and pays nothing.
+- **A key the server returned is never discarded (`sell_url`).** The key is written before anything
+  else that can fail after the 200; if the claim state cannot be updated afterwards, the result still
+  reports where the key was stored (with a `stateNote`). The state's `keyLocation`, `keyPath` and
+  `keySha256` now always describe the last key actually written, never an attempt that failed.
+- **`api_key_not_returned` (`sell_url`).** A 200 for a claim sent without an API key that carries no
+  `apiKey`, when no key was stored for the claim before, is no longer a success: `success: false`,
+  `error: "api_key_not_returned"`, `stage: "key_storage"`, `paid: true`, `accountCreated: true`,
+  `retryable: false`, `phase: "paid"`, and `recovery { method, dashboardUrl?, paymentHash, instructions }`
+  (dashboard with the claim's recovery email, else support). The claim stays `paid` with its token. It
+  no longer says the claim was made with an existing account's key, which this tool never sends.
+- **Paid phase-2 failures no longer say "Nothing was invoiced".** After payment, a transient failure
+  says the payment was made, not to pay again, and to call again promptly.
 - **`recoveryWarning`** on the `sell_url` quote and success when the claim has neither
   `recovery_email` nor `recovery_nostr_pubkey`: the stored file is then the account's only copy of its
   credential. `recoveryEmailWarning` is unchanged.
@@ -83,11 +111,26 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
 - **One writer for credential files.** The config, the NWC connection, key files and claim state are
   written through one helper: a temp file restricted to the owner while still empty, fsync, atomic
   rename, read-back check. Writes to `config.json` take one cross-process lock (`config.json.lock`,
-  10 s to acquire, taken over after 30 s stale).
+  10 s to acquire, taken over after 30 s stale). A stale lock is taken over by an atomic rename, so
+  only one waiter takes it; every wait checks its deadline and sleeps a short, jittered interval; a
+  lock file that cannot be created ends in an error naming the directory instead of waiting forever
+  (Python spun forever on Windows). Python: the directories these files go in are created owner-only
+  (0700 on POSIX; on Windows a grant to the current user's SID, which file grants now use too instead
+  of the `USERNAME` text), and the storage preflight reads its probe file back before trusting the
+  directory.
+- **`config.json` with a UTF-8 byte-order mark** is read (it was refused or ignored), and is never
+  written with one.
 - **An unparseable or non-object `config.json` is never replaced.** Saving an NWC connection used to
   overwrite a config that was not a JSON object; it now refuses and says why.
-- **No credential in results or logs:** every string `sell_url` copies from a server problem body into
-  `problem` (nested values included) now goes through the pattern scrub as well as the literal redactor.
+- **No credential in results or logs:** real merchant keys are base64 of 32 bytes with no prefix, which
+  the old `le_live_` pattern never matched. On every result built after a payment may have been made,
+  both tools now register every string found under a sensitive member name (`apiKey`, `*secret*`,
+  `*token*`, `macaroon`, `preimage`, `password`, `credential`) for redaction, drop those members from
+  anything copied from a server error body, scrub every server-derived string of anything shaped like a
+  merchant key, and redact before truncating. The `sell_url` verification token is still shown once.
+  Python log records are rewritten only when their text carries one of these values.
+  `configure_receive` and `setup_wallet` scrub the wallet secret (any letter case, and any `secret=`
+  value) before truncating, and `configure_receive` no longer logs the exception's traceback.
   Also: the signup error path no longer echoes `server`, the logged
   exception is scrubbed, every literal key value is redacted from results and log records on these
   paths, and `setup_wallet` no longer repeats a wallet probe error that quotes the connection string.

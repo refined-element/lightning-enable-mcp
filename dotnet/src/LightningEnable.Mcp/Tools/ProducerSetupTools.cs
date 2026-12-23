@@ -154,10 +154,13 @@ public static class ProducerSetupTools
         // Both spellings are checked, because the serializer's default encoder escapes the
         // `+` and `&` an NWC string always contains (`nostr+walletconnect://…&secret=`),
         // so a literal match against the raw string alone would sail straight past it.
+        // The secret= value is scrubbed on its own too, in any letter case (SecretRedactor).
         var escaped = JsonSerializer.Serialize(connection).Trim('"');
-        string Scrub(string text) => text
+        var secretRedactor = new SecretRedactor();
+        secretRedactor.AddNwcConnectionString(connection);
+        string Scrub(string text) => secretRedactor.Redact(text
             .Replace(connection, SetMarker, StringComparison.Ordinal)
-            .Replace(escaped, SetMarker, StringComparison.Ordinal);
+            .Replace(escaped, SetMarker, StringComparison.Ordinal));
 
         try
         {

@@ -223,6 +223,23 @@ public class ProducerSetupToolsTests
     }
 
     [Fact]
+    public async Task B8_ConfigureReceive_ScrubsTheSecretValueOnItsOwn_InAnyCase()
+    {
+        // The API (or a proxy in front of it) echoes only the secret parameter's value,
+        // upper-cased: neither the whole string nor its JSON spelling is in the text.
+        var (service, _) = MakeService(Routes(
+            (("PUT", "/api/merchant/nwc-connection"),
+                (HttpStatusCode.BadRequest,
+                    $"{{\"error\":\"bad key {FixtureSecret.ToUpperInvariant()} / {FixtureSecret}\"}}"))));
+
+        var raw = await ProducerSetupTools.ConfigureReceiveAsync(
+            FixtureNwc, service, new StubOnboarding(), CancellationToken.None);
+
+        raw.Should().NotContainEquivalentOf(FixtureSecret);
+        Parse(raw).GetProperty("success").GetBoolean().Should().BeFalse();
+    }
+
+    [Fact]
     public async Task ConfigureReceive_DoesNotSwitchProviderWhenTheSaveFails()
     {
         var (service, stub) = MakeService(Routes(

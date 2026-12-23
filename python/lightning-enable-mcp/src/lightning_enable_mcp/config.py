@@ -622,8 +622,11 @@ class ConfigurationService:
         try:
             if self._config_file_path.exists():
                 self._config_file_exists = True
-                with open(self._config_file_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
+                # A leading UTF-8 byte-order mark is accepted; empty content is {}
+                # (shared/credential-boundary.json "config").
+                from .credential_store import parse_config_text, read_config_text
+
+                data = parse_config_text(read_config_text(self._config_file_path))
 
                 config = self._apply_sats_limit_env_overrides(
                     UserBudgetConfiguration.from_dict(data)
@@ -679,7 +682,9 @@ class ConfigurationService:
         """Create default configuration file with helpful comments."""
         try:
             # Create directory if it doesn't exist
-            self._config_directory.mkdir(parents=True, exist_ok=True)
+            from .credential_store import ensure_private_directory
+
+            ensure_private_directory(self._config_directory)
 
             default_config = self._create_default_configuration()
             json_data = json.dumps(default_config.to_dict(), indent=2)

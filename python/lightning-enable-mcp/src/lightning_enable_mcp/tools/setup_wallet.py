@@ -35,6 +35,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -103,6 +104,23 @@ class NwcConnectionInfo:
     def relay_url(self) -> str:
         """The primary relay — the first that passed validation."""
         return self.relays[0]
+
+
+_SECRET_PARAM = re.compile(r"(secret=)[^&\s\"'<>]*", re.IGNORECASE)
+
+
+def scrub_wallet_secret(value: Any, *literals: str | None, limit: int | None = None) -> str:
+    """``value`` as text with every literal (a connection string, its secret) removed in any
+    letter case, and any ``secret=`` value removed on its own, THEN capped at ``limit``
+    characters. Redacting first means a cut can never leave part of a secret behind."""
+    text = "" if value is None else str(value)
+    for literal in literals:
+        if literal:
+            text = re.sub(re.escape(literal), "<redacted>", text, flags=re.IGNORECASE)
+    text = _SECRET_PARAM.sub(r"\1<redacted>", text)
+    if limit is not None and len(text) > limit:
+        text = text[:limit] + "..."
+    return text
 
 
 def _is_hex_key(value: str | None) -> bool:
@@ -845,11 +863,7 @@ async def _connect_nwc(
 
     def scrub(value: Any) -> str:
         """The probe's own error can quote the string or its secret: never echo either."""
-        text = "" if value is None else str(value)
-        for secret in (connection_string, parsed.secret):
-            if secret:
-                text = text.replace(secret, "<redacted>")
-        return text[:300]
+        return scrub_wallet_secret(value, connection_string, parsed.secret, limit=300)
 
     if not result.get("success"):
         return json.dumps({

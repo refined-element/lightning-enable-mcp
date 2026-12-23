@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using LightningEnable.Mcp.Services;
 using LightningEnable.Mcp.Tests.Tools;
+using LightningEnable.Mcp.Tools;
 
 namespace LightningEnable.Mcp.Tests.Services;
 
@@ -615,5 +616,276 @@ public sealed class CredentialStorageTests : IDisposable
         {
             try { Directory.Delete(dir, recursive: true); } catch { }
         }
+    }
+
+    // ── Fix round (review of e78923f) ────────────────────────────────────────────────
+
+    [Fact]
+    public void A2_Lock_ThatCannotBeCreated_WithNoLockFilePresent_IsATruthfulError_NotABusyLock()
+    {
+        // A directory where the lock file should be: creating the file is refused (access denied
+        // on Windows) and no lock FILE exists, so nobody is holding it.
+        var lockPath = ConfigFileLock.LockPathFor(_configPath);
+        Directory.CreateDirectory(lockPath);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+
+        var act = () => ConfigFileLock.Acquire(_configPath, TimeSpan.FromSeconds(6));
+
+        act.Should().Throw<CredentialWriteException>()
+            .WithMessage($"*cannot create the lock file in {_dir}*")
+            .And.Message.Should().NotContain("Another process");
+        clock.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(5), "a permission failure is not waited out as if busy");
+    }
+
+    [Fact]
+    public void A2_ConfigStore_WhenTheLockCannotBeCreated_FallsBackToTheKeyFile()
+    {
+        Directory.CreateDirectory(ConfigFileLock.LockPathFor(_configPath));
+        var keyFile = MerchantKeyStore.AccountKeyFile(_configPath, "7");
+
+        var stored = MerchantKeyStore.Store(MerchantKeyStore.Plan(_configPath, keyFile, KeyA, null),
+            _configPath, keyFile, KeyA, null);
+
+        stored.Written.Should().BeTrue();
+        stored.Location.Should().Be(MerchantKeyStore.LocationKeyFile);
+        File.ReadAllText(keyFile).Should().Be(KeyA + "\n");
+    }
+
+    [Fact]
+    public void A3_MissingLockFile_IsNeverStale()
+    {
+        var missing = Path.Combine(_dir, "no-such.lock");
+        // The reviewer's evidence: .NET reports 1601-01-01 for a file that does not exist.
+        File.GetLastWriteTimeUtc(missing).Year.Should().Be(1601);
+
+        FileLock.IsStale(missing, TimeSpan.FromSeconds(30)).Should().BeFalse();
+    }
+
+    [Fact]
+    public void A3_StaleTakeover_ThatLosesTheRaceToAFreshHolder_NeverAdmitsASecondHolder()
+    {
+        var lockPath = ConfigFileLock.LockPathFor(_configPath);
+        File.WriteAllText(lockPath, "fixture-string-left-by-a-crashed-process");
+        File.SetLastWriteTimeUtc(lockPath, DateTime.UtcNow - ConfigFileLock.StaleAfter - TimeSpan.FromSeconds(5));
+
+        // Between this waiter judging the lock stale and taking it over, another waiter takes
+        // the stale lock over first and now holds a fresh lock of its own.
+        var interleaved = false;
+        using (FileLock.InjectBeforeStaleTakeover(path =>
+               {
+                   if (interleaved) return;
+                   interleaved = true;
+                   File.Delete(path);
+                   File.WriteAllText(path, "fixture-string-the-other-waiter-holds-this");
+               }))
+        {
+            var act = () => ConfigFileLock.Acquire(_configPath, TimeSpan.FromMilliseconds(600));
+            act.Should().Throw<ConfigLockTimeoutException>("the fresh holder is still inside");
+        }
+
+        File.ReadAllText(lockPath).Should().Be("fixture-string-the-other-waiter-holds-this",
+            "the other waiter's lock was neither deleted nor replaced");
+        Directory.GetFiles(_dir, "*.stale-*").Should().BeEmpty("a renamed lock is never left behind");
+    }
+
+    [Fact]
+    public void A3_ManyWaitersOnOneStaleLock_NeverTwoInside()
+    {
+        var lockPath = ConfigFileLock.LockPathFor(_configPath);
+        File.WriteAllText(lockPath, "fixture-string-left-by-a-crashed-process");
+        File.SetLastWriteTimeUtc(lockPath, DateTime.UtcNow - ConfigFileLock.StaleAfter - TimeSpan.FromSeconds(5));
+        var inside = 0;
+        var maxInside = 0;
+        var entered = 0;
+
+        Parallel.For(0, 8, new ParallelOptions { MaxDegreeOfParallelism = 8 }, _ =>
+        {
+            using (ConfigFileLock.Acquire(_configPath, TimeSpan.FromSeconds(20)))
+            {
+                var now = Interlocked.Increment(ref inside);
+                lock (_dir) maxInside = Math.Max(maxInside, now);
+                Thread.Sleep(30);
+                Interlocked.Decrement(ref inside);
+                Interlocked.Increment(ref entered);
+            }
+        });
+
+        entered.Should().Be(8);
+        maxInside.Should().Be(1);
+        File.Exists(lockPath).Should().BeFalse();
+    }
+
+    [Fact]
+    public void A3_TheContractSaysRenameTakeover_AndTheClaimLockTimings()
+    {
+        using var doc = Contract();
+        doc.RootElement.GetProperty("lock").GetProperty("staleTakeover").GetString().Should().Be("rename");
+        var claim = doc.RootElement.GetProperty("claimLock");
+        ClaimLock.AcquireTimeout.Should().Be(TimeSpan.FromSeconds(claim.GetProperty("acquireTimeoutSeconds").GetInt32()));
+        ClaimLock.StaleAfter.Should().Be(TimeSpan.FromSeconds(claim.GetProperty("staleAfterSeconds").GetInt32()));
+        Path.GetFileName(ClaimLock.LockPathFor(Path.Combine(_dir, "claim", "sell-0123456789abcdef.json")))
+            .Should().Be(claim.GetProperty("file").GetString()!.Replace("{hash}", "0123456789abcdef"));
+    }
+
+    [Fact]
+    public void A7_AKeyFileHoldingADifferentKey_IsNeverReplaced_TheNewKeyGetsASuffixedName()
+    {
+        var keyFile = MerchantKeyStore.ClaimKeyFile(_configPath, "claimed-api");
+        File.WriteAllText(keyFile, KeyA + "\n");
+        File.WriteAllText(_configPath, "{\"lightningEnableApiKey\":\"fixture-string-someone-else\"}");
+
+        var stored = MerchantKeyStore.Store(MerchantKeyStore.Plan(_configPath, keyFile, KeyB, null),
+            _configPath, keyFile, KeyB, null);
+
+        stored.Written.Should().BeTrue();
+        File.ReadAllText(keyFile).Should().Be(KeyA + "\n", "the other key's file is untouched");
+        Path.GetFileName(stored.Path).Should().MatchRegex(@"^claim-claimed-api-[0-9a-f]{16}\.key$");
+        File.ReadAllText(stored.Path!).Should().Be(KeyB + "\n");
+    }
+
+    [Fact]
+    public void A7_AKeyFileHoldingTheSameKey_IsReused()
+    {
+        var keyFile = MerchantKeyStore.ClaimKeyFile(_configPath, "claimed-api");
+        File.WriteAllText(keyFile, KeyB + "\n");
+        File.WriteAllText(_configPath, "{\"lightningEnableApiKey\":\"fixture-string-someone-else\"}");
+
+        var stored = MerchantKeyStore.Store(MerchantKeyStore.Plan(_configPath, keyFile, KeyB, null),
+            _configPath, keyFile, KeyB, null);
+
+        stored.Path.Should().Be(Path.GetFullPath(keyFile));
+    }
+
+    [Fact]
+    public void A7_KeyFileNames_WithoutAnId_AreUnique_AndLongIdsAreCut()
+    {
+        using var doc = Contract();
+        var files = doc.RootElement.GetProperty("keyFiles");
+        var max = files.GetProperty("maxIdLength").GetInt32();
+
+        Path.GetFileName(MerchantKeyStore.ClaimKeyFile(_configPath, null)).Should().MatchRegex(@"^claim-unknown-[0-9a-f]{16}\.key$");
+        Path.GetFileName(MerchantKeyStore.ClaimKeyFile(_configPath, "  ")).Should().MatchRegex(@"^claim-unknown-[0-9a-f]{16}\.key$");
+        MerchantKeyStore.ClaimKeyFile(_configPath, null).Should().NotBe(MerchantKeyStore.ClaimKeyFile(_configPath, null));
+        Path.GetFileName(MerchantKeyStore.AccountKeyFile(_configPath, null)).Should().MatchRegex(@"^account-unknown-[0-9a-f]{16}\.key$");
+
+        var longId = new string('A', 200);
+        Path.GetFileName(MerchantKeyStore.ClaimKeyFile(_configPath, longId)).Should().Be("claim-" + new string('a', max) + ".key");
+        Path.GetFileName(MerchantKeyStore.AccountKeyFile(_configPath, longId)).Should().Be("account-" + new string('a', max) + ".key");
+    }
+
+    [Fact]
+    public void A8_TheProbe_ReadsBackWhatItWrote()
+    {
+        using (CredentialFile.Inject(new CredentialFile.Faults
+               { CorruptReadBack = true, AppliesTo = p => Path.GetFileName(p).StartsWith(".le-write-probe", StringComparison.Ordinal) }))
+        {
+            var act = () => CredentialFile.ProbeDirectory(_dir);
+            act.Should().Throw<CredentialWriteException>().WithMessage("*read back*");
+        }
+        Directory.GetFiles(_dir).Should().BeEmpty("the probe removes what it created");
+    }
+
+    [Fact]
+    public void A9_Writer_RetriesTheRename_WhileTheTargetIsOpenElsewhere()
+    {
+        if (!OperatingSystem.IsWindows()) return; // POSIX renames over an open file
+        var path = Path.Combine(_dir, "claim-x.key");
+        File.WriteAllText(path, "fixture-string-previous");
+        var holder = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        // A dedicated thread, not a thread-pool task: under a loaded full-suite run a pool task can
+        // start later than the writer's one-second retry window.
+        var release = new Thread(() => { Thread.Sleep(300); holder.Dispose(); }) { IsBackground = true };
+        release.Start();
+
+        CredentialFile.Write(path, KeyA);
+
+        release.Join();
+        File.ReadAllText(path).Should().Be(KeyA);
+    }
+
+    [Fact]
+    public void A10_AConfigWithAByteOrderMark_IsReadAndNeverWrittenBack()
+    {
+        File.WriteAllBytes(_configPath, new byte[] { 0xEF, 0xBB, 0xBF }.Concat(
+            System.Text.Encoding.UTF8.GetBytes("{\"currency\":\"USD\",\"lightningEnableApiKey\":\"" + KeyA + "\"}")).ToArray());
+
+        MerchantKeyStore.ReadConfigKey(_configPath).Should().Be(KeyA);
+        ConfigFile.Update(_configPath, root => { root["extra"] = 1; return (true, 0); });
+
+        var bytes = File.ReadAllBytes(_configPath);
+        bytes.Take(3).Should().NotEqual(new byte[] { 0xEF, 0xBB, 0xBF });
+        JsonNode.Parse(File.ReadAllText(_configPath))!["currency"]!.GetValue<string>().Should().Be("USD");
+    }
+
+    [Fact]
+    public void A10_AnEmptyOrWhitespaceConfig_IsAnEmptyObject()
+    {
+        File.WriteAllText(_configPath, " \r\n\t ");
+        MerchantKeyStore.ReadConfigKey(_configPath).Should().BeNull();
+        ConfigFile.Update(_configPath, root => (false, root.Count)).Should().Be(0);
+    }
+
+    [Fact]
+    public void C1_AKeyFileWhoseKeyIsTheEnvironmentKey_IsActive()
+    {
+        File.WriteAllText(_configPath, "{\"lightningEnableApiKey\":\"fixture-string-someone-else\"}");
+        var keyFile = MerchantKeyStore.AccountKeyFile(_configPath, "9");
+
+        var stored = MerchantKeyStore.Store(MerchantKeyStore.Plan(_configPath, keyFile, KeyA, KeyA),
+            _configPath, keyFile, KeyA, KeyA);
+
+        stored.Location.Should().Be(MerchantKeyStore.LocationKeyFile);
+        stored.Active.Should().BeTrue("the environment key is this key, and the environment wins");
+    }
+
+    [Fact]
+    public void B1_TheKeyPattern_MatchesARealShapeKey_AndNothingElseInARealResult()
+    {
+        using var doc = Contract();
+        var pattern = doc.RootElement.GetProperty("redaction").GetProperty("merchantKeyPattern").GetString();
+        CredentialRedaction.MerchantKeyPattern.ToString().Should().Be(pattern);
+
+        var key = CredentialBoundary.RealShapeKey();
+        key.Should().HaveLength(44).And.EndWith("=").And.Contain("+").And.Contain("/");
+        CreateAccountTool.Scrub("server said " + key + " ok", 500).Should().NotContain(key).And.Contain("[REDACTED]");
+
+        var hash = new string('a', 32) + new string('0', 32);
+        var bolt11 = "lnbc1500n1pjqxyzpp5" + new string('q', 200);
+        var url = "https://api.example.test/l402/proxy/claimed-weather-api/.well-known/l402-manifest.json?x=1";
+        var macaroonish = "MDAyZGxvY2F0aW9uIGZpeHR1cmUKMDAzMGlkZW50aWZpZXIgZml4dHVyZS1pZGVudGlmaWVyLXZhbHVl" + "=";
+        foreach (var keep in new[] { hash, bolt11, url, "claimed-weather-api", macaroonish })
+            CreateAccountTool.Scrub(keep, 1000).Should().Be(keep);
+    }
+
+    [Fact]
+    public void B1_Scrub_RedactsBeforeTruncating()
+    {
+        var key = CredentialBoundary.SyntheticKey("trunc");
+        var redactor = new SecretRedactor();
+        redactor.Add(key);
+        // The key straddles the cut: redacting after truncation would leave its first half.
+        var text = new string('x', 190) + key;
+
+        var scrubbed = CreateAccountTool.Scrub(text, 200, redactor);
+
+        scrubbed.Should().NotContain(key[..10]);
+    }
+
+    [Fact]
+    public void B1_SensitiveMembers_AreRegisteredAtAnyDepth()
+    {
+        var redactor = new SecretRedactor();
+        var body = JsonNode.Parse("""
+            {"ok":1,"apiKey":"fixture-string-a1","nested":{"Secret_Value":"fixture-string-a2","list":[{"macaroon":"fixture-string-a3"}]},
+             "x-api-key":"fixture-string-a4","note":"plain"}
+            """);
+
+        redactor.RegisterSensitive(body);
+
+        var all = redactor.Redact("a1 fixture-string-a1 fixture-string-a2 fixture-string-a3 fixture-string-a4 plain");
+        all.Should().NotContain("fixture-string-a").And.Contain("plain");
+        CredentialRedaction.IsSensitiveName("refreshToken").Should().BeTrue();
+        CredentialRedaction.IsSensitiveName("proxyId").Should().BeFalse();
+        CredentialRedaction.IsSensitiveName("paymentHash").Should().BeFalse();
     }
 }

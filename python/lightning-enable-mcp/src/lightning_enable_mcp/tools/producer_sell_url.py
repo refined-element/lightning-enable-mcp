@@ -54,9 +54,18 @@ import httpx
 
 from .._version import USER_AGENT_PYTHON
 from ..credential_store import (
+    CLAIM_LOCK_ACQUIRE_TIMEOUT_SECONDS,
+    CLAIM_LOCK_STALE_AFTER_SECONDS,
+    ConfigLockTimeout,
+    CredentialWriteError,
+    acquire_lock_file,
+    ensure_private_directory,
     redact_secrets,
     register_secret,
+    register_sensitive_members,
+    release_lock_file,
     secret_scope,
+    server_copy,
     storage_preflight,
     write_credential_file,
 )
@@ -209,12 +218,6 @@ REPLAY_ROTATED_NOTE = (
     "is now the only valid one, and any earlier key for this account no longer works."
 )
 
-REPLAY_WITHOUT_KEY_NOTE = (
-    "The server answered this replay without an API key. A replay normally rotates the key and "
-    "returns the new one; if the account's key is lost, recover it with the recovery binding, or "
-    "contact support with the payment hash."
-)
-
 #: Recovery results of a paid claim: the retry is not open-ended. The server checks a claim
 #: token's expiry before it looks for a receipt, and claim tokens live about an hour from the
 #: challenge (server-set). The 402's ``expiresAt`` (``tokenExpiresAt``) is the INVOICE expiry.
@@ -296,6 +299,10 @@ class ProducerClaimClient:
     account). Redirects are not followed, so the paid Authorization header never leaves
     this origin.
     """
+
+    #: Whether claims carry an ``X-API-Key`` (an authenticated claim onto an existing account,
+    #: which returns no new key). This client never sends one: every claim is unauthenticated.
+    sends_api_key = False
 
     def __init__(self) -> None:
         self.claim_url = _api_base_url() + _CLAIM_PATH
@@ -464,12 +471,7 @@ class ClaimState:
         """Write the state, re-reading the file first: never move the phase backwards, except
         ``paying`` -> ``challenge`` when allowed AND the file still says ``paying``."""
         directory = self._file.parent
-        if not directory.exists():
-            directory.mkdir(parents=True, exist_ok=True)
-            try:
-                os.chmod(directory, 0o700)
-            except OSError:
-                pass
+        ensure_private_directory(directory)
 
         on_disk = ClaimState.load(directory, self.body)
         if on_disk is not None and _RANK.get(on_disk.phase, 0) > _RANK.get(self.phase, 0):
@@ -608,9 +610,7 @@ def _recovery_block(state: ClaimState) -> dict:
             "contents into chat. To retry, call l402_producer(action=\"sell_url\") again with "
             "exactly the same arguments promptly (see retryDeadlineNote: the server accepts the "
             "saved token for only about an hour after the challenge). The tool skips the "
-            "payment and redeems the saved token. By hand: POST the file's \"body\" byte for byte to "
-            f"{state.claim_url} with Content-Type: application/json and Authorization: L402 "
-            "<macaroon>:<preimage> taken from the file. If it keeps failing, contact "
+            "payment and redeems the saved token. If it keeps failing, contact "
             "support@lightningenable.com with the payment hash only."
         )
     else:
@@ -769,6 +769,18 @@ def _code_for(status: int, problem: Optional[dict]) -> str:
     return f"http_{status}"
 
 
+#: Appended to a phase-2 failure of a PAID claim, whose table message may say "Nothing was
+#: invoiced" (true before payment, false after it).
+PAID_RETRY_SENTENCE = (
+    "The claim payment was made; do not pay again. Call sell_url again with exactly the same "
+    "arguments promptly to redeem it (see recovery.retryDeadlineNote)."
+)
+PAID_FINAL_SENTENCE = (
+    "The claim payment was made; do not pay again. See recovery.instructions."
+)
+_NOTHING_WAS = re.compile(r"\s*Nothing was [^.]*\.")
+
+
 def _problem_result(
     code: str,
     status: int,
@@ -779,14 +791,23 @@ def _problem_result(
     paid: bool,
     attempts: Optional[int] = None,
 ) -> str:
+    # Before anything is built from the body: every string under a sensitive member name is
+    # redacted from the result (``shared/credential-boundary.json`` ``redaction``).
+    register_sensitive_members(problem)
     message, retryable = describe(code, status)
-    if paid and code == "merchant_exists":
-        message = MERCHANT_EXISTS_AFTER_PAYMENT
     token_refused = (
         paid and code == "invalid_l402_token" and state is not None and state.phase == PAID
     )
-    if token_refused:
+    if paid and code == "merchant_exists":
+        message = MERCHANT_EXISTS_AFTER_PAYMENT
+    elif token_refused:
         message, retryable = PAID_TOKEN_REFUSED_MESSAGE, False
+    elif paid:
+        retry = retryable or code in RETRY_AFTER_PAYMENT_ALSO
+        message = (
+            _NOTHING_WAS.sub("", message).strip() + " "
+            + (PAID_RETRY_SENTENCE if retry else PAID_FINAL_SENTENCE)
+        )
     result: dict[str, Any] = {
         "success": False,
         "action": "sell_url",
@@ -802,16 +823,19 @@ def _problem_result(
     if problem:
         detail = problem.get("detail") or problem.get("message")
     if isinstance(detail, str) and detail:
+        # sanitize_error redacts before it truncates.
         result["detail"] = sanitize_error(detail, 300)
-    if retry_after is not None:
+    # The final answer for an expired paid token carries no retry hint and no pass-through
+    # extras: nothing there for the caller to act on.
+    if retry_after is not None and not token_refused:
         result["retryAfterSeconds"] = retry_after
     if attempts is not None:
         result["redeemAttempts"] = attempts
-    if problem:
+    if problem and not token_refused:
         extras = {
             k: _scrub_problem_value(v)
             for k, v in problem.items()
-            if k not in _PROBLEM_CORE and v is not None
+            if k not in _PROBLEM_CORE and v is not None and not _is_sensitive(k)
         }
         if extras:
             result["problem"] = extras
@@ -826,15 +850,22 @@ def _problem_result(
     return _dumps(result)
 
 
+def _is_sensitive(name: Any) -> bool:
+    from ..credential_store import is_sensitive_member_name
+
+    return is_sensitive_member_name(name)
+
+
 def _scrub_problem_value(value: Any) -> Any:
-    """Pattern-scrub every string copied from a server problem body, nested ones included
-    (the literal redactor runs on the whole result as well)."""
+    """Every string copied from a server problem body, nested ones included: members with a
+    sensitive name dropped, registered values and merchant-key-shaped text redacted, THEN
+    capped at 500 characters."""
     if isinstance(value, str):
         return sanitize_error(value, 500)
     if isinstance(value, list):
         return [_scrub_problem_value(v) for v in value]
     if isinstance(value, dict):
-        return {k: _scrub_problem_value(v) for k, v in value.items()}
+        return {k: _scrub_problem_value(v) for k, v in value.items() if not _is_sensitive(k)}
     return value
 
 
@@ -897,12 +928,13 @@ def _quote_result(
 # ── API key storage ──────────────────────────────────────────────────────────────────
 
 
-def _key_file_path(config_path: str, proxy_id: str) -> Path:
+def _key_file_path(config_path: str, proxy_id: Optional[str]) -> Path:
+    """``claim-<proxyId>.key``; no proxy id gives ``claim-unknown-<random>.key``."""
     return keys.key_file_path(config_path, "claim", proxy_id)
 
 
 def plan_key_target(
-    config_path: str, proxy_id: str, api_key: str, replace_config: bool
+    config_path: str, proxy_id: Optional[str], api_key: str, replace_config: bool
 ) -> tuple[str, str]:
     """Where the key goes: the config slot when it is empty (and no key is in the environment),
     already holds this key, or holds this claim's own key that a replay just rotated.
@@ -915,22 +947,25 @@ def plan_key_target(
 def write_key(
     location: str,
     config_path: str,
-    proxy_id: str,
+    proxy_id: Optional[str],
     api_key: str,
     may_replace: Optional[Callable[[str], bool]] = None,
+    key_file: Optional[Path] = None,
 ) -> dict:
     """Write the key where planned (falling back to the claim's key file) and return the
     ``apiKeyStorage`` block. ``may_replace`` is consulted, under the config lock, before a
     DIFFERENT key in the config slot is replaced; without it, it never is."""
     return keys.store_api_key(
-        config_path, _key_file_path(config_path, proxy_id), api_key, location, may_replace
+        config_path, key_file or _key_file_path(config_path, proxy_id), api_key, location,
+        may_replace,
     )
 
 
-def store_api_key(config_path: str, proxy_id: str, api_key: str) -> dict:
+def store_api_key(config_path: str, proxy_id: Optional[str], api_key: str) -> dict:
     """Plan, then write (kept for callers that do not track a claim state)."""
-    location, _ = plan_key_target(config_path, proxy_id, api_key, replace_config=False)
-    return write_key(location, config_path, proxy_id, api_key)
+    key_file = _key_file_path(config_path, proxy_id)
+    location, _ = keys.plan_key_target(config_path, key_file, api_key, replace_config=False)
+    return write_key(location, config_path, proxy_id, api_key, key_file=key_file)
 
 
 #: Said when the claim carried a verification block without its token (a replay).
@@ -972,12 +1007,127 @@ def _verification_block(raw: Any, config_path: str, proxy_id: str) -> Optional[d
 def keys_store(
     location: str,
     config_path: str,
-    proxy_id: str,
+    proxy_id: Optional[str],
     api_key: str,
     may_replace: Optional[Callable[[str], bool]],
+    key_file: Optional[Path] = None,
 ) -> dict:
     """``write_key`` through the shared storage module (looked up at call time)."""
-    return write_key(location, config_path, proxy_id, api_key, may_replace)
+    return write_key(location, config_path, proxy_id, api_key, may_replace, key_file)
+
+
+def _store_claim_key(
+    state: ClaimState, config_path: str, proxy_id: Optional[str], api_key: str, key_rotated: bool
+) -> tuple[dict, bool]:
+    """Store a key the server returned, before anything else can fail, and record it in the
+    state's last-stored fields only once it is on disk.
+
+    A rotated key replaces this claim's earlier key where that one was stored (the old key is
+    dead), and only while the slot still holds THAT key (recognised by its fingerprint),
+    never another account's key that reached the slot meanwhile. Returns ``(apiKeyStorage,
+    replacedRotatedKey)``."""
+    previous_fingerprint = state.key_sha256
+    replace_config = key_rotated and state.key_location == keys.LOCATION_CONFIG
+    key_file = _key_file_path(config_path, proxy_id)
+    location, _ = keys.plan_key_target(config_path, key_file, api_key, replace_config)
+    may_replace: Optional[Callable[[str], bool]] = None
+    if replace_config:
+        def may_replace(current: str) -> bool:
+            # States written before fingerprints existed keep the earlier behaviour.
+            return previous_fingerprint is None or keys.fingerprint(current) == previous_fingerprint
+    try:
+        stored = keys_store(location, config_path, proxy_id, api_key, may_replace, key_file)
+    except Exception as ex:  # noqa: BLE001 — reported, never raised past a received key
+        stored = keys.storage_result(
+            False, keys.LOCATION_NONE, None, False, sanitize_error(type(ex).__name__)
+        )
+    replaced = bool(
+        replace_config and stored["written"] and stored["location"] == keys.LOCATION_CONFIG
+    )
+    if stored["written"]:
+        # The last SUCCESSFULLY stored key, never an attempted one.
+        state.key_location, state.key_path = stored["location"], stored["path"]
+        state.key_sha256 = keys.fingerprint(api_key)
+    return stored, replaced
+
+
+def _save_quietly(state: ClaimState) -> Optional[str]:
+    """Save the state; on any failure return a short reason instead of raising (used after a
+    key is on disk, where nothing may hide it)."""
+    try:
+        state.save()
+        return None
+    except Exception as ex:  # noqa: BLE001
+        logger.warning("The claim state could not be updated: %s", type(ex).__name__)
+        return type(ex).__name__
+
+
+#: ``keyNotReturned``: an unauthenticated claim answered 200 without a key.
+KEY_NOT_RETURNED = "api_key_not_returned"
+
+AUTHENTICATED_NO_KEY_NOTE = (
+    "This claim was made with an existing account's API key, so no new key was issued and "
+    "nothing was stored. The existing account's key applies."
+)
+
+STORED_EARLIER_NOTE = (
+    "The server answered this replay without an API key, so the key this claim stored earlier "
+    "is still the account's key."
+)
+
+
+def _key_not_returned_recovery(state: ClaimState) -> dict:
+    email = _claim_recovery_email(state)
+    dashboard = f"{_api_base_url()}/dashboard"
+    if email:
+        return {
+            "method": "dashboard",
+            "dashboardUrl": dashboard,
+            "paymentHash": state.payment_hash,
+            "instructions": (
+                "The claim is paid; do not pay again and do not start a new claim for the same "
+                f"URL. A person signs in at {dashboard} with the claim's recovery email "
+                f"({email}) using the emailed sign-in link, opens Settings, and regenerates the "
+                "API key, then sets it as LIGHTNING_ENABLE_API_KEY in the MCP server's "
+                "environment themselves and restarts the server. If no account exists for that "
+                "email, write to support@lightningenable.com with the payment hash "
+                f"({state.payment_hash})."
+            ),
+        }
+    return {
+        "method": "support",
+        "paymentHash": state.payment_hash,
+        "instructions": (
+            "The claim is paid; do not pay again and do not start a new claim for the same URL. "
+            "The server returned no API key and the claim has no recovery email, so the key can "
+            "be issued only by support: write to support@lightningenable.com with the payment "
+            f"hash ({state.payment_hash}), never the saved state file's contents."
+        ),
+    }
+
+
+def _key_not_returned(result: dict, state: ClaimState) -> str:
+    """A 200 for an unauthenticated claim with no key, and no key ever stored for it: never a
+    success and never finalized (the state stays ``paid`` with its token)."""
+    result.update(
+        success=False,
+        stage=KEY_NOT_SAVED_STAGE,
+        error=KEY_NOT_RETURNED,
+        paid=True,
+        accountCreated=True,
+        retryable=False,
+        phase=PAID,
+        paymentHash=state.payment_hash,
+        recovery=_key_not_returned_recovery(state),
+        message=(
+            "Paid, and the server answered that the claim succeeded, but it returned no API key "
+            "and none was stored for this claim before, so the account cannot be used from this "
+            "MCP server. Do not pay again and do not change the arguments. Recover the key as "
+            "described in recovery.instructions."
+        ),
+    )
+    result.pop("apiKeyNote", None)
+    return _dumps(result)
 
 
 def _success_result(
@@ -986,13 +1136,37 @@ def _success_result(
     config_path: str,
     now: datetime,
     has_recovery: bool = False,
+    authenticated: bool = False,
 ) -> str:
-    proxy = claimed.get("proxy") if isinstance(claimed.get("proxy"), dict) else {}
-    proxy_id = proxy.get("proxyId") or "claim"
+    # Before anything is built from the body: every string under a sensitive member name is
+    # redacted from the result and from log records. The verification block is the one
+    # exception: its ownership token is shown once on purpose, and its placeholder is not a
+    # secret (strings there are still pattern-scrubbed).
+    register_sensitive_members({k: v for k, v in claimed.items() if k != "verification"})
+    api_key = claimed.get("apiKey")
+    has_key = isinstance(api_key, str) and bool(api_key)
+    if has_key:
+        register_secret(api_key)
+
+    raw_proxy = claimed.get("proxy")
+    proxy = server_copy(raw_proxy) if isinstance(raw_proxy, dict) else {}
+    real_proxy_id = proxy.get("proxyId") if isinstance(proxy.get("proxyId"), str) else None
+    proxy_id = real_proxy_id or "claim"
     replayed = claimed.get("replayed") is True
     key_rotated = claimed.get("keyRotated") is True
-    api_key = claimed.get("apiKey")
-    recovery = claimed.get("recovery")
+    recovery = server_copy(claimed.get("recovery"))
+
+    # The key goes to disk FIRST: nothing after the 200 (verification token, state file,
+    # another process's state) may lose a key the server already rotated to.
+    stored: Optional[dict] = None
+    replaced = False
+    state_error: Optional[str] = None
+    if has_key:
+        stored, replaced = _store_claim_key(
+            state, config_path, real_proxy_id, api_key, key_rotated
+        )
+        if stored["written"]:
+            state_error = _save_quietly(state)
 
     result: dict[str, Any] = {
         "success": True,
@@ -1004,47 +1178,27 @@ def _success_result(
         "openapiUrl": proxy.get("openapi"),
         "proxyId": proxy_id,
         "proxyActive": proxy.get("active"),
-        "receive": claimed.get("receive"),
-        "paidThrough": claimed.get("paidThrough"),
-        "renew": claimed.get("renew"),
+        "receive": server_copy(claimed.get("receive")),
+        "paidThrough": server_copy(claimed.get("paidThrough")),
+        "renew": server_copy(claimed.get("renew")),
         "recovery": recovery,
-        "listing": claimed.get("listing"),
-        "warnings": claimed.get("warnings") or [],
+        "listing": server_copy(claimed.get("listing")),
+        "warnings": server_copy(claimed.get("warnings")) or [],
         "claimPaidSats": state.price_sats,
     }
 
-    verification = _verification_block(claimed.get("verification"), config_path, proxy_id)
+    try:
+        verification = _verification_block(
+            server_copy(claimed.get("verification")), config_path, proxy_id
+        )
+    except Exception as ex:  # noqa: BLE001 — never hides the key outcome
+        logger.warning("The verification block could not be handled: %s", type(ex).__name__)
+        verification = {"tokenNote": NO_VERIFICATION_TOKEN_NOTE.replace("{proxyId}", proxy_id)}
     if verification is not None:
         result["verification"] = verification
 
-    stored: Optional[dict] = None
-    if isinstance(api_key, str) and api_key:
-        # From here on the literal key is redacted from every result and log record.
-        register_secret(api_key)
-        # A rotated key replaces this claim's earlier key where that one was stored: the old key
-        # is dead. It may replace only THIS claim's own key (recognised by its fingerprint),
-        # never another account's key that reached the slot meanwhile. The target and the
-        # fingerprint are recorded in the state file BEFORE the key is written.
-        previous_fingerprint = state.key_sha256
-        replace_config = key_rotated and state.key_location == keys.LOCATION_CONFIG
-        location, path = plan_key_target(config_path, proxy_id, api_key, replace_config)
-        may_replace: Optional[Callable[[str], bool]] = None
-        if replace_config:
-            def may_replace(current: str) -> bool:
-                # States written before fingerprints existed keep the earlier behaviour.
-                return (
-                    previous_fingerprint is None
-                    or keys.fingerprint(current) == previous_fingerprint
-                )
-        state.key_location, state.key_path = location, path
-        state.key_sha256 = keys.fingerprint(api_key)
-        state.save()
-        stored = keys_store(location, config_path, proxy_id, api_key, may_replace)
-        if stored["location"] != location:
-            state.key_location, state.key_path = stored["location"], stored["path"]
-            state.save()
-
-        replaced = bool(replace_config and stored["location"] == keys.LOCATION_CONFIG)
+    if has_key:
+        assert stored is not None  # noqa: S101
         result["apiKeyStorage"] = dict(stored, replacedRotatedKey=replaced)
         lead = REPLAY_ROTATED_NOTE + " " if (replayed or key_rotated) else ""
         if not stored["written"]:
@@ -1067,6 +1221,17 @@ def _success_result(
             else ""
         )
         result["apiKeyNote"] = lead + note + only
+    elif authenticated:
+        result["apiKeyStorage"] = dict(
+            keys.storage_result(False, keys.LOCATION_NONE, None, False, None),
+            replacedRotatedKey=False,
+        )
+        result["apiKeyNote"] = AUTHENTICATED_NO_KEY_NOTE
+    elif state.key_location in (keys.LOCATION_CONFIG, keys.LOCATION_KEY_FILE) and state.key_path:
+        # A key for this claim is already on disk from an earlier call: it still applies.
+        result["apiKeyStorage"] = _stored_storage(state, config_path)
+        result["apiKeyNote"] = STORED_EARLIER_NOTE
+        result["paymentHash"] = state.payment_hash
     else:
         result["apiKeyStorage"] = dict(
             keys.storage_result(
@@ -1075,14 +1240,9 @@ def _success_result(
             ),
             replacedRotatedKey=False,
         )
-        if replayed:
-            result["apiKeyNote"] = REPLAY_WITHOUT_KEY_NOTE
-            result["paymentHash"] = state.payment_hash
-        else:
-            result["apiKeyNote"] = (
-                "This claim was made with an existing account's API key, so no new key was "
-                "issued and nothing was stored."
-            )
+        if not has_recovery:
+            result[RECOVERY_WARNING_FIELD] = RECOVERY_WARNING
+        return _key_not_returned(result, state)
 
     if not has_recovery:
         result[RECOVERY_WARNING_FIELD] = RECOVERY_WARNING
@@ -1110,18 +1270,26 @@ def _success_result(
 
     # Replace the token with a secret-free marker, so a re-call answers "already claimed"
     # instead of buying a second claim. Reached only once the key (if any) is stored.
-    state.mark_redeemed(
-        proxy_id,
-        proxy.get("url"),
-        proxy.get("manifest"),
-        stored["location"] if stored else state.key_location,
-        stored["path"] if stored else state.key_path,
-        now,
-    )
+    if state_error is None:
+        try:
+            state.mark_redeemed(
+                proxy_id, proxy.get("url"), proxy.get("manifest"),
+                state.key_location, state.key_path, now,
+            )
+        except Exception as ex:  # noqa: BLE001 — the key is stored; report, never hide it
+            state_error = type(ex).__name__
+            logger.warning("The claim state could not be finalized: %s", state_error)
     result["message"] = (
         "The URL is now a paid L402 endpoint. Share proxyUrl; buyers pay per call to the "
         "Lightning Address, and agents find the price at manifestUrl."
     )
+    if state_error is not None:
+        result["stateNote"] = (
+            "The API key is stored as apiKeyStorage says, but the local claim state could not "
+            f"be updated ({state_error}). Calling sell_url again with the same arguments may "
+            "replay the claim, which rotates the key again and stores the new one; it never "
+            "pays again."
+        )
     return _dumps(result)
 
 
@@ -1150,7 +1318,8 @@ async def _redeem(state: ClaimState, ctx: "_Ctx") -> str:
                 claimed = _parse_object(response.body)
                 if claimed is not None:
                     return _success_result(
-                        claimed, state, ctx.config_path, ctx.clock(), ctx.has_recovery
+                        claimed, state, ctx.config_path, ctx.clock(), ctx.has_recovery,
+                        authenticated=bool(getattr(ctx.claim_client, "sends_api_key", False)),
                     )
             status = response.status
             problem = _parse_object(response.body)
@@ -1302,6 +1471,88 @@ class _Ctx:
 
 #: Serializes calls for the same claim body within this process.
 _locks: dict[str, asyncio.Lock] = {}
+
+#: ``shared/credential-boundary.json`` ``claimBusy``.
+CLAIM_BUSY = "claim_busy"
+CLAIM_LOCK_STAGE = "claim_lock"
+
+
+def claim_lock_path(state_dir: Path, body: str) -> Path:
+    """``sell-<hash>.json.lock`` beside the claim's state file (``claimLock.file``)."""
+    return Path(state_dir) / (state_file_name(body) + ".lock")
+
+
+async def _acquire_claim_lock(path: Path) -> bytes:
+    """The claim lock, waited for off the event loop. A cancelled wait that still acquires
+    the lock releases it at once."""
+    task = asyncio.ensure_future(
+        asyncio.to_thread(
+            acquire_lock_file,
+            path,
+            CLAIM_LOCK_ACQUIRE_TIMEOUT_SECONDS,
+            CLAIM_LOCK_STALE_AFTER_SECONDS,
+        )
+    )
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        def _release_late(t: "asyncio.Future[bytes]") -> None:
+            if not t.cancelled() and t.exception() is None:
+                release_lock_file(path, t.result())
+
+        task.add_done_callback(_release_late)
+        raise
+
+
+def _claim_busy(lock: Path) -> str:
+    return _dumps(
+        {
+            "success": False,
+            "action": "sell_url",
+            "stage": CLAIM_LOCK_STAGE,
+            "error": CLAIM_BUSY,
+            "retryable": True,
+            "paid": "unknown",
+            "paidThisCall": False,
+            "lockFile": str(lock),
+            "message": (
+                "Another sell_url call for exactly this claim is still running (in another MCP "
+                "server process on this machine, or another session), so this call did "
+                "nothing: it requested and paid nothing. Whether the claim is paid is up to "
+                "that other call. Wait for it to finish, then call sell_url again with exactly "
+                "the same arguments: it answers from the saved claim and never pays it twice."
+            ),
+        }
+    )
+
+
+def _claim_lock_failed(ctx: "_Ctx", state_dir: Path, body: str, error: Exception) -> str:
+    """The claim lock could not be created at all (not a timeout)."""
+    reason = sanitize_error(str(error), 300)
+    saved = ClaimState.load(state_dir, body)
+    if saved is not None and saved.phase == REDEEMED:
+        return _already_claimed(saved, ctx.config_path)
+    if saved is not None and saved.phase == PAID:
+        return _paid(
+            saved,
+            "claim_lock_failed",
+            "The claim is paid, but its lock file could not be created, so nothing was sent. "
+            "Make the claim directory writable, then call sell_url again with exactly the same "
+            "arguments promptly.",
+            reason,
+        )
+    if saved is not None and saved.phase == PAYING:
+        return _unknown(saved, reason)
+    refusal = _preflight(ctx)
+    if refusal is not None:
+        return refusal
+    return _failure(
+        "claim_lock_failed",
+        f"The claim's lock file could not be created ({reason}), so nothing was requested or "
+        "paid. Make the claim directory writable, then try again.",
+        stage=CLAIM_LOCK_STAGE,
+        retryable=True,
+    )
 
 
 def _default_config_path() -> str:
@@ -1552,9 +1803,24 @@ async def _sell_url(
             key = os.path.normcase(os.path.abspath(state_dir / state_file_name(body)))
             lock = _locks.setdefault(key, asyncio.Lock())
             await lock.acquire()
+        claim_lock: Optional[Path] = None
+        claim_token: Optional[bytes] = None
         try:
+            if body is not None:
+                # Across processes too (another MCP server on the same config): one call per
+                # claim at a time, around the whole resume, pay, redeem and store sequence. Two
+                # replays would each rotate the key, leaving one stored key dead.
+                claim_lock = claim_lock_path(state_dir, body)
+                try:
+                    claim_token = await _acquire_claim_lock(claim_lock)
+                except ConfigLockTimeout:
+                    return _claim_busy(claim_lock)
+                except CredentialWriteError as ex:
+                    return _claim_lock_failed(ctx, state_dir, body, ex)
             return await _run(ctx, state_dir, body, accept_terms, service_name)
         finally:
+            if claim_lock is not None and claim_token is not None:
+                release_lock_file(claim_lock, claim_token)
             if lock is not None and lock.locked():
                 lock.release()
     except Exception as e:  # noqa: BLE001

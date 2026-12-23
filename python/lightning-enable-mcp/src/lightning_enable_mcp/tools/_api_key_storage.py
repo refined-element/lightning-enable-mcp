@@ -18,10 +18,17 @@ import json
 import logging
 import os
 import re
+import secrets
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from ..credential_store import CredentialWriteError, write_credential_file
+from ..credential_store import (
+    CredentialFileExists,
+    CredentialWriteError,
+    parse_config_text,
+    read_config_text,
+    write_credential_file,
+)
 from . import sanitize_error
 
 logger = logging.getLogger("lightning-enable-mcp.tools.api_key_storage")
@@ -48,7 +55,7 @@ def read_config_key(config_path: str | Path) -> Optional[str]:
         path = Path(config_path)
         if not path.exists():
             return None
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = parse_config_text(read_config_text(path))
         value = data.get(CONFIG_KEY) if isinstance(data, dict) else None
         return value if isinstance(value, str) and value else None
     except Exception:  # noqa: BLE001
@@ -60,11 +67,48 @@ def fingerprint(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+#: Pinned against ``shared/credential-boundary.json`` ``keyFiles.maxIdLength``.
+MAX_KEY_FILE_ID_LENGTH = 64
+
+
+def _random_suffix() -> str:
+    return secrets.token_hex(8)
+
+
 def key_file_path(config_path: str | Path, kind: str, ident: Any) -> Path:
-    """``<kind>-<id>.key`` beside the config; the id lowercased, anything but ``a-z0-9-``
-    replaced by ``-``."""
-    safe_id = re.sub(r"[^a-z0-9-]", "-", str(ident).lower()) or "unknown"
+    """``<kind>-<id>.key`` beside the config (``shared/credential-boundary.json``
+    ``keyFiles``): the id lowercased, anything but ``a-z0-9-`` replaced by ``-``, cut to
+    :data:`MAX_KEY_FILE_ID_LENGTH`. A missing id (``None`` or blank) gives
+    ``<kind>-unknown-<random>.key``, so it can never collide with another file."""
+    text = "" if ident is None else str(ident)
+    if not text.strip():
+        return Path(config_path).parent / f"{kind}-unknown-{_random_suffix()}.key"
+    safe_id = re.sub(r"[^a-z0-9-]", "-", text.lower())[:MAX_KEY_FILE_ID_LENGTH]
     return Path(config_path).parent / f"{kind}-{safe_id}.key"
+
+
+def _holds_key(path: Path, api_key: str) -> bool:
+    try:
+        return path.is_file() and path.read_text(encoding="utf-8").strip() == api_key
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def write_key_file(key_file: Path, api_key: str) -> Path:
+    """Write ``api_key`` to ``key_file`` without ever replacing a file that holds a
+    different key: such a name gets ``-<random>`` before ``.key`` instead
+    (``keyFiles.onDifferentExistingKey``). Returns the path written. Raises
+    :class:`CredentialWriteError`."""
+    target = Path(key_file)
+    for _ in range(5):
+        try:
+            write_credential_file(target, api_key + "\n", replace=False)
+            return target
+        except CredentialFileExists:
+            if _holds_key(target, api_key):
+                return target
+            target = target.with_name(f"{Path(key_file).stem}-{_random_suffix()}.key")
+    raise CredentialWriteError(f"could not find a free key file name beside {key_file}")
 
 
 def plan_key_target(
@@ -89,12 +133,19 @@ def is_active(location: str, written: bool, api_key_fingerprint: Optional[str],
     if not written:
         return False
     env = env_api_key()
+    if api_key_fingerprint is None:
+        # No fingerprint recorded (older state files): only a config slot can be judged, by
+        # what it holds now. Active unless a DIFFERENT key is in the environment.
+        if location != LOCATION_CONFIG:
+            return False
+        if env is None:
+            return True
+        current = read_config_key(config_path)
+        return current is not None and current == env
     if env is not None:
-        return api_key_fingerprint is not None and fingerprint(env) == api_key_fingerprint
+        return fingerprint(env) == api_key_fingerprint
     if location != LOCATION_CONFIG:
         return False
-    if api_key_fingerprint is None:
-        return True
     current = read_config_key(config_path)
     return current is not None and fingerprint(current) == api_key_fingerprint
 
@@ -139,11 +190,11 @@ def store_api_key(
             )
         errors.append(f"config: {error}")
     try:
-        write_credential_file(key_file, api_key + "\n")
+        written_file = write_key_file(key_file, api_key)
         if attempt_errors is not None:
             attempt_errors.extend(errors)
         return storage_result(
-            True, LOCATION_KEY_FILE, str(key_file),
+            True, LOCATION_KEY_FILE, str(written_file),
             is_active(LOCATION_KEY_FILE, True, fingerprint(api_key), config_path), None,
         )
     except CredentialWriteError as ex:

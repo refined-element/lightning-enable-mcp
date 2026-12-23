@@ -147,11 +147,13 @@ public sealed class ProducerSellUrlTests : IDisposable
 
     private Task<string> SellAsync(string? acceptTerms = Terms, string? confirmationNonce = null, string? name = null,
         string? recoveryEmail = null, string? recoveryNostrPubkey = null, IL402HttpClient? l402 = null,
-        IWalletService? wallet = null, CancellationToken ct = default) =>
+        IWalletService? wallet = null, CancellationToken ct = default, IProducerClaimClient? claim = null,
+        System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim>? processLocks = null,
+        TimeSpan? claimLockTimeout = null) =>
         ProducerSellUrl.SellUrlAsync(
             TargetUrl, Address, defaultPriceSats: 21, name: name, description: "Weather for agents",
             recoveryEmail: recoveryEmail, recoveryNostrPubkey: recoveryNostrPubkey, listPublicly: false,
-            acceptTerms: acceptTerms, confirmationNonce: confirmationNonce, claimClient: _claim,
+            acceptTerms: acceptTerms, confirmationNonce: confirmationNonce, claimClient: claim ?? _claim,
             l402Client: l402 ?? _l402.Object, walletService: wallet ?? _wallet.Object, ledger: _ledger,
             budgetService: _budget.Object, priceService: null, paymentHistory: null, configService: null, server: null,
             options: new SellUrlOptions
@@ -162,6 +164,8 @@ public sealed class ProducerSellUrlTests : IDisposable
                 Delay = (d, _) => { _delays.Add(d); return Task.CompletedTask; },
                 UtcNow = () => _now,
                 CrashPoint = point => _crash?.Invoke(point),
+                ProcessLocks = processLocks,
+                ClaimLockTimeout = claimLockTimeout,
             },
             cancellationToken: ct);
 
@@ -491,26 +495,58 @@ public sealed class ProducerSellUrlTests : IDisposable
         VerifyNeverPaid();
     }
 
-    [Fact]
-    public async Task Replay_WithoutAKey_DoesNotClaimTheServerNeverReturnsIt()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A4_A200WithoutAKey_ForAnUnauthenticatedClaim_IsApiKeyNotReturned_AndTheClaimStaysPaid(bool replayed)
     {
+        // This port never sends X-API-Key on a claim, so every claim is unauthenticated and a
+        // 200 must carry the new account's key (shared/credential-boundary.json keyNotReturned).
         QueueQuoteAndChallenge();
+        _claim.Responses.Enqueue(new ClaimHttpResponse(200, ClaimedJson(replayed: replayed, apiKey: null)));
+
+        var raw = await SellAsync();
+        var result = Parse(raw);
+
+        var spec = CredentialBoundary.Contract().RootElement.GetProperty("keyNotReturned");
+        result.GetProperty("success").GetBoolean().Should().BeFalse(raw);
+        result.GetProperty("error").GetString().Should().Be(spec.GetProperty("error").GetString());
+        result.GetProperty("stage").GetString().Should().Be(spec.GetProperty("stage").GetString());
+        result.GetProperty("paid").GetBoolean().Should().BeTrue();
+        result.GetProperty("accountCreated").GetBoolean().Should().BeTrue();
+        result.GetProperty("retryable").GetBoolean().Should().BeFalse();
+        var recovery = result.GetProperty(spec.GetProperty("recoveryField").GetString()!);
+        foreach (var field in spec.GetProperty("recoveryFields").EnumerateArray())
+            recovery.TryGetProperty(field.GetString()!, out _).Should().BeTrue(field.GetString());
+        recovery.GetProperty("paymentHash").GetString().Should().Be("2859e1e143bc0000");
+        result.GetProperty("apiKeyStorage").GetProperty("location").GetString().Should().Be("none");
+        raw.Should().NotContain("pay again,").And.NotContain("By hand");
+
+        var state = OnlyState();
+        state["phase"]!.GetValue<string>().Should().Be(spec.GetProperty("phase").GetString(), "never finalized");
+        state["preimage"]!.GetValue<string>().Should().Be(Preimage, "the token is kept");
+        AssertNoSecrets(raw);
+    }
+
+    [Fact]
+    public async Task A4_AReplayWithoutAKey_AfterThisClaimAlreadyStoredOne_StillSucceeds()
+    {
+        SaveState(ProducerSellUrl.ClaimState.Paid, Preimage);
+        var path = StateFiles().Single();
+        var node = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+        File.WriteAllText(_configPath, "{\"lightningEnableApiKey\":\"" + FreshKey + "\"}");
+        node["storedKeyLocation"] = "config";
+        node["storedKeyPath"] = _configPath;
+        node["storedKeySha256"] = MerchantKeyStore.KeySha256(FreshKey);
+        File.WriteAllText(path, node.ToJsonString());
         _claim.Responses.Enqueue(new ClaimHttpResponse(200, ClaimedJson(replayed: true, apiKey: null)));
 
-        var result = Parse(await SellAsync());
+        var raw = await SellAsync();
+        var result = Parse(raw);
 
-        result.GetProperty("success").GetBoolean().Should().BeTrue();
-        result.TryGetProperty("apiKey", out _).Should().BeFalse();
-        var storage = result.GetProperty("apiKeyStorage");
-        storage.GetProperty("written").GetBoolean().Should().BeFalse();
-        storage.GetProperty("location").GetString().Should().Be("none");
-        storage.GetProperty("path").ValueKind.Should().Be(JsonValueKind.Null);
-        storage.GetProperty("active").GetBoolean().Should().BeFalse();
-        storage.GetProperty("error").ValueKind.Should().Be(JsonValueKind.Null);
-        storage.GetProperty("host").GetString().Should().Be("mcp_server");
-        var note = result.GetProperty("apiKeyNote").GetString()!;
-        note.Should().Contain("without an API key").And.Contain("rotates");
-        note.Should().NotContain("only the first answer");
+        result.GetProperty("success").GetBoolean().Should().BeTrue(raw);
+        result.GetProperty("apiKeyNote").GetString().Should().Contain("without an API key");
+        OnlyState()["phase"]!.GetValue<string>().Should().Be("redeemed");
     }
 
     // ── Key not saved: the claim stays open until the key is on disk ─────────────────
@@ -1441,6 +1477,308 @@ public sealed class ProducerSellUrlTests : IDisposable
 
     // ── Fakes ────────────────────────────────────────────────────────────────────────
 
+    // ── Fix round (review of e78923f) ────────────────────────────────────────────────
+
+    /// <summary>A claim client whose phase-2 POST waits until released, to hold one instance inside.</summary>
+    private sealed class HeldClaimClient(string answer) : IProducerClaimClient
+    {
+        public readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int Posts;
+        public string ClaimUrl => "https://api.example.test/api/producer/claim";
+        public Task<ClaimHttpResponse> GetQuoteAsync(CancellationToken ct) => throw new InvalidOperationException("no quote expected");
+
+        public async Task<ClaimHttpResponse> PostAsync(string jsonBody, string? authorization, CancellationToken ct)
+        {
+            Interlocked.Increment(ref Posts);
+            Entered.TrySetResult();
+            await Release.Task;
+            return new ClaimHttpResponse(200, answer);
+        }
+    }
+
+    [Fact]
+    public async Task A1_TwoServerInstancesResumingOnePaidClaim_OnlyOneReplays_TheOtherAnswersClaimBusy()
+    {
+        SaveState(ProducerSellUrl.ClaimState.Paid, Preimage);
+        var first = new HeldClaimClient(ClaimedJson(replayed: true, keyRotated: true));
+        var second = new HeldClaimClient(ClaimedJson(replayed: true, apiKey: RotatedKey, keyRotated: true));
+        second.Release.SetResult();
+
+        // Separate in-process gates: the two calls behave like two processes sharing the directory.
+        var running = SellAsync(claim: first, processLocks: new());
+        await first.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var raw = await SellAsync(claim: second, processLocks: new(), claimLockTimeout: TimeSpan.FromMilliseconds(400));
+        var busy = Parse(raw);
+
+        first.Release.SetResult();
+        var done = Parse(await running);
+
+        var spec = CredentialBoundary.Contract().RootElement.GetProperty("claimBusy");
+        busy.GetProperty("success").GetBoolean().Should().BeFalse(raw);
+        busy.GetProperty("error").GetString().Should().Be(spec.GetProperty("error").GetString());
+        busy.GetProperty("stage").GetString().Should().Be(spec.GetProperty("stage").GetString());
+        busy.GetProperty("retryable").GetBoolean().Should().Be(spec.GetProperty("retryable").GetBoolean());
+        busy.GetProperty("paidThisCall").GetBoolean().Should().BeFalse();
+        second.Posts.Should().Be(0, "the busy instance requested nothing");
+        done.GetProperty("success").GetBoolean().Should().BeTrue();
+        JsonNode.Parse(File.ReadAllText(_configPath))!["lightningEnableApiKey"]!.GetValue<string>().Should().Be(FreshKey);
+        Directory.GetFiles(StateDir, "*.lock").Should().BeEmpty("the claim lock is released");
+        VerifyNeverPaid();
+    }
+
+    [Fact]
+    public async Task A1_AKeyReceivedAfterTheStateMovedElsewhere_IsStillStoredAndReported()
+    {
+        SaveState(ProducerSellUrl.ClaimState.Paid, Preimage);
+        var statePath = StateFiles().Single();
+        // While the 200 is on its way, another process finalized the claim file.
+        _claim.OnPost = _ =>
+        {
+            var node = JsonNode.Parse(File.ReadAllText(statePath))!.AsObject();
+            node["phase"] = "redeemed";
+            node.Remove("macaroon");
+            node.Remove("preimage");
+            File.WriteAllText(statePath, node.ToJsonString());
+        };
+        _claim.Responses.Enqueue(new ClaimHttpResponse(200, ClaimedJson(replayed: true, keyRotated: true)));
+
+        var raw = await SellAsync();
+        var result = Parse(raw);
+
+        result.GetProperty("apiKeyStorage").GetProperty("written").GetBoolean().Should().BeTrue(raw);
+        var path = result.GetProperty("apiKeyStorage").GetProperty("path").GetString()!;
+        File.ReadAllText(path).Should().Contain(FreshKey, "a key already received is never discarded");
+        raw.Should().NotContain(FreshKey);
+    }
+
+    [Fact]
+    public async Task A5_AFailedSave_NeverForgetsTheLastStoredKey_SoTheNextRotationReplacesIt()
+    {
+        var k1 = CredentialBoundary.SyntheticKey("k1");
+        var k2 = CredentialBoundary.SyntheticKey("k2");
+        var k3 = CredentialBoundary.SyntheticKey("k3");
+        SaveState(ProducerSellUrl.ClaimState.Paid, Preimage);
+
+        // Call 1: K1 lands in config, then the process dies before the redeemed marker.
+        _crash = p => { if (p == "before_redeemed_marker") throw new IOException("simulated crash"); };
+        _claim.Responses.Enqueue(new ClaimHttpResponse(200, ClaimedJson(replayed: true, apiKey: k1, keyRotated: true)));
+        await SellAsync();
+        _crash = null;
+        JsonNode.Parse(File.ReadAllText(_configPath))!["lightningEnableApiKey"]!.GetValue<string>().Should().Be(k1);
+
+        // Call 2: K2 arrives but nothing can be written.
+        _claim.Responses.Enqueue(new ClaimHttpResponse(200, ClaimedJson(replayed: true, apiKey: k2, keyRotated: true)));
+        string raw2;
+        using (CredentialFile.Inject(new CredentialFile.Faults
+               {
+                   WriteException = new IOException("fixture-string-disk-refused"),
+                   AppliesTo = p => p.EndsWith(".key", StringComparison.Ordinal) || p.EndsWith("config.json", StringComparison.Ordinal),
+               }))
+        {
+            raw2 = await SellAsync();
+        }
+        Parse(raw2).GetProperty("error").GetString().Should().Be("api_key_not_saved", raw2);
+
+        // Call 3: K3 must replace this claim's own K1 in config, not land as "another account".
+        _claim.Responses.Enqueue(new ClaimHttpResponse(200, ClaimedJson(replayed: true, apiKey: k3, keyRotated: true)));
+        var raw3 = await SellAsync();
+        var result3 = Parse(raw3);
+
+        result3.GetProperty("apiKeyStorage").GetProperty("location").GetString().Should().Be("config", raw3);
+        result3.GetProperty("apiKeyStorage").GetProperty("replacedRotatedKey").GetBoolean().Should().BeTrue();
+        JsonNode.Parse(File.ReadAllText(_configPath))!["lightningEnableApiKey"]!.GetValue<string>().Should().Be(k3);
+    }
+
+    [Fact]
+    public async Task A7_AClaimWithoutAProxyId_StoresItsKeyUnderAUniqueName()
+    {
+        File.WriteAllText(_configPath, "{\"lightningEnableApiKey\":\"fixture-string-someone-else\"}");
+        QueueQuoteAndChallenge();
+        var claimed = JsonNode.Parse(ClaimedJson())!.AsObject();
+        claimed["proxy"]!.AsObject().Remove("proxyId");
+        _claim.Responses.Enqueue(new ClaimHttpResponse(200, claimed.ToJsonString()));
+
+        var result = Parse(await SellAsync());
+
+        Path.GetFileName(result.GetProperty("apiKeyStorage").GetProperty("path").GetString()!)
+            .Should().MatchRegex(@"^claim-unknown-[0-9a-f]{16}\.key$");
+    }
+
+    [Fact]
+    public async Task A12_ResumingFromPaying_WhenTheLedgerNeverSawTheInvoice_RunsThePreflightBeforePaying()
+    {
+        _envVars[CredentialEnvironment.Container] = "1";
+        SaveState(ProducerSellUrl.ClaimState.Paying);
+        _ledger = new Mock<IOperationLedger>().Object; // knows nothing
+
+        var result = Parse(await SellAsync());
+
+        result.GetProperty("error").GetString().Should().Be(CredentialPreflight.NotDurable);
+        VerifyNeverPaid();
+        _claim.Posts.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task B1_AKeyEchoedInAProblemBodyAfterPayment_ReachesNoResult_InAnyMember()
+    {
+        var canary = CredentialBoundary.RealShapeKey(3);
+        var sensitive = CredentialBoundary.SyntheticKey("sens");
+        SaveState(ProducerSellUrl.ClaimState.Paid, Preimage);
+        var extra = new JsonObject
+        {
+            ["nested"] = new JsonObject { ["note"] = "the account key is " + canary },
+            ["items"] = new JsonArray("first", "echo " + canary),
+            ["credentialHint"] = sensitive,
+            ["deeper"] = new JsonObject { ["clientSecret"] = sensitive },
+            ["proxyId"] = "claimed-weather-api",
+        };
+        for (var i = 0; i < ProducerSellUrl.MaxRedeemAttempts; i++)
+            _claim.Responses.Enqueue(new ClaimHttpResponse(503, Problem(503, "upstream_unavailable",
+                "key " + canary + " " + new string('x', 400), extra)));
+
+        string raw;
+        using (var stderr = new StderrCapture())
+        {
+            raw = await SellAsync();
+            stderr.Text.Should().NotContain(canary).And.NotContain(sensitive);
+        }
+
+        raw.Should().NotContain(canary).And.NotContain(sensitive);
+        raw.Should().NotContain(canary[..20], "no fragment of a truncated key survives");
+        var result = Parse(raw);
+        result.GetProperty("problem").TryGetProperty("credentialHint", out _).Should().BeFalse("sensitive members are dropped");
+        result.GetProperty("problem").GetProperty("proxyId").GetString().Should().Be("claimed-weather-api");
+        result.GetProperty("recovery").GetProperty("paymentHash").GetString().Should().Be("2859e1e143bc0000");
+    }
+
+    [Fact]
+    public async Task B1_ARealShapeKeyEchoedBesideTheApiKeyInA200_IsRedacted()
+    {
+        var canary = CredentialBoundary.RealShapeKey(5);
+        QueueQuoteAndChallenge();
+        var claimed = JsonNode.Parse(ClaimedJson(apiKey: canary))!.AsObject();
+        claimed["warnings"] = new JsonArray("Store this key: " + canary);
+        claimed["receive"]!.AsObject()["sessionToken"] = "fixture-string-session-value";
+        _claim.Responses.Enqueue(new ClaimHttpResponse(200, claimed.ToJsonString()));
+
+        var raw = await SellAsync();
+
+        raw.Should().NotContain(canary).And.NotContain("fixture-string-session-value");
+        Parse(raw).GetProperty("success").GetBoolean().Should().BeTrue(raw);
+    }
+
+    [Fact]
+    public async Task B2_NoResultTellsTheReaderToTakeTheMacaroonOrPreimageFromAFile()
+    {
+        SaveState(ProducerSellUrl.ClaimState.Paid, Preimage);
+        for (var i = 0; i < ProducerSellUrl.MaxRedeemAttempts; i++)
+            _claim.Responses.Enqueue(new ClaimHttpResponse(503, Problem(503, "upstream_unavailable", "down")));
+
+        var raw = await SellAsync();
+
+        foreach (var phrase in new[] { "By hand", "taken from the file", "<macaroon>:<preimage>", "Authorization: L402" })
+            raw.Should().NotContain(phrase);
+    }
+
+    [Theory]
+    [InlineData("upstream_unavailable")]
+    [InlineData("challenge_persist_failed")]
+    [InlineData("claim_contended")]
+    [InlineData("payment_provider_busy")]
+    public async Task B9_APaidClaimThatFailsOn5xx_NeverSaysNothingWasInvoiced(string code)
+    {
+        SaveState(ProducerSellUrl.ClaimState.Paid, Preimage);
+        for (var i = 0; i < ProducerSellUrl.MaxRedeemAttempts; i++)
+            _claim.Responses.Enqueue(new ClaimHttpResponse(503, Problem(503, code, "down")));
+
+        var raw = await SellAsync();
+        var message = Parse(raw).GetProperty("message").GetString()!;
+
+        message.Should().NotContain("Nothing was invoiced").And.NotContain("Nothing was charged")
+            .And.NotContain("Nothing was created");
+        message.Should().Contain("paid").And.Contain("do not pay again");
+    }
+
+    [Fact]
+    public async Task C1_AKeyFileHoldingTheEnvironmentKey_IsActive_AlsoWhenAlreadyClaimed()
+    {
+        File.WriteAllText(_configPath, "{\"lightningEnableApiKey\":\"fixture-string-someone-else\"}");
+        _envKey = FreshKey;
+        QueueQuoteAndChallenge();
+        _claim.Responses.Enqueue(new ClaimHttpResponse(200, ClaimedJson()));
+
+        var first = Parse(await SellAsync());
+        first.GetProperty("apiKeyStorage").GetProperty("location").GetString().Should().Be("key_file");
+        first.GetProperty("apiKeyStorage").GetProperty("active").GetBoolean().Should().BeTrue();
+
+        var again = Parse(await SellAsync());
+        again.GetProperty("stage").GetString().Should().Be("already_claimed");
+        again.GetProperty("apiKeyStorage").GetProperty("active").GetBoolean().Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task C2_AlreadyClaimed_InConfig_WithoutAStoredFingerprint_IsActiveUnlessAnotherEnvKeyIsSet()
+    {
+        SaveState(ProducerSellUrl.ClaimState.Paid, Preimage);
+        var path = StateFiles().Single();
+        var node = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+        node["phase"] = "redeemed";
+        node.Remove("macaroon");
+        node.Remove("preimage");
+        node.Remove("invoice");
+        node["keyLocation"] = "config";
+        node["keyPath"] = _configPath;
+        node["redeemedAt"] = "2026-12-01T00:00:00Z";
+        File.WriteAllText(path, node.ToJsonString());
+        File.WriteAllText(_configPath, "{\"lightningEnableApiKey\":\"fixture-string-legacy\"}");
+
+        Parse(await SellAsync()).GetProperty("apiKeyStorage").GetProperty("active").GetBoolean().Should().BeTrue();
+
+        _envKey = "fixture-string-a-different-env-key";
+        Parse(await SellAsync()).GetProperty("apiKeyStorage").GetProperty("active").GetBoolean().Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task C3_KeyNotSaved_WithoutARecoveryContact_CarriesTheRecoveryWarning()
+    {
+        File.WriteAllText(_configPath, "fixture-string-not-json {");
+        Directory.CreateDirectory(Path.Combine(_dir, "claim-claimed-weather-api.key"));
+        QueueQuoteAndChallenge();
+        _claim.Responses.Enqueue(new ClaimHttpResponse(200, ClaimedJson()));
+
+        var result = Parse(await SellAsync());
+
+        result.GetProperty("error").GetString().Should().Be("api_key_not_saved");
+        result.GetProperty("recoveryWarning").GetString().Should().Contain("only");
+    }
+
+    [Fact]
+    public async Task C4_TheOnlyCopySentence_AppearsWhenTheClaimHasNoRecoveryContact_WhateverTheServerSays()
+    {
+        QueueQuoteAndChallenge();
+        _claim.Responses.Enqueue(new ClaimHttpResponse(200, ClaimedJson(recovery: "pending")));
+
+        var result = Parse(await SellAsync());
+
+        result.GetProperty("apiKeyNote").GetString().Should().Contain("only copy");
+    }
+
+    [Fact]
+    public async Task C5_AnExpiredTokenOnAPaidClaim_CarriesNoProblemExtras_AndNoRetryAfter()
+    {
+        SaveState(ProducerSellUrl.ClaimState.Paid, Preimage);
+        _claim.Responses.Enqueue(new ClaimHttpResponse(401,
+            Problem(401, "invalid_l402_token", "expired", new JsonObject { ["hint"] = "x" }), RetryAfterSeconds: 30));
+
+        var result = Parse(await SellAsync());
+
+        result.GetProperty("error").GetString().Should().Be("invalid_l402_token");
+        result.TryGetProperty("problem", out _).Should().BeFalse();
+        result.TryGetProperty("retryAfterSeconds", out _).Should().BeFalse();
+    }
+
     private sealed class FakeClaimClient : IProducerClaimClient
     {
         private readonly object _gate = new();
@@ -1448,6 +1786,9 @@ public sealed class ProducerSellUrlTests : IDisposable
         public Queue<ClaimHttpResponse> Responses { get; } = new();
         public List<(string Body, string? Authorization)> Posts { get; } = new();
         public int QuoteCalls { get; private set; }
+
+        /// <summary>Runs inside each POST (1-based number) before its answer is returned.</summary>
+        public Action<int>? OnPost { get; set; }
         public Exception? PostThrows { get; set; }
 
         /// <summary>Throw <see cref="PostThrows"/> only on this 1-based POST; 0 means on every POST.</summary>
@@ -1470,6 +1811,7 @@ public sealed class ProducerSellUrlTests : IDisposable
             {
                 Posts.Add((jsonBody, authorization));
                 if (PostThrows != null && (ThrowOnPost == 0 || ThrowOnPost == Posts.Count)) throw PostThrows;
+                OnPost?.Invoke(Posts.Count);
                 return Task.FromResult(Responses.Dequeue());
             }
         }

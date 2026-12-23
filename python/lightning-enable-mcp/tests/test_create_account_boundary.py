@@ -15,6 +15,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from tests.key_file_blocker import block_key_files
+
 from lightning_enable_mcp.config import ApprovalLevel, ApprovalCheckResult
 from lightning_enable_mcp.tools import _api_key_storage as keys
 from lightning_enable_mcp.tools.create_account import create_lightning_enable_account
@@ -23,7 +25,7 @@ from lightning_enable_mcp.tools.create_account import create_lightning_enable_ac
 KEY = "fixture-string-" + "signup-key-7Q2xZ9"
 OTHER_KEY = "fixture-string-" + "other-account-key"
 EMAIL = "agent@example.com"
-MERCHANT = "merch_123"
+MERCHANT = 123  # a JSON number, as the server sends it
 
 
 def _find_shared(name: str) -> Path:
@@ -152,7 +154,7 @@ class TestNeverOverwritesAnotherKey:
 
         result, raw = await signup(tmp_path)
 
-        key_file = tmp_path / CONTRACT["keyFiles"]["account"].replace("{merchantId}", "merch-123")
+        key_file = tmp_path / CONTRACT["keyFiles"]["account"].replace("{merchantId}", str(MERCHANT))
         assert result["success"] is True
         assert result["apiKeyStorage"] == {
             "written": True, "location": "key_file", "path": str(key_file), "active": False,
@@ -208,11 +210,11 @@ class TestNeverOverwritesAnotherKey:
 
 class TestKeyNotSaved:
     async def test_paid_and_created_with_dashboard_recovery_and_never_pay_again(
-        self, tmp_path, caplog, capsys
+        self, tmp_path, caplog, capsys, monkeypatch
     ):
         config = tmp_path / "config.json"
         config.write_text("[1, 2]", encoding="utf-8")
-        (tmp_path / "account-merch-123.key").mkdir()  # the fallback is blocked too
+        block_key_files(monkeypatch)  # the fallback is blocked too
 
         result, raw = await signup(tmp_path)
 

@@ -358,7 +358,7 @@ Some of these are *action* tools: pass `action` (or `source` for `receipts`) to 
 | `receipts` | Free | `source`: `durable` (the append-only receipt log) or `session` (this session's payments) |
 | `wallet_ops` | Free | `action`: `price`, `exchange`, or `send_onchain` (Strike; `send_onchain` also LND). `send_onchain` takes `address`, `amountSats`, `confirmationNonce`, and an optional `intentId` (supply a new one only to pay the same address the same amount again; a repeat is reported as status, never re-sent) |
 | `verify_confirmation_code` | Free | Verify an out-of-band payment confirmation code (verification only — never pays) |
-| `create_lightning_enable_account` | Free | Self-bootstrap signup: pay ~100 sats, get a merchant API key |
+| `create_lightning_enable_account` | Free | Self-bootstrap signup: pay ~100 sats for a merchant API key, saved on the MCP server's machine and never shown in the chat |
 | `l402_producer` | Agentic Commerce | `action`: `sell_url` (no key needed: pays a one-time claim), `configure_receive`, `status`, `create_proxy`, `add_endpoint`, `publish`, `list_challenges`, `create`, `verify` (a payment, or with `proxy_id` ownership of your API), `verification_token` — the whole seller side, including getting listed |
 | `agent_services` | Agentic Commerce | `action`: `discover`, `request`, `settle`, `publish`, `unpublish`, `attest`, `reputation`, `review`, `reviews`, `reviewer_key` (the last three need no API key: see [Signed provider reviews](#signed-provider-reviews)) |
 | `renew_lightning_enable_subscription` | Agentic Commerce | Pay the server-priced L402 invoice that buys or extends 30 days of Agentic Commerce for the configured API key (`maxSats` defaults to 50,000) |
@@ -500,10 +500,13 @@ For an operator with no account who wants to charge for an API they already run:
    `confirmation_nonce` with the same arguments), and redeems the paid token. It returns the
    proxy URL, the manifest URL, paid-through date, renewal endpoint, recovery binding, listing
    status and warnings.
-3. **The API key, once.** The new account's key is returned in that one result and stored in
-   your `config.json` as `lightningEnableApiKey`, or, when another account's key is already
-   configured, in `claim-<proxyId>.key` beside it (owner-only). The result says which. If a
-   replay rotates the key, the new key replaces this claim's old one where it was stored.
+3. **Where the API key goes.** The new account's key is never returned in a tool result. The
+   tool saves it on the MCP server's machine: in your `config.json` as `lightningEnableApiKey`
+   when that slot is free, otherwise in its own owner-only `claim-<proxyId>.key` beside it (a
+   key file that holds a different key is never replaced; the new one gets a random suffix).
+   `apiKeyStorage` in the result says where and whether the server will use it after a
+   restart. If a replay rotates the key, the new key replaces this claim's old one where it was
+   stored. A person who needs the key itself opens that file on the server's machine.
 
 `name` defaults to the target's hostname, and `default_price_sats` (the per-call price buyers
 pay) defaults to the server's. The claim body is written once and sent twice; the payment is
@@ -523,7 +526,10 @@ always safe:
   wallet's payment history and contact support.
 
 Until a claim is redeemed, its state file holds the paid token, which can rotate the account's
-key, so treat it like the key file. A refusal before payment costs nothing.
+key, so treat it like the key file. A refusal before payment costs nothing. Two calls for the
+same claim, even from two MCP server processes sharing one config directory, never run at the
+same time: the second waits up to 10 seconds, then answers `claim_busy` without requesting or
+paying anything.
 
 ### From an API key to a paid endpoint
 

@@ -32,7 +32,7 @@ public class CreateAccountToolTests : IDisposable
     private const string TestKey = "le_live_abc123";
 
     private const string AccountJson =
-        "{\"status\":\"active\",\"merchantId\":\"merch_123\",\"apiKey\":\"le_live_abc123\"," +
+        "{\"status\":\"active\",\"merchantId\":123,\"apiKey\":\"le_live_abc123\"," +
         "\"email\":\"agent@example.com\",\"planTier\":\"individual\",\"subscriptionStatus\":\"trialing\"," +
         "\"trialEndsAt\":\"2026-08-05T00:00:00Z\",\"dashboardUrl\":\"https://api.lightningenable.com/dashboard\"}";
 
@@ -64,7 +64,7 @@ public class CreateAccountToolTests : IDisposable
             paymentHistory: null, configService: configService);
     }
 
-    private static string AccountBody(string apiKey, string merchantId = "merch_123", string planTier = "individual",
+    private static string AccountBody(string apiKey, long merchantId = 123, string planTier = "individual",
         string dashboardUrl = "https://api.lightningenable.com/dashboard") => new JsonObject
     {
         ["status"] = "active",
@@ -267,7 +267,7 @@ public class CreateAccountToolTests : IDisposable
         json.RootElement.GetProperty("success").GetBoolean().Should().BeTrue();
         CredentialBoundary.AssertNoRemovedFields(result);
         result.Should().NotContain(TestKey);
-        json.RootElement.GetProperty("merchantId").GetString().Should().Be("merch_123");
+        json.RootElement.GetProperty("merchantId").GetInt64().Should().Be(123, "the server's number, as sent");
         json.RootElement.GetProperty("planTier").GetString().Should().Be("individual");
         json.RootElement.GetProperty("subscriptionStatus").GetString().Should().Be("trialing");
         json.RootElement.GetProperty("activation").GetProperty("paid").GetBoolean().Should().BeTrue();
@@ -522,7 +522,7 @@ public class CreateAccountToolTests : IDisposable
         var json = JsonDocument.Parse(result).RootElement;
         json.GetProperty("success").GetBoolean().Should().BeTrue(result);
         result.Should().NotContain(TestKey).And.NotContain(otherKey);
-        var keyFile = Path.Combine(Path.GetDirectoryName(ConfigPath)!, "account-merch-123.key");
+        var keyFile = Path.Combine(Path.GetDirectoryName(ConfigPath)!, "account-123.key");
         var storage = json.GetProperty("apiKeyStorage");
         storage.GetProperty("written").GetBoolean().Should().BeTrue();
         storage.GetProperty("location").GetString().Should().Be("key_file");
@@ -580,7 +580,7 @@ public class CreateAccountToolTests : IDisposable
         // Every place the key can go fails: the config is unparseable (never overwritten) and the
         // fallback key file's path is occupied by a directory.
         File.WriteAllText(ConfigPath, "fixture-string-not-json {");
-        Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(ConfigPath)!, "account-merch-123.key"));
+        Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(ConfigPath)!, "account-123.key"));
         SetupSuccessfulFetch();
 
         var result = await CreateAccount(
@@ -603,7 +603,7 @@ public class CreateAccountToolTests : IDisposable
         recovery.GetProperty("instructions").GetString().Should()
             .Contain(TestEmail).And.Contain("Settings").And.Contain("regenerate").And.Contain("do not pay again");
 
-        json.GetProperty("merchantId").GetString().Should().Be("merch_123");
+        json.GetProperty("merchantId").GetInt64().Should().Be(123);
         json.GetProperty("activation").GetProperty("paid").GetBoolean().Should().BeTrue();
         var storage = json.GetProperty("apiKeyStorage");
         storage.GetProperty("written").GetBoolean().Should().BeFalse();
@@ -741,6 +741,59 @@ public class CreateAccountToolTests : IDisposable
         var error = json.RootElement.GetProperty("error").GetString()!;
         error.Should().NotContain("leakedkey", "the API-key-shaped token must be redacted");
         error.Length.Should().BeLessThanOrEqualTo(203, "the server body must be truncated");
+    }
+
+    [Fact]
+    public async Task A6_ANumericMerchantId_NamesTheKeyFile_AndIsReported()
+    {
+        File.WriteAllText(ConfigPath, "{\"lightningEnableApiKey\":\"fixture-string-another-account\"}");
+        SetupSuccessfulFetch(body: AccountBody("fixture-string-new-account-key", merchantId: 42));
+
+        var result = await CreateAccount(
+            email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
+
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("merchantId").GetInt64().Should().Be(42, result);
+        Path.GetFileName(json.GetProperty("apiKeyStorage").GetProperty("path").GetString())
+            .Should().Be("account-42.key", "the merchant id is a JSON number in the real API");
+    }
+
+    [Fact]
+    public async Task B1_ARealShapeKeyInAPaidFailure_IsRedactedBeforeTruncation()
+    {
+        var canary = CredentialBoundary.RealShapeKey(7);
+        // The key straddles the 200-character cut: redacting after truncation would leave a fragment.
+        var leaky = new string('y', 180) + " " + canary + " tail";
+        _l402ClientMock
+            .Setup(c => c.PostFirstPartyAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(L402FetchResult.Failed("https://x/api/signup/l402", leaky, 500, paidAmountSats: 100));
+
+        string result;
+        using (var stderr = new StderrCapture())
+        {
+            result = await CreateAccount(
+                email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
+            stderr.Text.Should().NotContain(canary);
+        }
+
+        result.Should().NotContain(canary).And.NotContain(canary[..12]);
+    }
+
+    [Fact]
+    public async Task B1_SensitiveMembersOfTheAccountBody_NeverReachTheResult()
+    {
+        var body = JsonNode.Parse(AccountBody("fixture-string-new-account-key"))!.AsObject();
+        body["dashboardUrl"] = "https://api.lightningenable.com/dashboard?session=x";
+        body["webhookSecret"] = "fixture-string-webhook-value-0001";
+        body["planTier"] = "individual fixture-string-webhook-value-0001";
+        SetupSuccessfulFetch(body: body.ToJsonString());
+
+        var result = await CreateAccount(
+            email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
+
+        result.Should().NotContain("fixture-string-webhook-value-0001");
+        JsonDocument.Parse(result).RootElement.GetProperty("success").GetBoolean().Should().BeTrue(result);
     }
 
     // ----- Client throws (paid vs unpaid) -----

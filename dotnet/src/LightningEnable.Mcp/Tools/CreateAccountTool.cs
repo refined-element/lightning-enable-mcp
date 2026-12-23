@@ -164,7 +164,10 @@ public static class CreateAccountTool
             {
                 // Scrub any credential-shaped tokens and cap the length — the L402 client's
                 // error can embed the full (untruncated) server response body.
-                var scrubbedError = Scrub(fetch.ErrorMessage ?? "Account activation failed.");
+                // Contract redaction: sensitive members of any server body are redacted, then the
+                // patterns (merchant-key shape included) run, and only then is the text cut.
+                redactor.RegisterSensitive(fetch.Content);
+                var scrubbedError = Scrub(fetch.ErrorMessage ?? "Account activation failed.", 200, redactor);
 
                 // PAID BUT ACTIVATION FAILED — the activation fee left the wallet (or is in
                 // flight) yet no account came back. Mirrors Python's paid-but-retry-failed
@@ -292,11 +295,28 @@ public static class CreateAccountTool
             // config slot when it is empty or already this key, else account-<merchantId>.key
             // beside it. Another account's key is never overwritten.
             redactor.Add(apiKey);
-            var merchantId = FirstPartyPaymentGate.GetString(account, "merchantId");
+            redactor.RegisterSensitive(fetch.Content);
+            // The API sends merchantId as a JSON number; a string is accepted too. The result
+            // carries the server's value as sent; the key file name uses its text.
+            JsonNode? merchantId = null;
+            string? merchantIdText = null;
+            if (account.ValueKind == JsonValueKind.Object && account.TryGetProperty("merchantId", out var idElement))
+            {
+                if (idElement.ValueKind == JsonValueKind.String)
+                {
+                    merchantIdText = idElement.GetString();
+                    merchantId = merchantIdText;
+                }
+                else if (idElement.ValueKind == JsonValueKind.Number)
+                {
+                    merchantIdText = idElement.GetRawText();
+                    merchantId = JsonNode.Parse(merchantIdText);
+                }
+            }
             var accountEmail = FirstPartyPaymentGate.GetString(account, "email") ?? email;
             var dashboardUrl = FirstPartyPaymentGate.GetString(account, "dashboardUrl");
             var environmentKey = CredentialEnvironment.Get(CredentialEnvironment.ApiKey);
-            var keyFile = MerchantKeyStore.AccountKeyFile(configPath, merchantId);
+            var keyFile = MerchantKeyStore.AccountKeyFile(configPath, merchantIdText);
             var plan = MerchantKeyStore.Plan(configPath, keyFile, apiKey, environmentKey);
             var stored = MerchantKeyStore.Store(plan, configPath, keyFile, apiKey, environmentKey);
 
@@ -349,7 +369,7 @@ public static class CreateAccountTool
                             + "exists: do not pay again, and do not call create_lightning_enable_account again for this email.",
                     },
                     ["receipt_written"] = receiptWritten,
-                    ["merchantId"] = merchantId,
+                    ["merchantId"] = merchantId?.DeepClone(),
                     ["email"] = accountEmail,
                     ["activation"] = activation,
                     ["apiKeyStorage"] = MerchantKeyStore.ToJson(stored, includeReplacedRotatedKey: false),
@@ -367,7 +387,7 @@ public static class CreateAccountTool
                 ["success"] = true,
                 // Top level for consistency with every other payment tool's result shape.
                 ["receipt_written"] = receiptWritten,
-                ["merchantId"] = merchantId,
+                ["merchantId"] = merchantId?.DeepClone(),
                 ["email"] = accountEmail,
                 ["planTier"] = FirstPartyPaymentGate.GetString(account, "planTier"),
                 ["subscriptionStatus"] = FirstPartyPaymentGate.GetString(account, "subscriptionStatus"),
@@ -397,7 +417,7 @@ public static class CreateAccountTool
             // moved (the client can throw after settlement) and the receipt did/didn't land —
             // and then the result also carries activation.paid + a do-not-re-run warning.
             return redactor.Redact(FirstPartyPaymentGate.ExceptionResult(
-                $"Error creating Lightning Enable account: {Scrub(ex.Message)}",
+                $"Error creating Lightning Enable account: {Scrub(ex.Message, 200, redactor)}",
                 receiptScope,
                 $"this email ({email}) and the time of this call"));
         }
@@ -422,14 +442,22 @@ public static class CreateAccountTool
     /// Redacts credential-shaped tokens and caps length so a server error body /
     /// exception message can never leak a key into a model-visible error string.
     /// </summary>
-    internal static string Scrub(string? message, int maxLen = 200)
+    internal static string Scrub(string? message, int maxLen = 200) => Scrub(message, maxLen, null);
+
+    /// <summary>
+    /// Redacts the registered literal values (when <paramref name="redactor"/> is given), the
+    /// credential-shaped tokens and anything shaped like a merchant key, THEN caps the length:
+    /// truncating first could cut a key in two and leave a fragment no pattern recognises.
+    /// </summary>
+    internal static string Scrub(string? message, int maxLen, SecretRedactor? redactor)
     {
         if (string.IsNullOrEmpty(message))
             return string.Empty;
 
-        var scrubbed = message;
+        var scrubbed = redactor?.Redact(message) ?? message;
         foreach (var pattern in CredentialPatterns)
             scrubbed = pattern.Replace(scrubbed, "[REDACTED]");
+        scrubbed = CredentialRedaction.ScrubKeys(scrubbed);
 
         if (scrubbed.Length > maxLen)
             scrubbed = scrubbed.Substring(0, maxLen) + "...";

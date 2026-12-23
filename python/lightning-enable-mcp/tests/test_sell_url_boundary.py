@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.key_file_blocker import block_key_files
+
 from lightning_enable_mcp.tools import _api_key_storage as keys
 from lightning_enable_mcp.tools import producer_sell_url as sell
 from tests.test_producer_sell_url import (  # noqa: F401 — `env` is a fixture
@@ -135,9 +137,9 @@ class TestSuccessContract:
         assert storage["active"] is True and storage["host"] == "mcp_server"
         assert KEY not in raw
 
-    async def test_key_not_saved_never_returns_the_key(self, env, caplog, capsys):
+    async def test_key_not_saved_never_returns_the_key(self, env, caplog, capsys, monkeypatch):
         env["config"].write_text("fixture-string-not-json {", encoding="utf-8")
-        (env["dir"] / "claim-claimed-weather-api.key").mkdir()
+        block_key_files(monkeypatch)
         queue_quote_and_challenge(env)
         env["stub"].posts.append((200, claimed_json(api_key=KEY), None))
 

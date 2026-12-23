@@ -12,6 +12,23 @@ internal static class CredentialBoundary
     /// <summary>A synthetic key the pattern scrub would never catch, built at runtime.</summary>
     public static string SyntheticKey(string label) => "fixture-string-" + label + "-" + Guid.NewGuid().ToString("N");
 
+    /// <summary>
+    /// A canary with the real merchant-key shape (base64 of 32 bytes: 43 characters and one '=',
+    /// no prefix), built at runtime from fixed bytes so that its text contains '+' and '/'. The
+    /// <c>le_live_</c> pattern scrub never matches it; only the key pattern and the literal
+    /// redactor can.
+    /// </summary>
+    public static string RealShapeKey(int seed = 1)
+    {
+        for (var s = seed; ; s++)
+        {
+            var bytes = new byte[32];
+            for (var i = 0; i < bytes.Length; i++) bytes[i] = (byte)(0xF8 + i * 29 + s * 13);
+            var text = Convert.ToBase64String(bytes);
+            if (text.Contains('+') && text.Contains('/')) return text;
+        }
+    }
+
     /// <summary>Every property name anywhere in the document, nested objects and arrays included.</summary>
     public static IEnumerable<string> AllPropertyNames(JsonElement element)
     {

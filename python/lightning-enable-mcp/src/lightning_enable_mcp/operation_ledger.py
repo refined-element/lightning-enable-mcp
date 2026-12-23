@@ -31,6 +31,90 @@ OPERATIONS_FILENAME = "operations.jsonl"
 MAX_OPERATIONS_BYTES = 5 * 1024 * 1024  # 5 MB, rotate to ".1"
 
 
+class LedgerWriteError(Exception):
+    """The 'submitted' record could not be appended (``operationLedger.write``): the wallet
+    is NOT asked. Carries the ledger file's path, never a secret."""
+
+    def __init__(self, path: Path, reason: str):
+        self.path = path
+        super().__init__(
+            f"Nothing was paid: the operation ledger ({path}) could not record this payment "
+            f"before the wallet call ({reason}), so the wallet was not asked. Make that file "
+            "writable by the user the MCP server runs as, then try again."
+        )
+
+
+class LedgerReadError(Exception):
+    """The ledger could not be read (``operationLedger.read``), so whether this payment was
+    already submitted cannot be told: the wallet is NOT asked. Carries the ledger file's
+    path, never a secret."""
+
+    def __init__(self, path: Path, reason: str):
+        self.path = path
+        super().__init__(
+            f"Not sent to the wallet (the payment records could not be read): the operation "
+            f"ledger ({path}) could not be read ({reason}). Whether this invoice was already "
+            "submitted cannot be told, so it was not paid. Fix the file's access (another "
+            "program may hold it open) and try again; check the wallet's payment history for "
+            "this invoice first."
+        )
+
+
+#: Error codes of a payment tool refused by the ledger (the .NET port's names).
+LEDGER_WRITE_FAILED = "LEDGER_WRITE_FAILED"
+LEDGER_UNREADABLE = "LEDGER_UNREADABLE"
+
+#: ``ledger_verdict`` answers.
+NO_LEDGER = "no_ledger"
+LEDGER_READ_FAILED = "unreadable"
+SUBMITTED_ON_DISK = "submitted"
+NEVER_SUBMITTED = "never_submitted"
+
+
+def ledger_verdict(ledger: "Optional[OperationLedger]", operation_id: Optional[str]) -> str:
+    """The ledger rule's reading for one operation, from disk (``phases.paying`` and
+    ``operationLedger.read``)."""
+    if not isinstance(ledger, OperationLedger) or not operation_id:
+        return NO_LEDGER
+    try:
+        record = ledger.lookup_durable(operation_id)
+    except LedgerReadError:
+        return LEDGER_READ_FAILED
+    return SUBMITTED_ON_DISK if record is not None else NEVER_SUBMITTED
+
+
+def ledger_unreadable_refusal(error: LedgerReadError) -> dict:
+    """The answer of a payment tool whose ledger could not be read: this call paid nothing
+    and the wallet was not asked; whether an earlier attempt submitted the invoice is not
+    known (``operationLedger.read``)."""
+    return {
+        "success": False,
+        "errorCode": LEDGER_UNREADABLE,
+        "reason": "ledger_unreadable",
+        "error": str(error),
+        "paidThisCall": False,
+        "retryable": True,
+        "ledgerFile": str(error.path),
+        "receipt_written": None,
+    }
+
+
+def ledger_refusal(error: LedgerWriteError) -> dict:
+    """The answer of a payment tool whose 'submitted' append failed: nothing was paid and
+    the wallet was not asked (``operationLedger.write``)."""
+    return {
+        "success": False,
+        "errorCode": LEDGER_WRITE_FAILED,
+        "reason": "ledger_write_failed",
+        "error": str(error),
+        "paid": False,
+        "paidThisCall": False,
+        "retryable": True,
+        "ledgerFile": str(error.path),
+        "receipt_written": None,
+    }
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
@@ -114,6 +198,23 @@ class OperationLedger:
         self._ensure_loaded()
         return self._index.get(operation_id)  # type: ignore[union-attr]
 
+    def lookup_durable(self, operation_id: str) -> Optional[OperationRecord]:
+        """The operation's record from this process (a submission whose durable append
+        failed is still known here) or from a fresh read of the ledger files, or None when
+        neither has one. Raises :class:`LedgerReadError` when a file that exists cannot be
+        read, or a complete line naming this operation cannot be decoded into a record
+        (``operationLedger.read``)."""
+        if not operation_id:
+            return None
+        if self._index is not None and operation_id in self._index:
+            return self._index[operation_id]
+        try:
+            fresh = self._read_files(strict=True, operation_id=operation_id)
+        except Exception as e:  # noqa: BLE001 — unreadable: nothing is proven
+            logger.warning("Operation ledger could not be read: %s", type(e).__name__)
+            raise LedgerReadError(self._path, type(e).__name__) from None
+        return fresh.get(operation_id)
+
     def never_submitted_on_disk(self, operation_id: str) -> bool:
         """True only when it is PROVEN that this operation was never submitted: no record in
         this process (a submission whose durable append failed is still known here) AND none
@@ -123,24 +224,25 @@ class OperationLedger:
         invoice's own expiry."""
         if not operation_id:
             return False
-        if self._index is not None and operation_id in self._index:
-            return False
         try:
-            fresh = self._read_files(strict=True)
-        except Exception as e:  # noqa: BLE001 — unreadable: nothing is proven
-            logger.warning("Operation ledger could not be read: %s", type(e).__name__)
+            return self.lookup_durable(operation_id) is None
+        except LedgerReadError:
             return False
-        return operation_id not in fresh
 
     def record_submitted(
         self, operation_id: str, amount_sats: int, provider: str, kind: Optional[str] = None
     ) -> None:
         """Record submission BEFORE the wallet call, so a crash right after submission
         still leaves a durable record that blocks a blind re-pay on restart. A fresh
-        submission starts with no provider ids (a prior FAILED attempt's ids are dropped)."""
+        submission starts with no provider ids (a prior FAILED attempt's ids are dropped).
+
+        ``operationLedger.write``: fails closed. When the record cannot be appended this
+        raises :class:`LedgerWriteError` and the in-process index is left as it was, so the
+        caller does not ask the wallet and a later attempt is not refused as a duplicate."""
         self._write(
             OperationRecord(operation_id, OperationState.SUBMITTED, amount_sats, None,
-                            kind=kind, provider=provider)
+                            kind=kind, provider=provider),
+            required=True,
         )
 
     def record_outcome(
@@ -172,12 +274,13 @@ class OperationLedger:
 
     # ---- internals ----
 
-    def _write(self, record: OperationRecord) -> None:
+    def _write(self, record: OperationRecord, required: bool = False) -> None:
         if not record.operation_id:
             return
         self._ensure_loaded()
+        previous = self._index.get(record.operation_id)  # type: ignore[union-attr]
         # Update the in-memory index first so idempotency holds for THIS process even if
-        # the durable write below fails.
+        # an outcome's durable write below fails (a required write puts it back).
         self._index[record.operation_id] = record  # type: ignore[index]
 
         line = {
@@ -203,6 +306,13 @@ class OperationLedger:
         try:
             self._append(json.dumps(line))
         except Exception as e:
+            if required:
+                if previous is None:
+                    self._index.pop(record.operation_id, None)  # type: ignore[union-attr]
+                else:
+                    self._index[record.operation_id] = previous  # type: ignore[index]
+                logger.warning("Operation ledger could not be written: %s", type(e).__name__)
+                raise LedgerWriteError(self._path, type(e).__name__) from None
             logger.warning("Failed to write operation ledger: %s", e)
 
     def _ensure_loaded(self) -> None:
@@ -210,45 +320,69 @@ class OperationLedger:
             return
         self._index = self._read_files(strict=False)
 
-    def _read_files(self, strict: bool) -> dict:
+    def _read_files(self, strict: bool, operation_id: Optional[str] = None) -> dict:
         """Every record in the ledger files, last line winning. ``strict`` raises when a file
-        that exists cannot be read (instead of logging and skipping it)."""
+        that exists cannot be read (instead of logging and skipping it), and when a COMPLETE
+        line (one ending in a newline) cannot be decoded into a record and names
+        ``operation_id`` (every such line when no id is given). A complete line naming another
+        operation is skipped, and so is a torn last line (no newline after it): the
+        'submitted' line is flushed before the wallet is called, so a torn line means the
+        wallet was never asked."""
+        needle = operation_id.encode("utf-8") if operation_id else None
         index: dict = {}
         # Read the rotated ".1" backup first (older) then the live file (newer).
         for p in (self._path.with_name(self._path.name + ".1"), self._path):
             try:
-                if not p.exists():
+                # ``operationLedger.read``: only a file that does not exist is empty. Python's
+                # open() on Windows shares read+write, so another process's append handle
+                # does not block this read.
+                try:
+                    with open(p, "rb") as f:
+                        data = f.read()
+                except (FileNotFoundError, NotADirectoryError):
                     continue
-                with open(p, "r", encoding="utf-8") as f:
-                    for raw in f:
-                        line = raw.strip()
-                        if not line:
-                            continue
-                        try:
-                            obj = json.loads(line)
-                        except Exception:
-                            continue  # skip a torn/partial line
-                        if not isinstance(obj, dict):
-                            continue
-                        op_id = obj.get("operationId")
-                        state_str = obj.get("state")
-                        if not op_id or state_str is None:
-                            continue
-                        state = parse_state(state_str)
-                        if state is None:
-                            continue
-                        # Last line wins — append-only file is in chronological order.
-                        index[op_id] = OperationRecord(
-                            op_id,
-                            state,
-                            int(obj.get("amountSats", 0) or 0),
-                            obj.get("paymentHash"),
-                            kind=obj.get("kind"),
-                            provider=obj.get("provider"),
-                            payment_id=obj.get("paymentId"),
-                            quote_id=obj.get("quoteId"),
-                            tx_id=obj.get("txId"),
-                        )
+                segments = data.split(b"\n")
+                # The segment after the last newline is torn unless empty.
+                lines = [(raw.strip(), i < len(segments) - 1) for i, raw in enumerate(segments)]
+                for raw, complete in lines:
+                    if not raw:
+                        continue
+
+                    def undecodable() -> None:
+                        if strict and complete and (needle is None or needle in raw):
+                            raise ValueError("undecodable ledger line naming the operation")
+
+                    try:
+                        obj = json.loads(raw.decode("utf-8"))
+                    except Exception:
+                        undecodable()
+                        continue  # a torn last line, or another operation's line
+                    if not isinstance(obj, dict):
+                        undecodable()
+                        continue
+                    op_id = obj.get("operationId")
+                    state_str = obj.get("state")
+                    state = parse_state(state_str) if isinstance(state_str, str) else None
+                    if not op_id or not isinstance(op_id, str) or state is None:
+                        undecodable()
+                        continue
+                    try:
+                        amount = int(obj.get("amountSats", 0) or 0)
+                    except (TypeError, ValueError):
+                        undecodable()
+                        continue
+                    # Last line wins — append-only file is in chronological order.
+                    index[op_id] = OperationRecord(
+                        op_id,
+                        state,
+                        amount,
+                        obj.get("paymentHash"),
+                        kind=obj.get("kind"),
+                        provider=obj.get("provider"),
+                        payment_id=obj.get("paymentId"),
+                        quote_id=obj.get("quoteId"),
+                        tx_id=obj.get("txId"),
+                    )
             except Exception as e:  # pragma: no cover - defensive
                 if strict:
                     raise

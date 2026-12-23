@@ -93,6 +93,9 @@ public partial class CreateAccountToolTests
         // Round 6.
         "paid_save_failed_then_5xx", "already_activated_key_gone", "merchant_exists_with_key_on_disk",
         "paid_retry_5xx_token_expired", "paying_state_storage_refused",
+        // Round 7 (smoke 6): one fixed payment_state_unknown detail per verdict, and payment_refused.
+        "paying_lookup_unclear", "paying_ledger_records_submission", "paying_ledger_unreadable",
+        "paying_invoice_expired", "paying_ledger_write_refused", "paying_budget_refused",
     }.Select(n => new object[] { n });
 
     [Theory]
@@ -251,6 +254,58 @@ public partial class CreateAccountToolTests
                 _signup.EnqueueThrow(new HttpRequestException("fixture-string connection refused"));
                 raw = await RefSignup();
                 J(raw).GetProperty("paid").GetBoolean().Should().BeFalse(raw);
+                break;
+            case "paying_lookup_unclear":
+                SaveRefState(SignupState.Paying); SetupPay();
+                _l402ClientMock.Setup(c => c.LookupOutgoingPaymentAsync(RefHash, It.IsAny<CancellationToken>()))
+                    .ReturnsAsync(PaymentLookupResult.Unknown);
+                raw = await RefSignup();
+                J(raw).GetProperty("detail").GetString().Should().Be(CreateAccountTool.WalletLookupUnclear, raw);
+                PayCount.Should().Be(0);
+                break;
+            case "paying_ledger_records_submission":
+                File.WriteAllText(LedgerPath, "{\"type\":\"operation\",\"operationId\":\""
+                    + IdempotentWalletService.DeriveOperationId(SignupInvoice)
+                    + "\",\"state\":\"submitted\",\"amountSats\":100,\"timestamp\":\"2026-12-22T04:05:00.000Z\"}\n");
+                _realLedger = new OperationLedger(LedgerPath);
+                SaveRefState(SignupState.Paying); SetupPay();
+                raw = await RefSignup();
+                J(raw).GetProperty("detail").GetString().Should().Be(CreateAccountTool.LedgerRecordsSubmission, raw);
+                PayCount.Should().Be(0);
+                break;
+            case "paying_ledger_unreadable":
+                File.WriteAllText(LedgerPath, "");
+                _realLedger = new OperationLedger(LedgerPath);
+                SaveRefState(SignupState.Paying); SetupPay();
+                using (new FileStream(LedgerPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                    raw = await RefSignup();
+                J(raw).GetProperty("detail").GetString().Should().Be(CreateAccountTool.LedgerUnreadable, raw);
+                PayCount.Should().Be(0);
+                break;
+            case "paying_invoice_expired":
+                _realLedger = new OperationLedger(LedgerPath);
+                _now = new DateTimeOffset(2026, 12, 22, 5, 30, 0, TimeSpan.Zero); // past the saved invoice's expiry
+                SaveRefState(SignupState.Paying); SetupPay();
+                raw = await RefSignup();
+                J(raw).GetProperty("detail").GetString().Should().Be(CreateAccountTool.SavedInvoiceExpired, raw);
+                PayCount.Should().Be(0);
+                break;
+            case "paying_ledger_write_refused":
+                _realLedger = new OperationLedger(LedgerPath);
+                SaveRefState(SignupState.Paying);
+                ThrowOnPay(new InvalidOperationException("Payment failed: " + IdempotentWalletService.LedgerWriteRefusalPrefix
+                    + "The operation ledger " + LedgerPath + " could not be written (IOException)."));
+                raw = await RefSignup();
+                J(raw).GetProperty("error").GetString().Should().Be("payment_refused", raw);
+                J(raw).GetProperty("retryable").GetBoolean().Should().BeTrue(raw);
+                break;
+            case "paying_budget_refused":
+                _realLedger = new OperationLedger(LedgerPath);
+                SaveRefState(SignupState.Paying);
+                ThrowOnPay(new InvalidOperationException("Budget check failed: fixture-string session limit"));
+                raw = await RefSignup();
+                J(raw).GetProperty("error").GetString().Should().Be("payment_refused", raw);
+                PayCount.Should().Be(1);
                 break;
             case "paying_state_storage_refused":
                 _realLedger = new OperationLedger(LedgerPath); // never saw the invoice: the preflight decides

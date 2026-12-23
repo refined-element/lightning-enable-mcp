@@ -240,16 +240,11 @@ def _derive_expiry(macaroon: str, saved_at: datetime) -> datetime:
 def _parse_saved_at(value: Any) -> "datetime | None":
     if not isinstance(value, str) or not value.strip():
         return None
-    text = value.strip()
-    if text.endswith(("Z", "z")):
-        text = text[:-1] + "+00:00"
-    # .NET writes up to 7 fractional digits; fromisoformat takes at most 6 on 3.10.
-    text = re.sub(r"(\.\d{6})\d+", r"\1", text)
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    from ..credential_store import parse_timestamp
+
+    # Any fractional length (.NET writes 7), the same on every supported Python; a value
+    # without an offset is read as UTC, as before.
+    return parse_timestamp(value.strip(), naive_utc=True)
 
 
 def _load_pending(api_key: str, renew_url: str) -> "tuple[str, Any]":

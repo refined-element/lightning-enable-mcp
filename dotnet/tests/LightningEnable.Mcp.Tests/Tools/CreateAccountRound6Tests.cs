@@ -104,24 +104,8 @@ public partial class CreateAccountToolTests
         SignupFile()["phase"]!.GetValue<string>().Should().Be("paying");
     }
 
-    [Fact]
-    public async Task R6_C1_FailedLedgerAppend_InThisProcess_StillCountsAsSubmitted()
-    {
-        // The ledger path is a directory: every append fails; the in-process record stays.
-        var blocked = Path.Combine(Path.GetDirectoryName(ConfigPath)!, "ledger-is-a-directory");
-        Directory.CreateDirectory(blocked);
-        var ledger = new OperationLedger(blocked);
-        ledger.RecordSubmitted(SignupOperationId, 100, "nwc");
-        _realLedger = ledger;
-        SaveSignupState(SignupState.Paying);
-        SetupPay();
-
-        var raw = await Signup();
-
-        J(raw).GetProperty("error").GetString().Should().Be("payment_state_unknown", raw);
-        PayCount.Should().Be(0);
-        _signup.Posts.Should().BeEmpty();
-    }
+    // R6_C1_FailedLedgerAppend_...: replaced in round 7 (CreateAccountRound7Tests): a failed
+    // 'submitted' append is now thrown, so the wallet is never asked (contract operationLedger.write).
 
     [Fact]
     public async Task R6_C1_Paying_LedgerFileWithoutTheInvoice_Unexpired_PaysThatSameInvoiceOnce()
@@ -865,7 +849,7 @@ public partial class CreateAccountToolTests
         recovery.GetProperty("method").GetString().Should().Be("support");
         var instructions = recovery.GetProperty("instructions").GetString()!;
         instructions.Should().Contain("payment history").And.Contain("support@lightningenable.com")
-            .And.Contain("never pays again");
+            .And.Contain("never requests or pays a new invoice");
         raw.Should().NotContain("retries with the saved payment").And.NotContain("pays nothing");
     }
 
@@ -890,8 +874,9 @@ public partial class CreateAccountToolTests
         PayCount.Should().Be(0);
         var message = json.GetProperty("message").GetString()!;
         message.Should().Contain("asks the wallet").And.Contain("ledger")
-            .And.Contain("never pays this signup a second time")
-            .And.Contain("finishes only if the payment can be confirmed");
+            .And.Contain("never requests or pays a new invoice for this signup")
+            .And.Contain("finishes the signup only if the payment can be confirmed")
+            .And.Contain("a settled invoice cannot be paid twice");
         message.Should().NotContain("Nothing was paid or requested");
         json.TryGetProperty("recovery", out var recovery).Should().BeFalse("the member shape is unchanged: " + recovery);
         raw.Should().NotContain("pays nothing").And.NotContain("saved payment");

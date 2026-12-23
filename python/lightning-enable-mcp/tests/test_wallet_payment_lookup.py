@@ -21,11 +21,22 @@ PREIMAGE = "ab" * 32
 HASH = hashlib.sha256(bytes.fromhex(PREIMAGE)).hexdigest()
 
 
+PADDED = base64.urlsafe_b64encode(bytes.fromhex(HASH)).decode()  # 44 chars, ends with "="
+
+
 def wallet_with(handler) -> tuple[LndWallet, list[httpx.Request]]:
+    """A node that, like the contract's ``lndLookup``, only understands the PADDED base64url
+    form (percent-encoded padding accepted): any other form is a 400, so a test that passes
+    proves the form."""
+    from urllib.parse import unquote
+
     seen: list[httpx.Request] = []
 
     def record(request: httpx.Request) -> httpx.Response:
         seen.append(request)
+        segment = unquote(request.url.raw_path.decode().split("?")[0].rsplit("/", 1)[-1])
+        if request.url.path.startswith("/v2/router/track/") and segment != PADDED:
+            return httpx.Response(400, json={"code": 3, "message": "invalid hash"})
         return handler(request)
 
     wallet = LndWallet(rest_host="lnd.fixture.test:8080", macaroon_hex="00")
@@ -77,6 +88,49 @@ class TestLndLookup:
         wallet, _ = wallet_with(lambda r: httpx.Response(200, text=text))
         assert (await wallet.lookup_payment(HASH)).status == PaymentLookup.NOT_FOUND
 
+    def test_the_fixture_node_refuses_the_unpadded_form(self):
+        assert len(PADDED) == 44 and PADDED.endswith("=")
+
+    async def test_the_hash_is_sent_padded(self):
+        wallet, seen = wallet_with(lambda r: frame(status="FAILED", payment_hash=HASH))
+        assert (await wallet.lookup_payment(HASH)).status == PaymentLookup.FAILED
+        from urllib.parse import unquote
+
+        assert unquote(seen[0].url.raw_path.decode().split("?")[0]).endswith("/" + PADDED)
+
+    async def test_a_grpc_not_found_for_the_route_is_unsupported(self):
+        """``lndLookup``: NOT_FOUND only when the message says the payment isn't initiated;
+        a route-level 404 / NOT_FOUND (no routerrpc) is unsupported."""
+        body = {"code": 5, "message": "Not Found", "details": []}
+        wallet, _ = wallet_with(lambda r: httpx.Response(404, json=body))
+        assert (await wallet.lookup_payment(HASH)).status == PaymentLookup.UNSUPPORTED
+
+    async def test_a_not_found_frame_without_the_message_is_unsupported(self):
+        text = json.dumps({"error": {"code": 5, "message": "method not found"}}) + "\n"
+        wallet, _ = wallet_with(lambda r: httpx.Response(200, text=text))
+        assert (await wallet.lookup_payment(HASH)).status == PaymentLookup.UNSUPPORTED
+
+    async def test_a_400_is_unknown(self):
+        wallet, _ = wallet_with(lambda r: httpx.Response(400, json={"code": 3, "message": "x"}))
+        assert (await wallet.lookup_payment(HASH)).status == PaymentLookup.UNKNOWN
+
+    async def test_connecting_counts_inside_the_bound(self, monkeypatch):
+        import asyncio
+        import time
+
+        import lightning_enable_mcp.lnd_wallet as lnd
+
+        monkeypatch.setattr(lnd, "PAYMENT_LOOKUP_TIMEOUT_SECONDS", 0.2)
+        wallet = LndWallet(rest_host="lnd.fixture.test:8080", macaroon_hex="00")
+
+        async def slow_connect():
+            await asyncio.sleep(5)
+
+        monkeypatch.setattr(wallet, "connect", slow_connect)
+        started = time.monotonic()
+        assert (await wallet.lookup_payment(HASH)).status == PaymentLookup.UNKNOWN
+        assert time.monotonic() - started < 2
+
     async def test_a_route_that_is_absent_is_unsupported(self):
         # An old node without routerrpc cannot answer: the ledger rule decides, as for a
         # wallet with no lookup at all (the .NET port answers the same).
@@ -88,7 +142,7 @@ class TestLndLookup:
         wallet, _ = wallet_with(lambda r: httpx.Response(404, json=body))
         assert (await wallet.lookup_payment(HASH)).status == PaymentLookup.NOT_FOUND
 
-    @pytest.mark.parametrize("code", [401, 500, 503])
+    @pytest.mark.parametrize("code", [400, 401, 500, 503])
     async def test_other_errors_are_unknown(self, code):
         wallet, _ = wallet_with(lambda r: httpx.Response(code, json={"message": "fixture"}))
         assert (await wallet.lookup_payment(HASH)).status == PaymentLookup.UNKNOWN

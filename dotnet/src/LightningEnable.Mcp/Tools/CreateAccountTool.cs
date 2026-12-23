@@ -171,7 +171,7 @@ public static class CreateAccountTool
                 return Finish(redactor, PaidRetryable(saved, ctx, "signup_failed", 0, null,
                     $"create_lightning_enable_account stopped after the activation fee was paid: {safe}"));
             if (ctx != null && saved?.Phase == SignupState.Paying)
-                return Finish(redactor, Unknown(saved, ctx, safe));
+                return Finish(redactor, Unknown(saved, ctx, StoppedAtPaymentStep));
             if (ctx != null && saved?.Phase == SignupState.Done)
                 return Finish(redactor, AlreadyActivated(saved, ctx));
             // receipt_written: null = nothing was paid; true/false = a payment was observed.
@@ -223,10 +223,10 @@ public static class CreateAccountTool
                     // Never deleted, replaced, expired or stepped back, and never a new invoice. Only a
                     // ledger read from disk that never saw the saved invoice, with that invoice
                     // unexpired, lets this call pay THAT SAME invoice (the state stays paying).
-                    if (ctx.Ledger != null && !ProducerSellUrl.LedgerKnows(ctx.Ledger, saved.Invoice)
-                                           && !saved.InvoiceExpired(ctx.Options.UtcNow()))
+                    var ledgerSays = ReadLedger(ctx.Ledger, saved.Invoice);
+                    if (ledgerSays == LedgerVerdict.NeverSubmitted && !saved.InvoiceExpired(ctx.Options.UtcNow()))
                         return await GateThenPayAsync(saved, ctx, ct);
-                    return Unknown(saved, ctx, null);
+                    return Unknown(saved, ctx, LedgerDetail(ledgerSays));
                 default:
                     if (!saved.IsExpired(ctx.Options.UtcNow()))
                         return await GateThenPayAsync(saved, ctx, ct);
@@ -359,10 +359,17 @@ public static class CreateAccountTool
         if (Preflight(ctx, paying: state.Phase == SignupState.Paying) is { } refusal)
             return refusal;
         if (await Gate(ctx, ct) is { } blocked)
+        {
+            // Contract phases.paying: a resumed paying state refused by the budget before the wallet
+            // is asked answers payment_refused (paid false, retryable true, same saved invoice next time).
+            if (state.Phase == SignupState.Paying && blocked.ContainsKey("budget"))
+                return PaymentRefused(GetString(blocked["error"]) ?? "Denied by budget policy.", ctx,
+                    budget: blocked["budget"]?.DeepClone());
             return blocked;
+        }
         // An approval can take long: a paying state whose invoice expired meanwhile pays nothing.
         if (state.Phase == SignupState.Paying && state.InvoiceExpired(ctx.Options.UtcNow()))
-            return Unknown(state, ctx, null);
+            return Unknown(state, ctx, SavedInvoiceExpired);
         return await PayAsync(state, ctx, ct);
     }
 
@@ -433,25 +440,11 @@ public static class CreateAccountTool
                 return PaymentUnproven(state, ctx, detail);
             // Anything not provably refused before the wallet is ambiguous: keep 'paying'.
             if (!IsKnownPreWalletRefusal(ex) || ProducerSellUrl.LedgerKnows(ctx.Ledger, state.Invoice))
-                return Unknown(state, ctx, detail);
+                return Unknown(state, ctx, AfterPayDetail(ex.Message, IsKnownPreWalletRefusal(ex)));
 
             // Refused before the wallet was asked. The state stays paying (contract phases.paying):
             // the next call pays this same invoice once the ledger shows it was never submitted.
-            return new JsonObject
-            {
-                ["success"] = false,
-                ["error"] = "payment_refused",
-                ["stage"] = "payment",
-                ["message"] = detail,
-                ["statusCode"] = 402,
-                ["paid"] = false,
-                ["paidThisCall"] = false,
-                ["activation"] = new JsonObject { ["paid"] = false, ["amountSats"] = 0 },
-                ["hint"] = "The L402 activation challenge could not be completed and no payment was made. Check wallet "
-                           + "balance and configuration, then call create_lightning_enable_account again with the same "
-                           + "email: it pays the same saved invoice while it is valid and never requests a new one. If "
-                           + "that invoice expires first, the tool does not start over on its own.",
-            };
+            return PaymentRefused(detail, ctx, ledgerWriteFailed: IsLedgerWriteRefusal(ex.Message));
         }
 
         var prefix = state.Macaroon + ":";
@@ -474,9 +467,74 @@ public static class CreateAccountTool
         return await RedeemAsync(state, ctx, resumed: false, ct);
     }
 
+    // ── payment_state_unknown `detail`: one fixed sentence per verdict (smoke 6 ruling), never text
+    // the wallet or an exception supplied. Shared with sell_url and copied by the Python server. ──
+
+    /// <summary>The wallet lookup answered neither settled nor failed.</summary>
     internal const string WalletLookupUnclear =
         "The wallet was asked about this payment hash and reported it as neither settled nor failed (it may still be "
         + "in flight).";
+
+    /// <summary>This call asked the wallet to pay and got no clear outcome.</summary>
+    internal const string WalletOutcomeUnclear =
+        "The wallet was asked to pay the saved invoice and did not report a clear outcome (the payment may have been "
+        + "made or may still be in flight).";
+
+    /// <summary>The ledger, read from disk, records the saved invoice as submitted.</summary>
+    internal const string LedgerRecordsSubmission =
+        "The operation ledger records that the saved invoice was submitted to the wallet.";
+
+    /// <summary>The ledger could not be read (contract operationLedger.read).</summary>
+    internal const string LedgerUnreadable =
+        "The operation ledger could not be read, so whether the saved invoice was submitted to the wallet is unknown.";
+
+    /// <summary>No ledger is available to this call.</summary>
+    internal const string NoLedger =
+        "No operation ledger is available to show that the saved invoice never reached the wallet.";
+
+    /// <summary>The ledger shows no submission, but the saved invoice has expired.</summary>
+    internal const string SavedInvoiceExpired =
+        "The saved invoice has expired, and no new invoice is requested while a payment may be in flight.";
+
+    /// <summary>Something escaped after the state reached the payment step.</summary>
+    internal const string StoppedAtPaymentStep =
+        "The call stopped unexpectedly after the state reached the payment step.";
+
+    /// <summary>
+    /// The fixed detail after this call's pay attempt did not succeed and was not provably refused
+    /// before the wallet: an unreadable ledger, a ledger that records the invoice, or the wallet.
+    /// </summary>
+    internal static string AfterPayDetail(string? error, bool knownPreWalletRefusal) =>
+        error != null && error.Contains(IdempotentWalletService.LedgerUnreadableRefusalPrefix, StringComparison.Ordinal)
+            ? LedgerUnreadable
+            : knownPreWalletRefusal ? LedgerRecordsSubmission : WalletOutcomeUnclear;
+
+    internal enum LedgerVerdict { NoLedger, Unreadable, Submitted, NeverSubmitted }
+
+    /// <summary>The ledger rule's reading, from disk (contract phases.paying and operationLedger.read).</summary>
+    internal static LedgerVerdict ReadLedger(IOperationLedger? ledger, string? invoice)
+    {
+        if (ledger == null || string.IsNullOrEmpty(invoice)) return LedgerVerdict.NoLedger;
+        try
+        {
+            return ledger.LookupDurable(IdempotentWalletService.DeriveOperationId(invoice)) != null
+                ? LedgerVerdict.Submitted
+                : LedgerVerdict.NeverSubmitted;
+        }
+        catch (OperationLedgerUnreadableException)
+        {
+            return LedgerVerdict.Unreadable;
+        }
+    }
+
+    /// <summary>The fixed detail for a ledger reading that does not allow paying.</summary>
+    internal static string LedgerDetail(LedgerVerdict verdict) => verdict switch
+    {
+        LedgerVerdict.NoLedger => NoLedger,
+        LedgerVerdict.Unreadable => LedgerUnreadable,
+        LedgerVerdict.Submitted => LedgerRecordsSubmission,
+        _ => SavedInvoiceExpired,
+    };
 
     /// <summary>
     /// Contract phases.paying: the wallet reports the saved payment settled, with a preimage that
@@ -499,19 +557,65 @@ public static class CreateAccountTool
         }
         if (ctx.SignupClient == null)
             return NoSignupClient(paid: true);
+        // Contract phases.paying ORDER (3) + resultParity.paidStateStorage: about to redeem, so the
+        // directory must be writable (durability is not required).
+        if (PaidStateNotWritable(state, ctx) is { } notWritable)
+            return notWritable;
         return await RedeemAsync(state, ctx, resumed: true, ct);
     }
 
     /// <summary>
+    /// Refused before the wallet was asked (contract phases.paying and operationLedger.write):
+    /// paid false, retryable true, and the next call pays the SAME saved invoice while it is valid.
+    /// A ledger-write refusal names the ledger file.
+    /// </summary>
+    private static JsonObject PaymentRefused(string message, Ctx ctx, bool ledgerWriteFailed = false,
+        JsonNode? budget = null)
+    {
+        var result = new JsonObject
+        {
+            ["success"] = false,
+            ["error"] = "payment_refused",
+            ["stage"] = "payment",
+            ["message"] = message,
+            ["statusCode"] = 402,
+            ["paid"] = false,
+            ["paidThisCall"] = false,
+            ["retryable"] = true,
+            ["activation"] = new JsonObject { ["paid"] = false, ["amountSats"] = 0 },
+        };
+        if (ledgerWriteFailed && (ctx.Ledger as OperationLedger)?.Path is { } ledgerFile)
+            result["ledgerFile"] = Path.GetFullPath(ledgerFile);
+        if (budget != null) result["budget"] = budget;
+        result["hint"] = (ledgerWriteFailed
+                             ? "The record that guards against a double payment could not be saved, so the wallet was "
+                               + "not asked and nothing was paid. Fix that file's permissions (or free disk space) on the "
+                               + "machine running the MCP server, then call "
+                             : "The L402 activation challenge could not be completed and no payment was made. Check "
+                               + "wallet balance, budget and configuration, then call ")
+                         + "create_lightning_enable_account again with the same email: it pays the same saved invoice "
+                         + "while it is valid and never requests a new one. If that invoice expires first, the tool does "
+                         + "not start over on its own.";
+        return result;
+    }
+
+    /// <summary>The idempotent wallet refused because the 'submitted' record could not be written.</summary>
+    internal static bool IsLedgerWriteRefusal(string? error) =>
+        error != null && error.Contains(IdempotentWalletService.LedgerWriteRefusalPrefix, StringComparison.Ordinal);
+
+    /// <summary>
     /// The pay errors <see cref="IL402HttpClient.PayChallengeAsync"/> raises only BEFORE the
-    /// wallet is asked: no wallet, an amountless or invalid invoice, the maxSats ceiling, and the
-    /// budget reservation. Everything else may have reached the wallet.
+    /// wallet is asked: no wallet, an amountless or invalid invoice, the maxSats ceiling, the
+    /// budget reservation, and the idempotent wallet's ledger-write refusal (contract
+    /// operationLedger.write). Everything else may have reached the wallet, including an
+    /// unreadable ledger (operationLedger.read: unknown, never "never submitted").
     /// </summary>
     private static bool IsKnownPreWalletRefusal(Exception ex)
     {
         if (ex is not InvalidOperationException) return false;
         var error = ex.Message;
-        return error.StartsWith("NWC wallet not configured", StringComparison.Ordinal)
+        return error.StartsWith("Payment failed: " + IdempotentWalletService.LedgerWriteRefusalPrefix, StringComparison.Ordinal)
+               || error.StartsWith("NWC wallet not configured", StringComparison.Ordinal)
                || error.StartsWith("Invoice has no amount", StringComparison.Ordinal)
                || error.StartsWith("Budget check failed:", StringComparison.Ordinal)
                || (error.StartsWith("Invoice amount ", StringComparison.Ordinal)
@@ -535,8 +639,10 @@ public static class CreateAccountTool
     private static JsonObject WithProofNotSaved(JsonObject result, SignupState state, Ctx ctx)
     {
         var note = $"The wallet's proof of payment could not be saved to the signup state file ({ctx.ProofNotSaved}), "
-                   + "so this call sent the paid token from memory. A later call cannot resume this signup from the "
-                   + "file: it answers payment_state_unknown and pays nothing.";
+                   + "so this call sent the paid token from memory. A later call finds this signup at the payment step: "
+                   + "it finishes only if the wallet can confirm the payment (an LND node can), and otherwise answers "
+                   + "payment_state_unknown. It does not submit the saved invoice again while the operation ledger "
+                   + "holds this payment's record, and a settled invoice cannot be paid twice.";
         if (result["retryable"] is JsonValue r && r.TryGetValue<bool>(out var retryable) && retryable)
         {
             var unknown = new JsonObject
@@ -911,9 +1017,10 @@ public static class CreateAccountTool
         " The activation is already paid: do not pay again, and do not start the signup over for this email.";
 
     private static string DoNotPayAgain(Ctx ctx) =>
-        $"Do NOT pay again. Calling create_lightning_enable_account again for {ctx.Email} answers from the saved signup "
-        + "and never pays it twice; if the payment cannot be confirmed, contact support@lightningenable.com with the "
-        + "payment hash in recovery.paymentHash.";
+        $"Do NOT pay again. Calling create_lightning_enable_account again for {ctx.Email} answers from the saved signup. "
+        + CredentialPreflight.PayingRule("It", "signup")
+        + " If the payment cannot be confirmed, contact support@lightningenable.com with the payment hash in "
+        + "recovery.paymentHash.";
 
     private static string Dashboard() => $"{FirstPartyOrigin.ResolveApiBaseUrl()}/dashboard";
 
@@ -955,8 +1062,9 @@ public static class CreateAccountTool
               + "with the same email promptly (see retryDeadlineNote); the tool skips the payment and retries with the "
               + "paid token. If it keeps failing, contact support@lightningenable.com with the payment hash only."
             : "No proof of payment was saved, and the wallet may have paid. Do not pay again; calling "
-              + "create_lightning_enable_account again with the same email answers from the saved file and never pays "
-              + "this signup again. Check the wallet's payment history for the payment hash, then contact "
+              + "create_lightning_enable_account again with the same email answers from the saved file. "
+              + CredentialPreflight.PayingRule("It", "signup")
+              + " Check the wallet's payment history for the payment hash, then contact "
               + "support@lightningenable.com with the payment hash only. Keep the saved signup state: do not open, "
               + "edit or share it.",
     };
@@ -985,9 +1093,9 @@ public static class CreateAccountTool
         ["instructions"] = $"Check the wallet's payment history for the payment hash {state.PaymentHash}, then write to "
                            + "support@lightningenable.com with it and this email (never the saved state file's "
                            + "contents). Do not pay again. Calling create_lightning_enable_account again with the same "
-                           + "email never pays again: it answers from the saved signup, and finishes the signup only if "
-                           + "the wallet can confirm the payment (an LND node reporting it settled). Keep the saved "
-                           + "signup state.",
+                           + "email answers from the saved signup and asks the wallet about the payment (an LND node can "
+                           + "report it settled). " + CredentialPreflight.PayingRule("It", "signup")
+                           + " Keep the saved signup state.",
     };
 
     private static JsonObject SupportRecovery(SignupState state, string never) => new()
@@ -1007,7 +1115,8 @@ public static class CreateAccountTool
         ["message"] = "Another create_lightning_enable_account call for this email is still running (in this or another "
                       + "MCP server process on this machine), so this call did nothing: it requested and paid nothing. "
                       + "Whether the activation is paid is up to that other call. Wait for it to finish, then call again "
-                      + "with the same email: it answers from the saved signup and never pays it twice. A lock left by a "
+                      + "with the same email: it answers from the saved signup and never requests a new invoice while a "
+                      + "payment for it may be in flight. A lock left by a "
                       + "stopped process expires after ten minutes.",
         ["retryable"] = true,
         ["paid"] = "unknown",
@@ -1147,7 +1256,7 @@ public static class CreateAccountTool
             return null;
         try
         {
-            return File.Exists(path) ? File.ReadAllText(path).Trim() : null;
+            return File.Exists(path) ? MerchantKeyStore.ReadKeyFileText(path) : null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -1214,7 +1323,7 @@ public static class CreateAccountTool
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
         {
             note = "The saved signup state could not be marked finished; a later call finds the same stored key "
-                   + "and never pays again.";
+                   + "and pays nothing (the activation is already paid).";
             state.CompletedAt ??= ctx.Options.UtcNow().UtcDateTime.ToString("O", CultureInfo.InvariantCulture);
         }
         var activated = AlreadyActivated(state, ctx);
@@ -1257,7 +1366,7 @@ public static class CreateAccountTool
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
         {
             result["stateNote"] = "The saved signup state could not be marked finished; a later call retries the paid "
-                                  + "token and never pays again.";
+                                  + "token and pays nothing (the activation is already paid).";
         }
         return result;
     }
@@ -1306,7 +1415,7 @@ public static class CreateAccountTool
         return result;
     }
 
-    private static JsonObject Unknown(SignupState state, Ctx ctx, string? detail)
+    private static JsonObject Unknown(SignupState state, Ctx ctx, string detail)
     {
         var result = new JsonObject
         {
@@ -1327,8 +1436,9 @@ public static class CreateAccountTool
             // Final answer (retryable false): the final recovery shape, never the retry block.
             ["recovery"] = PaymentCheckRecovery(state),
             ["warning"] = DoNotPayAgain(ctx),
+            // A fixed sentence per verdict (smoke 6 ruling), never text the wallet or an exception supplied.
+            ["detail"] = detail,
         };
-        if (!string.IsNullOrEmpty(detail)) result["detail"] = detail;
         return result;
     }
 

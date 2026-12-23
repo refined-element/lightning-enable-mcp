@@ -87,6 +87,9 @@ def assert_parity(name: str, ours: dict) -> None:
     ref = reference(name)
     assert ours.get("error") == ref.get("error"), (name, ours.get("error"), ref.get("error"))
     assert ours.get("stage") == ref.get("stage"), (name, ours.get("stage"), ref.get("stage"))
+    if ref.get("error") == "payment_state_unknown" and ref.get("stage") == "payment":
+        # The fixed sentence per verdict is copied exactly from the .NET port.
+        assert ours.get("detail") == ref.get("detail"), (name, ours.get("detail"))
     for flag in ("paid", "paidThisCall", "retryable", "success"):
         assert ours.get(flag) == ref.get(flag), (name, flag, ours.get(flag), ref.get(flag))
     assert shape(ours) == shape(ref), (
@@ -349,9 +352,51 @@ async def scenario(name: str, tmp_path: Path, monkeypatch) -> dict:
     if name == "paying_state_storage_refused":
         from lightning_enable_mcp import credential_store as store
 
+        from lightning_enable_mcp.operation_ledger import OperationLedger
+
+        # A ledger that never saw the invoice: the paying rule is about to pay it, so the
+        # storage check runs (contract phases.paying ORDER).
         write_state(tmp_path, "paying")
         monkeypatch.setattr(store, "probe_writable", lambda d: "fixture-string blocked")
-        return await run(tmp_path, make_client(Server())[0])
+        return await run(tmp_path, make_client(Server())[0],
+                         operation_ledger=OperationLedger(tmp_path / "ops.jsonl"))
+    if name in ("paying_lookup_unclear", "paying_ledger_records_submission",
+                "paying_ledger_unreadable", "paying_invoice_expired", "paying_budget_refused"):
+        from lightning_enable_mcp.idempotent_wallet import _derive_operation_id
+        from lightning_enable_mcp.operation_ledger import OperationLedger
+        from lightning_enable_mcp.wallet_errors import PaymentLookup
+        from tests.test_round6_paying import _LookupWallet
+
+        extra = {}
+        if name == "paying_invoice_expired":
+            extra["expiresAt"] = (datetime.now(timezone.utc) - timedelta(minutes=1)).strftime(
+                "%Y-%m-%dT%H:%M:%S.0000000Z"
+            )
+        write_state(tmp_path, "paying", **extra)
+        ops = tmp_path / "ops.jsonl"
+        if name == "paying_ledger_records_submission":
+            OperationLedger(ops).record_submitted(_derive_operation_id(INVOICE), PRICE, "fixture")
+        if name == "paying_ledger_unreadable":
+            # A complete line naming this invoice's operation that is not a record.
+            op = _derive_operation_id(INVOICE).encode()
+            ops.write_bytes(b'{"operationId":"' + op + b'",\xff}\n')
+        client, _ = make_client(Server())
+        if name == "paying_lookup_unclear":
+            client.wallet = _LookupWallet(PaymentLookup(PaymentLookup.UNKNOWN))
+        if name == "paying_budget_refused":
+            from lightning_enable_mcp.l402_client import L402BudgetExceededError
+
+            client._reserve = AsyncMock(
+                side_effect=L402BudgetExceededError("Budget check failed: fixture-string limit")
+            )
+        return await run(tmp_path, client, operation_ledger=OperationLedger(ops))
+    if name == "paying_ledger_write_refused":
+        from lightning_enable_mcp.operation_ledger import LedgerWriteError
+
+        client, _ = make_client(
+            Server(), wallet_error=LedgerWriteError(tmp_path / "operations.jsonl", "OSError")
+        )
+        return await run(tmp_path, client)
     raise AssertionError(f"no scenario {name}")
 
 
@@ -359,7 +404,7 @@ SCENARIOS = sorted(p.stem for p in (FIXTURES / "answers").glob("*.json"))
 
 
 def test_the_reference_set_is_complete():
-    assert len(SCENARIOS) == 30
+    assert len(SCENARIOS) == 36
     assert "success_fresh" in SCENARIOS and "first_request_transport_failure" in SCENARIOS
 
 

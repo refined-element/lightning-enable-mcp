@@ -16,7 +16,7 @@
     "method": "dashboard",
     "dashboardUrl": "https://api.lightningenable.com/dashboard",
     "paymentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "instructions": "Sign in at https://api.lightningenable.com/dashboard with agent@example.test (a sign-in link is emailed to that address), open Settings, and regenerate the API key. A person then sets the new key as LIGHTNING_ENABLE_API_KEY in the MCP server's environment (or lightningEnableApiKey in its config file) and restarts the server. If no account exists for that email, write to support@lightningenable.com with the payment hash aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa. The activation is already paid: do not pay again, and do not start the signup over for this email."
+    "instructions": "Sign in at https://api.lightningenable.com/dashboard with agent@example.test (a sign-in link is emailed to that address), open Settings, and regenerate the API key. A person then sets the new key as LIGHTNING_ENABLE_API_KEY in the MCP server\u0027s environment (or lightningEnableApiKey in its config file) and restarts the server. If no account exists for that email, write to support@lightningenable.com with the payment hash aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa. The activation is already paid: do not pay again, and do not start the signup over for this email."
   },
   "message": "The activation fee was paid, but the server no longer accepts the paid token, so this tool cannot finish the signup. Do not pay again. Recover as described in recovery.instructions."
 }

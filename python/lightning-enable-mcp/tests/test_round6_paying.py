@@ -64,12 +64,17 @@ class TestLedgerFromDisk:
 
         assert stale.never_submitted_on_disk(_derive_operation_id("lnbc1u1ptestinput0001")) is False
 
-    def test_a_submission_whose_append_failed_is_still_known_here(self, tmp_path, monkeypatch):
+    def test_a_failed_submitted_append_raises_and_records_nothing(self, tmp_path, monkeypatch):
+        """Round 7 (operationLedger.write): the append failing is raised, so the wallet is
+        never asked; nothing was submitted, and the ledger says so."""
+        from lightning_enable_mcp.operation_ledger import LedgerWriteError
+
         ledger = OperationLedger(tmp_path / "operations.jsonl")
         monkeypatch.setattr(ledger, "_append", lambda line: (_ for _ in ()).throw(OSError(28, "full")))
-        ledger.record_submitted(_derive_operation_id("lnbc1u1ptestinput0002"), 100, "fixture")
+        with pytest.raises(LedgerWriteError):
+            ledger.record_submitted(_derive_operation_id("lnbc1u1ptestinput0002"), 100, "fixture")
 
-        assert ledger.never_submitted_on_disk(_derive_operation_id("lnbc1u1ptestinput0002")) is False
+        assert ledger.never_submitted_on_disk(_derive_operation_id("lnbc1u1ptestinput0002")) is True
 
     def test_an_unreadable_ledger_proves_nothing(self, tmp_path):
         path = tmp_path / "operations.jsonl"
@@ -118,18 +123,25 @@ class TestSignupPaying:
         assert result["error"] == "payment_state_unknown", raw
         assert wallet.pay_invoice.await_count == 0 and server.requests == []
 
-    async def test_a_failed_append_in_this_process_does_not_pay_again(self, tmp_path, monkeypatch):
+    async def test_a_failed_append_never_reaches_the_wallet(self, tmp_path, monkeypatch):
+        """Round 7 (operationLedger.write): the resumed paying state's same invoice is not
+        submitted when its 'submitted' record cannot be written; the state stays paying."""
+        from lightning_enable_mcp.idempotent_wallet import IdempotentWallet
+
         server = SignupServer()
         client, wallet = make_client(server)
-        data = write_net_state(tmp_path, "paying", server)
+        write_net_state(tmp_path, "paying", server)
         ledger = OperationLedger(tmp_path / "ops.jsonl")
         monkeypatch.setattr(ledger, "_append", lambda line: (_ for _ in ()).throw(OSError(28, "full")))
-        ledger.record_submitted(_derive_operation_id(data["invoice"]), 100, "fixture")
+        client.wallet = IdempotentWallet(wallet, ledger)
 
         result, raw = await run(tmp_path, client, operation_ledger=ledger)
 
-        assert result["error"] == "payment_state_unknown", raw
+        assert result["error"] == "payment_refused" and result["retryable"] is True, raw
+        assert result["paid"] is False
         assert wallet.pay_invoice.await_count == 0
+        files = list((tmp_path / "signup").glob("signup-*.json"))
+        assert [json.loads(f.read_text(encoding="utf-8"))["phase"] for f in files] == ["paying"]
 
     async def test_never_submitted_and_unexpired_pays_the_same_invoice_without_stepping_back(
         self, tmp_path, monkeypatch
@@ -296,7 +308,9 @@ class TestSellUrlResumedPayingIsNeverSteppedBack:
 
         result, raw = await call(env)
 
-        assert result["error"] == "payment_state_unknown", raw
+        # Round 7 M4: refused by the budget before the wallet was asked -> payment_refused.
+        assert result["error"] == "payment_refused", raw
+        assert result["paid"] is False and result["retryable"] is True
         assert only_state(env)["phase"] == "paying"
         env["wallet"].pay_invoice.assert_not_called()
 
@@ -494,7 +508,9 @@ async def test_signup_paying_refused_for_storage_is_worded_truthfully(tmp_path, 
     monkeypatch.setattr(store, "probe_writable", lambda d: "fixture-string blocked")
     client, wallet = make_client(Server())
 
-    answer = await parity_run(tmp_path, client)
+    answer = await parity_run(
+        tmp_path, client, operation_ledger=OperationLedger(tmp_path / "ops.jsonl")
+    )
 
     assert answer["error"] == "storage_not_writable", answer
     _assert_paying_wording(
@@ -529,7 +545,9 @@ async def test_signup_paying_refused_not_durable_has_the_container_wording(tmp_p
     monkeypatch.setattr(store, "storage_is_durable", lambda: False)
     client, wallet = make_client(Server())
 
-    answer = await parity_run(tmp_path, client)
+    answer = await parity_run(
+        tmp_path, client, operation_ledger=OperationLedger(tmp_path / "ops.jsonl")
+    )
 
     assert answer["error"] == "storage_not_durable", answer
     assert answer["paid"] == "unknown" and answer["retryable"] is True

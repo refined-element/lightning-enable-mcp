@@ -976,7 +976,7 @@ internal static class MerchantKeyStore
         string? existing = null;
         if (File.Exists(full))
         {
-            try { existing = File.ReadAllText(full).Trim(); }
+            try { existing = ReadKeyFileText(full); }
             catch { existing = null; } // unreadable: never replace what cannot be checked
         }
         if (existing != null && MayTakeSlot(existing, apiKey, replaceable))
@@ -1094,6 +1094,20 @@ internal static class MerchantKeyStore
         }
     }
 
+    /// <summary>
+    /// Contract <c>keyFiles.bom</c>: a key file's text with a leading BOM and surrounding whitespace
+    /// removed, the form its fingerprint is taken from. Throws like <see cref="File.ReadAllText(string)"/>.
+    /// </summary>
+    public static string ReadKeyFileText(string path)
+    {
+        // ReadAllText already drops a byte-order mark it detects; a BOM character left in the text
+        // (a file saved twice with a BOM, or written as text with one) is removed here too.
+        var text = File.ReadAllText(path).Trim();
+        while (text.Length > 0 && text[0] == '﻿')
+            text = text[1..].Trim();
+        return text;
+    }
+
     /// <summary>The <c>apiKeyStorage</c> block: exactly the contract's fields.</summary>
     public static JsonObject ToJson(KeyStorage storage, bool includeReplacedRotatedKey)
     {
@@ -1196,9 +1210,19 @@ internal static class CredentialPreflight
         return $"The MCP server {cause}. This call paid nothing and sent nothing, but this {subject} was already at the "
                + "payment step, so its saved invoice may have reached the wallet. Do not pay again. A person can "
                + $"{fix}; then {callAgain}. The next call asks the wallet (when the wallet can answer) or the operation "
-               + $"ledger about this payment: it never pays this {subject} a second time, and it finishes only if "
-               + "the payment can be confirmed.";
+               + $"ledger about this payment. " + PayingRule("It", subject);
     }
+
+    /// <summary>
+    /// Contract <c>signupState.wording</c>: the one sentence results use for what a later call does
+    /// with a signup or claim whose payment may be in flight. Never "never pays again" unqualified:
+    /// no new invoice is ever requested or paid; the saved invoice is submitted again only under the
+    /// paying rule; a settled invoice cannot be paid twice.
+    /// </summary>
+    public static string PayingRule(string who, string subject) =>
+        $"{who} never requests or pays a new invoice for this {subject}. It submits the saved invoice again only "
+        + "when the operation ledger shows that invoice never reached the wallet and it has not expired (a settled "
+        + $"invoice cannot be paid twice), and it finishes the {subject} only if the payment can be confirmed.";
 
     public static JsonObject ToJson(PreflightRefusal refusal, string? action)
     {

@@ -14,6 +14,12 @@ from mcp.types import Tool
 
 from ..confirmation_channel import ConfirmationRequest
 from ..l402_client import L402Error, parse_payment_challenge
+from ..operation_ledger import (
+    LedgerReadError,
+    LedgerWriteError,
+    ledger_refusal,
+    ledger_unreadable_refusal,
+)
 from ..receipt_seam import PaymentReceiptScope, policy_label
 from ..wallet_errors import PaymentPendingError, PaymentProofUnavailableError
 from . import sanitize_error
@@ -412,6 +418,18 @@ async def pay_l402_challenge(
         if budget_service and reservation_id:
             budget_service.release_reservation(reservation_id)
         raise
+
+    except LedgerWriteError as e:
+        # The 'submitted' record could not be written, so the wallet was not asked.
+        if budget_service and reservation_id:
+            budget_service.release_reservation(reservation_id)
+        return json.dumps(ledger_refusal(e))
+
+    except LedgerReadError as e:
+        # The ledger could not be read, so the wallet was not asked (operationLedger.read).
+        if budget_service and reservation_id:
+            budget_service.release_reservation(reservation_id)
+        return json.dumps(ledger_unreadable_refusal(e))
 
     except Exception as e:
         logger.exception("Error paying L402/MPP challenge")

@@ -246,15 +246,38 @@ async def send_onchain(
     # with NO await between them, so under the single asyncio loop two concurrent calls
     # for the same address+amount cannot both claim it: the loser sees SUBMITTED.
     if operation_ledger is not None:
-        existing = operation_ledger.lookup(operation_id)
+        from ..operation_ledger import (
+            LedgerReadError,
+            LedgerWriteError,
+            ledger_refusal,
+            ledger_unreadable_refusal,
+        )
+
+        # ``operationLedger.read``: from disk (another server process may have sent it); an
+        # unreadable ledger is not "never submitted", so nothing is sent.
+        lookup_durable = getattr(operation_ledger, "lookup_durable", None)
+        try:
+            existing = (
+                lookup_durable(operation_id) if lookup_durable is not None
+                else operation_ledger.lookup(operation_id)
+            )
+        except LedgerReadError as e:
+            budget_service.release_reservation(reservation_id)
+            return json.dumps(ledger_unreadable_refusal(e))
         if existing is not None and existing.state in MONEY_MOVING_STATES:
             budget_service.release_reservation(reservation_id)
             return await _already_submitted_response(
                 operation_ledger, operation_id, existing, inner_wallet, provider_name
             )
-        operation_ledger.record_submitted(
-            operation_id, amount_sats, provider_name.lower(), kind="onchain"
-        )
+
+        try:
+            operation_ledger.record_submitted(
+                operation_id, amount_sats, provider_name.lower(), kind="onchain"
+            )
+        except LedgerWriteError as e:
+            # ``operationLedger.write``: no record, no send.
+            budget_service.release_reservation(reservation_id)
+            return json.dumps(ledger_refusal(e))
 
     def _commit(debit_sats: int) -> None:
         try:

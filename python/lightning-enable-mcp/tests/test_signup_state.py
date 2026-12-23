@@ -503,7 +503,10 @@ class TestPaidRetryAnswers:
         assert result["paid"] is True and result["retryable"] is True, raw
         assert result["recovery"]["tokenExpiresAt"] is None
         note = result["recovery"]["retryDeadlineNote"]
-        assert "for a limited time after the challenge (about an hour on current servers)" in note
+        assert (
+            "for a limited time after the challenge (about an hour on current servers, set by "
+            "the server)"
+        ) in note
         assert (NOW + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M") not in raw
         assert server.token_expiry.strftime("%Y-%m-%dT%H:%M") not in raw
         assert read_state(tmp_path)["phase"] == "paid"
@@ -564,7 +567,10 @@ class TestPaidRetryAnswers:
 
     def test_an_unreadable_token_expiry_gives_the_hedged_wording(self):
         note = ca.signup_retry_deadline_note(None)
-        assert "for a limited time after the challenge (about an hour on current servers)" in note
+        assert (
+            "for a limited time after the challenge (about an hour on current servers, set by "
+            "the server)"
+        ) in note
         assert "Z" not in note.replace("LIGHTNING", "")
 
 

@@ -15,7 +15,7 @@
   "recovery": {
     "method": "support",
     "paymentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "instructions": "Write to support@lightningenable.com with the payment hash aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa and this email (never the saved state file's contents). The activation is already paid: do not pay again, and do not start the signup over for this email."
+    "instructions": "Write to support@lightningenable.com with the payment hash aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa and this email (never the saved state file\u0027s contents). The activation is already paid: do not pay again, and do not start the signup over for this email."
   },
   "message": "The activation fee was paid, but the server refused the signup. Do not pay again: contact support@lightningenable.com with the payment hash in recovery.paymentHash."
 }

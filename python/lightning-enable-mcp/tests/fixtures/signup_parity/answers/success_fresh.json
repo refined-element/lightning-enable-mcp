@@ -25,6 +25,6 @@
     "path": "C:\\fixture-dir\\config.json",
     "key": "lightningEnableApiKey"
   },
-  "apiKeyNote": "The API key is not shown in this conversation. It is saved in C:\\fixture-dir\\config.json (as lightningEnableApiKey) on the machine running the MCP server, and it is the active key once the server restarts. If a person needs the key itself, they open that file on the MCP server's machine themselves; do not read it into this conversation.",
+  "apiKeyNote": "The API key is not shown in this conversation. It is saved in C:\\fixture-dir\\config.json (as lightningEnableApiKey) on the machine running the MCP server, and it is the active key once the server restarts. If a person needs the key itself, they open that file on the MCP server\u0027s machine themselves; do not read it into this conversation.",
   "message": "Lightning Enable account activated. Restart the MCP server to unlock the producer and agent-marketplace tools (l402_producer and agent-to-agent commerce tools). After the restart, l402_producer action=configure_receive points payouts at your own wallet, and action=status shows what is still missing."
 }

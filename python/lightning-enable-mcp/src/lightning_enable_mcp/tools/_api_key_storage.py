@@ -87,18 +87,22 @@ def key_file_path(config_path: str | Path, kind: str, ident: Any) -> Path:
     return Path(config_path).parent / f"{kind}-{safe_id}.key"
 
 
+def read_key_file_text(path: Path) -> str:
+    """A key file's value (``keyFiles.bom``): a leading BOM and surrounding whitespace
+    removed, in both ports. Raises OSError / UnicodeDecodeError like ``read_text``."""
+    return path.read_text(encoding="utf-8").lstrip("\ufeff").strip()
+
+
 def _holds_key(path: Path, api_key: str) -> bool:
     try:
-        return path.is_file() and path.read_text(encoding="utf-8").strip() == api_key
+        return path.is_file() and read_key_file_text(path) == api_key
     except (OSError, UnicodeDecodeError):
         return False
 
 
 def holds_fingerprint(path: Path, key_fingerprint: str) -> bool:
     try:
-        return path.is_file() and fingerprint(
-            path.read_text(encoding="utf-8").strip()
-        ) == key_fingerprint
+        return path.is_file() and fingerprint(read_key_file_text(path)) == key_fingerprint
     except (OSError, UnicodeDecodeError):
         return False
 

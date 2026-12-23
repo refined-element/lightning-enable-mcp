@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,6 +20,7 @@ from typing import Any, Optional
 
 from ..credential_store import (
     ensure_private_directory,
+    parse_timestamp,
     register_scoped_secret,
     write_credential_file,
 )
@@ -117,18 +117,10 @@ def utc_now_z(now: Optional[datetime] = None) -> str:
 
 
 def parse_utc(value: Optional[str]) -> Optional[datetime]:
-    """An ISO 8601 timestamp, including .NET's seven fractional digits; None if unreadable."""
-    if not value:
-        return None
-    text = value.strip().replace("Z", "+00:00").replace("z", "+00:00")
-    m = re.match(r"^(.*?\.\d{6})\d*(.*)$", text)
-    if m:
-        text = m.group(1) + m.group(2)
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    """A contract timestamp (any number of fractional digits, .NET's seven included; ``Z`` or
+    an offset); None if unreadable. Same answer on every supported Python
+    (``credential_store.parse_timestamp``, never ``fromisoformat``)."""
+    return parse_timestamp(value)
 
 
 def deadline_passed(value: Optional[str], now: Optional[datetime] = None) -> bool:

@@ -24,7 +24,7 @@ from . import x402_lnbtc
 from ._redirect import resolve_redirect_location
 from ._url_redact import redact_url_for_display
 from ._version import USER_AGENT_PYTHON
-from .credential_store import describe_response_body, scrub_server_text
+from .credential_store import describe_response_body, parse_timestamp, scrub_server_text
 from .ssrf_transport import build_ssrf_safe_async_transport
 from .wallet_errors import PaymentProofUnavailableError
 
@@ -170,13 +170,17 @@ class MppChallenge:
         an unparseable expires fails closed (treated as expired): this is the money path."""
         if not self.expires:
             return False
-        try:
-            value = self.expires.strip()
-            if value.endswith(("Z", "z")):
-                value = value[:-1] + "+00:00"
-            expires_at = datetime.fromisoformat(value)
-        except ValueError:
-            return True
+        value = self.expires.strip()
+        # The contract's forms (any fractional length) read the same on every supported
+        # Python; anything else keeps the interpreter's own reading, and fails closed.
+        expires_at = parse_timestamp(value, naive_utc=True)
+        if expires_at is None:
+            try:
+                expires_at = datetime.fromisoformat(
+                    value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
+                )
+            except ValueError:
+                return True
         if expires_at.tzinfo is None:
             expires_at = expires_at.replace(tzinfo=timezone.utc)
         current = now or datetime.now(timezone.utc)

@@ -495,10 +495,12 @@ class LndWallet:
     async def lookup_payment(self, payment_hash: object) -> PaymentLookup:
         """What this node knows about an outgoing payment (TrackPaymentV2).
 
+        Contract ``lndLookup``: the hash goes as PADDED base64url (44 characters).
         ``SETTLED`` only with a preimage whose SHA-256 is the hash; ``FAILED`` for a failed
-        payment; ``NOT_FOUND`` only for LND's own NOT_FOUND answer (the node never sent it).
-        Anything else, including a missing route, a timeout or any error, is ``UNKNOWN``.
-        Never raises; never logs a preimage."""
+        payment; ``NOT_FOUND`` only when LND's message says the payment isn't initiated (the
+        node never sent it); a 404 or gRPC NOT_FOUND for the route itself (no routerrpc) is
+        ``UNSUPPORTED``; anything else (400, in flight, a timeout with connecting counted
+        inside the bound, any error) is ``UNKNOWN``. Never raises; never logs a preimage."""
         unknown = PaymentLookup(PaymentLookup.UNKNOWN)
         if not isinstance(payment_hash, str):
             return unknown
@@ -509,13 +511,17 @@ class LndWallet:
             return unknown
         if len(raw) != 32:
             return unknown
-        try:
+        encoded = base64.urlsafe_b64encode(raw).decode("ascii")  # padded
+        url = f"{self._base_host}{ROUTER_TRACK_PATH}{encoded}"
+
+        async def connect_then_read() -> PaymentLookup:
             if not self._connected or not self._client:
                 await self.connect()
-            encoded = base64.urlsafe_b64encode(raw).decode("ascii")
-            url = f"{self._base_host}{ROUTER_TRACK_PATH}{encoded}"
+            return await self._read_track_stream(url, wanted)
+
+        try:
             return await asyncio.wait_for(
-                self._read_track_stream(url, wanted), timeout=PAYMENT_LOOKUP_TIMEOUT_SECONDS
+                connect_then_read(), timeout=PAYMENT_LOOKUP_TIMEOUT_SECONDS
             )
         except Exception as e:  # noqa: BLE001 — any failure is "unknown", never "failed"
             logger.warning("LND payment lookup gave no answer: %s", type(e).__name__)
@@ -527,13 +533,12 @@ class LndWallet:
         assert self._client is not None  # connect() ran in the caller
         unknown = PaymentLookup(PaymentLookup.UNKNOWN)
 
-        def not_found(error: object) -> bool:
-            if not isinstance(error, dict):
-                return False
-            message = error.get("message")
-            return error.get("code") == _GRPC_NOT_FOUND or (
-                isinstance(message, str) and "payment isn't initiated" in message
-            )
+        def not_initiated(error: object) -> bool:
+            message = error.get("message") if isinstance(error, dict) else None
+            return isinstance(message, str) and "payment isn't initiated" in message
+
+        def route_missing(error: object) -> bool:
+            return isinstance(error, dict) and error.get("code") == _GRPC_NOT_FOUND
 
         async with self._client.stream(
             "GET", url, params={"no_inflight_updates": "true"}
@@ -544,9 +549,9 @@ class LndWallet:
                     body = json.loads(response.text)
                 except ValueError:
                     body = None
-                if not_found(body):
+                if not_initiated(body):
                     return PaymentLookup(PaymentLookup.NOT_FOUND)
-                if response.status_code == 404:
+                if response.status_code == 404 or route_missing(body):
                     # No routerrpc on this node: it cannot answer by payment hash.
                     return PaymentLookup(PaymentLookup.UNSUPPORTED)
                 return unknown
@@ -562,7 +567,11 @@ class LndWallet:
                     continue
                 if frame.get("error"):
                     error = frame["error"]
-                    return PaymentLookup(PaymentLookup.NOT_FOUND) if not_found(error) else unknown
+                    if not_initiated(error):
+                        return PaymentLookup(PaymentLookup.NOT_FOUND)
+                    if route_missing(error):
+                        return PaymentLookup(PaymentLookup.UNSUPPORTED)
+                    return unknown
                 payment = frame.get("result")
                 if not isinstance(payment, dict):
                     continue

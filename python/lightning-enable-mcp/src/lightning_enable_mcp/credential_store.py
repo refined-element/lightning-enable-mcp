@@ -22,6 +22,7 @@ anything running as the same OS user can still read these files.
 from __future__ import annotations
 
 import contextlib
+import datetime as _dt
 import functools
 import json
 import logging
@@ -906,6 +907,45 @@ _ISO_TIMESTAMP = re.compile(
 
 def is_timestamp(value: Any) -> bool:
     return isinstance(value, str) and _ISO_TIMESTAMP.match(value) is not None
+
+
+_TIMESTAMP_PARTS = re.compile(
+    r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})"
+    r"(?:\.([0-9]+))?(Z|[+-][0-9]{2}:[0-9]{2})?\Z"
+)
+
+
+def parse_timestamp(value: Any, *, naive_utc: bool = False) -> "Optional[_dt.datetime]":
+    """``value`` as an aware datetime when it has the contract's shape (see ``_ISO_TIMESTAMP``:
+    any number of fractional digits, kept to microseconds, never rounded up; ``Z`` or an
+    offset), else None. Built from the regex groups, never ``datetime.fromisoformat``, so it
+    reads the same on every supported Python (before 3.11 fromisoformat takes only 3 or 6
+    fractional digits and no ``Z``, and .NET writes 7). ``naive_utc``: a value with no offset
+    is read as UTC (for files this package wrote without one); otherwise it is refused."""
+    if not isinstance(value, str):
+        return None
+    m = _TIMESTAMP_PARTS.match(value)
+    if m is None:
+        return None
+    year, month, day, hour, minute, second, fraction, offset = m.groups()
+    if offset is None:
+        if not naive_utc:
+            return None
+        tz = _dt.timezone.utc
+    elif offset == "Z":
+        tz = _dt.timezone.utc
+    else:
+        hours, minutes = int(offset[1:3]), int(offset[4:6])
+        if hours > 23 or minutes > 59:
+            return None
+        delta = _dt.timedelta(hours=hours, minutes=minutes)
+        tz = _dt.timezone(-delta if offset[0] == "-" else delta)
+    micro = int((fraction or "")[:6].ljust(6, "0"))
+    try:
+        return _dt.datetime(int(year), int(month), int(day), int(hour), int(minute),
+                            int(second), micro, tzinfo=tz)
+    except ValueError:
+        return None
 
 
 def is_sensitive_member(name: Any, value: Any) -> bool:

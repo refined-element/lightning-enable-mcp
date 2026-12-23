@@ -366,7 +366,7 @@ public sealed partial class ProducerSellUrlTests
         var json = Parse(raw);
         json.GetProperty("error").GetString().Should().Be("payment_state_unknown", raw);
         json.GetProperty("recovery").TryGetProperty("retryDeadlineNote", out _).Should().BeFalse();
-        json.GetProperty("recovery").GetProperty("instructions").GetString().Should().Contain("never pays again");
+        json.GetProperty("recovery").GetProperty("instructions").GetString().Should().Contain("never requests or pays a new invoice");
         VerifyNeverPaid();
         _claim.Posts.Should().BeEmpty();
     }
@@ -388,7 +388,8 @@ public sealed partial class ProducerSellUrlTests
         var raw = await SellAsync();
 
         var note = Parse(raw).GetProperty("recovery").GetProperty("retryDeadlineNote").GetString()!;
-        note.Should().Contain("(the challenge was issued at 2026-12-22T04:30:00Z)", raw);
+        // Smoke 6 (4): one clause, the issue time inside the limited-time parenthesis.
+        note.Should().Contain("; the challenge was issued at 2026-12-22T04:30:00Z)", raw).And.NotContain(") (");
         note.Should().NotContain(".1234567");
     }
 
@@ -417,8 +418,9 @@ public sealed partial class ProducerSellUrlTests
         VerifyNeverPaid();
         var message = json.GetProperty("message").GetString()!;
         message.Should().Contain("asks the wallet").And.Contain("ledger")
-            .And.Contain("never pays this claim a second time")
-            .And.Contain("finishes only if the payment can be confirmed");
+            .And.Contain("never requests or pays a new invoice for this claim")
+            .And.Contain("finishes the claim only if the payment can be confirmed")
+            .And.Contain("a settled invoice cannot be paid twice");
         message.Should().NotContain("Nothing was paid or requested");
         OnlyState()["phase"]!.GetValue<string>().Should().Be("paying");
     }

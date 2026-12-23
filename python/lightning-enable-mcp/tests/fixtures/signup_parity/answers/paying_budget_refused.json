@@ -1,0 +1,15 @@
+{
+  "success": false,
+  "error": "payment_refused",
+  "stage": "payment",
+  "message": "Budget check failed: fixture-string session limit",
+  "statusCode": 402,
+  "paid": false,
+  "paidThisCall": false,
+  "retryable": true,
+  "activation": {
+    "paid": false,
+    "amountSats": 0
+  },
+  "hint": "The L402 activation challenge could not be completed and no payment was made. Check wallet balance, budget and configuration, then call create_lightning_enable_account again with the same email: it pays the same saved invoice while it is valid and never requests a new one. If that invoice expires first, the tool does not start over on its own."
+}

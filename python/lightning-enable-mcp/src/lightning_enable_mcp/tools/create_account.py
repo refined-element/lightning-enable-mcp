@@ -456,15 +456,18 @@ async def ask_wallet_about_payment(wallet: Any, payment_hash: "Optional[str]") -
     return outcome
 
 
-def _ledger_never_submitted(ledger: "Any", invoice: "Optional[str]") -> bool:
-    """``signupState.phases.paying``: proven never submitted, from a fresh read of the
-    operation ledger on disk (never a per-process cache). Anything else proves nothing."""
-    from ..idempotent_wallet import _derive_operation_id
-    from ..operation_ledger import OperationLedger
+def _paying_detail(ctx: "Any", saved: "ss.SignupState") -> "Optional[str]":
+    """``phases.paying`` (2): None when the ledger, read from disk, proves the saved invoice
+    was never submitted and it has not expired (the same invoice may be paid); otherwise the
+    fixed ``detail`` of the payment-state-unknown answer."""
+    from ..operation_ledger import NEVER_SUBMITTED
 
-    if not invoice or not isinstance(ledger, OperationLedger):
-        return False
-    return ledger.never_submitted_on_disk(_derive_operation_id(invoice))
+    verdict = ledger_verdict_for(ctx.ledger, saved.invoice)
+    if verdict != NEVER_SUBMITTED:
+        return ledger_detail(verdict)
+    if saved.is_expired(datetime.now(timezone.utc)):
+        return SAVED_INVOICE_EXPIRED
+    return None
 
 
 def _save_quietly(state: "ss.SignupState") -> "Optional[str]":
@@ -511,7 +514,8 @@ def signup_retry_deadline_note(token_expires_at: "Optional[str]") -> str:
     window = (
         f"until {token_expires_at} (the tokenExpiresAt the server stated with the challenge)"
         if token_expires_at
-        else "only for a limited time after the challenge (about an hour on current servers)"
+        else "only for a limited time after the challenge (about an hour on current servers, "
+        "set by the server)"
     )
     return (
         f"The server accepts this signup's paid token {window}. The invoice's expiry is not "
@@ -573,7 +577,9 @@ def _check_wallet_recovery(state: "ss.SignupState") -> dict:
             f"Check the wallet's payment history for the payment hash {state.payment_hash}, "
             "then write to support@lightningenable.com with it and this email (never the saved "
             "state file's contents). Do not pay again. Calling create_lightning_enable_account "
-            "again with the same email never pays again: it answers from the saved signup, and "
+            "again with the same email requests no new invoice: it answers from the saved signup "
+            "(the saved invoice is submitted again only when the operation ledger shows it was "
+            "never submitted, and a settled invoice cannot be paid twice), and "
             "finishes the signup only if the wallet can confirm the payment (an LND node "
             "reporting it settled). Keep the saved signup state."
         ),
@@ -641,7 +647,9 @@ def _retry_recovery(state: "ss.SignupState") -> dict:
             if spent is True
             else "No proof of payment was saved, and the wallet may have paid. Do not pay "
             "again; calling create_lightning_enable_account again with the same email answers "
-            "from the saved signup and never pays it again. Check the wallet's payment history "
+            "from the saved signup and requests no new invoice (the saved invoice is submitted "
+            "again only when the operation ledger shows it was never submitted, and a settled "
+            "invoice cannot be paid twice). Check the wallet's payment history "
             "for the payment hash, then contact support@lightningenable.com with the payment "
             "hash only. Keep the saved signup state: do not open, edit or share it."
         ),
@@ -651,7 +659,8 @@ def _retry_recovery(state: "ss.SignupState") -> dict:
 def _do_not_pay_again(state: "ss.SignupState") -> str:
     return (
         f"Do NOT pay again. Calling create_lightning_enable_account again for {state.email} "
-        "answers from the saved signup and never pays it twice; if the payment cannot be "
+        "answers from the saved signup and requests no new invoice (a settled invoice "
+        "cannot be paid twice); if the payment cannot be "
         "confirmed, contact support@lightningenable.com with the payment hash in "
         "recovery.paymentHash."
     )
@@ -816,7 +825,8 @@ def _signup_busy() -> dict:
             "this or another MCP server process on this machine), so this call did nothing: it "
             "requested and paid nothing. Whether the fee is paid is up to that other call. Wait "
             "for it to finish, then call again with the same email: it answers from the saved "
-            "signup and never pays twice. A lock left by a stopped process expires after ten "
+            "signup and requests no new invoice while a payment may be in flight. A lock left by "
+            "a stopped process expires after ten "
             "minutes."
         ),
     }
@@ -892,6 +902,72 @@ def _state_unreadable(ctx: "_SignupCtx") -> dict:
             "support@lightningenable.com with the payment hash if a payment was made."
         ),
     }
+
+
+# ── payment_state_unknown ``detail``: one fixed sentence per verdict (the .NET port's
+# constants, copied exactly), never text the wallet or an exception supplied. Shared with
+# sell_url. ──
+
+#: The wallet lookup answered neither settled nor failed.
+WALLET_LOOKUP_UNCLEAR = (
+    "The wallet was asked about this payment hash and reported it as neither settled nor "
+    "failed (it may still be in flight)."
+)
+#: This call asked the wallet to pay and got no clear outcome.
+WALLET_OUTCOME_UNCLEAR = (
+    "The wallet was asked to pay the saved invoice and did not report a clear outcome (the "
+    "payment may have been made or may still be in flight)."
+)
+#: The ledger, read from disk, records the saved invoice as submitted.
+LEDGER_RECORDS_SUBMISSION = (
+    "The operation ledger records that the saved invoice was submitted to the wallet."
+)
+#: The ledger could not be read (``operationLedger.read``).
+LEDGER_UNREADABLE_DETAIL = (
+    "The operation ledger could not be read, so whether the saved invoice was submitted to "
+    "the wallet is unknown."
+)
+#: No ledger is available to this call.
+NO_LEDGER_DETAIL = (
+    "No operation ledger is available to show that the saved invoice never reached the wallet."
+)
+#: The ledger shows no submission, but the saved invoice has expired.
+SAVED_INVOICE_EXPIRED = (
+    "The saved invoice has expired, and no new invoice is requested while a payment may be "
+    "in flight."
+)
+#: Something escaped after the state reached the payment step.
+STOPPED_AT_PAYMENT_STEP = "The call stopped unexpectedly after the state reached the payment step."
+
+
+def ledger_detail(verdict: str) -> str:
+    """The fixed detail for a ledger reading that does not allow paying."""
+    from ..operation_ledger import LEDGER_READ_FAILED, NO_LEDGER, SUBMITTED_ON_DISK
+
+    return {
+        NO_LEDGER: NO_LEDGER_DETAIL,
+        LEDGER_READ_FAILED: LEDGER_UNREADABLE_DETAIL,
+        SUBMITTED_ON_DISK: LEDGER_RECORDS_SUBMISSION,
+    }.get(verdict, SAVED_INVOICE_EXPIRED)
+
+
+def after_pay_detail(unreadable: bool, known_pre_wallet_refusal: bool) -> str:
+    """The fixed detail after this call's pay attempt did not succeed and was not provably
+    refused before the wallet: an unreadable ledger, a ledger that records the invoice, or
+    the wallet."""
+    if unreadable:
+        return LEDGER_UNREADABLE_DETAIL
+    return LEDGER_RECORDS_SUBMISSION if known_pre_wallet_refusal else WALLET_OUTCOME_UNCLEAR
+
+
+def ledger_verdict_for(ledger: "Any", invoice: "Optional[str]") -> str:
+    """``ledger_verdict`` for a saved invoice (no invoice: no ledger can speak for it)."""
+    from ..idempotent_wallet import _derive_operation_id
+    from ..operation_ledger import NO_LEDGER, ledger_verdict
+
+    if not invoice:
+        return NO_LEDGER
+    return ledger_verdict(ledger, _derive_operation_id(invoice))
 
 
 def _signup_unknown(
@@ -1075,7 +1151,7 @@ def _paid_error_answer(
             logger.warning("The signup record could not be finished: %s", type(ex).__name__)
             note = (
                 "The saved signup state could not be marked finished; a later call retries the "
-                "paid token and never pays again."
+                "paid token and pays nothing."
             )
         result = _already_activated(state, ctx.config_path)
         result["paidThisCall"] = paid_this_call
@@ -1090,7 +1166,7 @@ def _paid_error_answer(
             logger.warning("The signup record could not be finished: %s", type(ex).__name__)
             result["stateNote"] = (
                 "The saved signup state could not be marked finished; a later call retries the "
-                "paid token and never pays again."
+                "paid token and pays nothing."
             )
         return json.dumps(result, indent=2)
     if status == 401:
@@ -1199,17 +1275,23 @@ def _invoice_facts(invoice: str) -> "tuple[Optional[str], Optional[str]]":
 
 def _progress_kwargs(fetch: "Any", progress: "PaymentProgress", reuse: "Any") -> dict:
     """The progress hooks for a ``fetch`` that takes them (every :class:`L402Client`); a
-    client without them pays as before and the state records the payment afterwards. A
-    saved challenge can be reused only through hooks."""
+    client whose signature shows it does not take them pays as before and the state records
+    the payment afterwards. A saved challenge can be reused only through hooks.
+
+    A signature that cannot be read gets the hooks (on Python 3.10 ``inspect.signature``
+    raises for an ``AsyncMock``, which 3.12 reads as ``(*args, **kwargs)``): the hooked path
+    is the one that saves the phases before the wallet is asked, and a fetch that really
+    lacks them raises TypeError at the call, before any request, which answers unpaid."""
     import inspect
 
+    hooks = {"progress": progress, "saved_challenge": reuse}
     try:
         params = inspect.signature(fetch).parameters
     except (TypeError, ValueError):
-        return {}
+        return hooks
     takes_all = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
     if takes_all or ("progress" in params and "saved_challenge" in params):
-        return {"progress": progress, "saved_challenge": reuse}
+        return hooks
     return {}
 
 
@@ -1220,6 +1302,8 @@ class _SignupProgress(PaymentProgress):
     def __init__(self, state: "ss.SignupState") -> None:
         self.state = state
         self.paid_saved = state.phase == ss.PAID and bool(state.preimage)
+        #: Whether this call began from a saved ``paying`` state.
+        self.resumed_paying = state.phase == ss.PAYING
         #: Whether the client took the hooks (so the phases below are known).
         self.hooked = False
         #: Whether a 402 was received this call.
@@ -1330,9 +1414,11 @@ def _stopped_answer(e: Exception, email: str, config_path: "Optional[str]") -> s
     """An unexpected failure: the saved state says whether money may have moved."""
     saved = None
     try:
-        if email and email.strip():
+        if email and ss.ascii_trim(email):
             resolved = Path(config_path) if config_path else _default_config_path()
-            saved = ss.SignupState.load(ss.state_directory(resolved), _api_base(), email.strip())
+            saved = ss.SignupState.load(
+                ss.state_directory(resolved), _api_base(), ss.ascii_trim(email)
+            )
     except Exception:  # noqa: BLE001
         saved = None
     if saved is not None and saved.phase == ss.PAID:
@@ -1343,7 +1429,7 @@ def _stopped_answer(e: Exception, email: str, config_path: "Optional[str]") -> s
     if saved is not None and saved.phase == ss.PAYING:
         # This call may have been the one that asked the wallet.
         return json.dumps(
-            _signup_unknown(saved, "unknown", _exception_text(e, 300)), indent=2
+            _signup_unknown(saved, "unknown", STOPPED_AT_PAYMENT_STEP), indent=2
         )
     if saved is not None and saved.phase == ss.DONE:
         resolved = Path(config_path) if config_path else _default_config_path()
@@ -1475,12 +1561,13 @@ async def _create_account(
     operation_ledger: "OperationLedger | None" = None,
 ) -> str:
     # Validate email BEFORE minting any invoice.
-    if not email or not email.strip():
+    # ASCII whitespace only (as the .NET port): a trailing NBSP stays and is invalid.
+    if not email or not ss.ascii_trim(email):
         return json.dumps({
             "success": False,
             "error": "Email is required to create a Lightning Enable account.",
         })
-    email = email.strip()
+    email = ss.ascii_trim(email)
     if not _EMAIL_RE.match(email):
         return json.dumps({
             "success": False,
@@ -1542,6 +1629,11 @@ async def _signup_locked(ctx: "_SignupCtx") -> str:
             logger.warning("The finished signup could not be recorded: %s", type(ex).__name__)
         return json.dumps(_already_activated(saved, ctx.config_path), indent=2)
 
+    if saved is not None and saved.phase == ss.PAYING and ctx.l402_client is None:
+        # ``phases.paying``: the state is loaded before the wallet check. With no wallet
+        # nothing can be asked or paid: the paying rule's answer, never "No wallet".
+        return json.dumps(_signup_unknown(saved, detail=_paying_detail(ctx, saved)), indent=2)
+
     if ctx.l402_client is None and not (saved is not None and saved.phase == ss.PAID):
         return json.dumps({
             "success": False,
@@ -1554,30 +1646,12 @@ async def _signup_locked(ctx: "_SignupCtx") -> str:
 
     # Storage preflight BEFORE any confirmation, invoice or payment: the key is never
     # printed, so a key that cannot be kept would be a paid-for account nobody can use.
-    if saved is not None and saved.phase == ss.PAID:
-        # ``paidStateStorage``: a paid state finishes even in a container without persistent
-        # storage (the key is written and named, nothing is paid), but a directory where
-        # nothing can be written stops it: a key issued then would be lost.
-        refusal = writability_refusal([Path(ctx.config_path).parent, ctx.directory])
-    else:
-        refusal = storage_preflight([Path(ctx.config_path).parent], Path(ctx.config_path).parent)
-    if refusal is not None and saved is not None and saved.phase == ss.PAYING:
-        return json.dumps(paying_storage_refusal(
-            refusal, "signup", "call create_lightning_enable_account again with the same email"
-        ), indent=2)
-    if refusal is not None:
-        answer: dict = {"success": False, **refusal, "paidThisCall": False}
-        if saved is not None and saved.phase == ss.PAID:
-            # Not redeemed on purpose: a key issued now could not be kept, and the token is
-            # still good after the storage is fixed (see recovery.retryDeadlineNote).
-            answer["paid"] = True
-            answer["recovery"] = _retry_recovery(saved)
-            answer["message"] = (
-                f"{answer.get('message', '')} The activation fee for this email is already paid. "
-                "Do not pay again: fix the storage, then call again with the same email promptly "
-                "(see recovery.retryDeadlineNote); it pays nothing again."
-            ).strip()
-        return json.dumps(answer, indent=2)
+    # A paying state is checked for storage only once the paying rule has decided to pay or
+    # to redeem (``phases.paying`` ORDER), below.
+    if saved is None or saved.phase != ss.PAYING:
+        refusal = _storage_refusal(ctx, saved)
+        if refusal is not None:
+            return refusal
 
     if saved is not None and saved.phase == ss.PAID:
         # Paid: retry with the saved token. Nothing is paid, so no budget gate.
@@ -1605,19 +1679,29 @@ async def _signup_locked(ctx: "_SignupCtx") -> str:
                 await finish_in_thread(saved.save)
             except Exception as ex:  # noqa: BLE001 — the retry still runs from memory
                 logger.warning("The paid signup state could not be saved: %s", type(ex).__name__)
+            # About to redeem: a writable directory is required, durability is not.
+            refusal = _storage_refusal(ctx, saved)
+            if refusal is not None:
+                return refusal
             return await _retry_paid(saved, ctx)
-        if (
-            (
-                outcome is None
-                or outcome.status
-                in (PaymentLookup.FAILED, PaymentLookup.NOT_FOUND, PaymentLookup.UNSUPPORTED)
-            )
-            and not saved.is_expired(datetime.now(timezone.utc))
-            and _ledger_never_submitted(ctx.ledger, saved.invoice)
-        ):
+        if outcome is not None and outcome.status == PaymentLookup.UNKNOWN:
+            return json.dumps(_signup_unknown(saved, detail=WALLET_LOOKUP_UNCLEAR), indent=2)
+        # FAILED, NOT_FOUND, UNSUPPORTED or no lookup: the ledger rule, read from disk.
+        detail = _paying_detail(ctx, saved)
+        if detail is None:
             reuse = _saved_challenge(ctx, saved)
+        if reuse is not None and not _progress_kwargs(ctx.l402_client.fetch, PaymentProgress(), reuse):
+            # A client that cannot be told to pay THE SAVED invoice (no hook support) would
+            # ask the server for a new one: it never pays for a paying state.
+            reuse = None
         if reuse is None:
-            return json.dumps(_signup_unknown(saved), indent=2)
+            return json.dumps(_signup_unknown(saved, detail=detail), indent=2)
+        # About to pay the same saved invoice: the full storage check.
+        refusal = storage_preflight([Path(ctx.config_path).parent], Path(ctx.config_path).parent)
+        if refusal is not None:
+            return json.dumps(paying_storage_refusal(
+                refusal, "signup", "call create_lightning_enable_account again with the same email"
+            ), indent=2)
 
     if saved is not None and saved.phase == ss.CHALLENGE:
         if not saved.is_expired(datetime.now(timezone.utc)):
@@ -1639,6 +1723,32 @@ async def _signup_locked(ctx: "_SignupCtx") -> str:
         directory=ctx.directory, api_url=ctx.api_base, email=ctx.email
     )
     return await _pay_and_activate(ctx, state, reuse, policy[0], signup_url)
+
+
+def _storage_refusal(ctx: "_SignupCtx", saved: "Optional[ss.SignupState]") -> Optional[str]:
+    """The storage check BEFORE any confirmation, invoice, payment or redeem: the key is
+    never printed, so a key that cannot be kept would be a paid-for account nobody can use.
+    A paid state (``paidStateStorage``) needs only a writable directory (it finishes in a
+    container without persistent storage, the key written and named, nothing paid); anything
+    else needs the full preflight."""
+    if saved is not None and saved.phase == ss.PAID:
+        refusal = writability_refusal([Path(ctx.config_path).parent, ctx.directory])
+    else:
+        refusal = storage_preflight([Path(ctx.config_path).parent], Path(ctx.config_path).parent)
+    if refusal is None:
+        return None
+    answer: dict = {"success": False, **refusal, "paidThisCall": False}
+    if saved is not None and saved.phase == ss.PAID:
+        # Not redeemed on purpose: a key issued now could not be kept, and the token is
+        # still good after the storage is fixed (see recovery.retryDeadlineNote).
+        answer["paid"] = True
+        answer["recovery"] = _retry_recovery(saved)
+        answer["message"] = (
+            f"{answer.get('message', '')} The activation fee for this email is already paid. "
+            "Do not pay again: fix the storage, then call again with the same email promptly "
+            "(see recovery.retryDeadlineNote); it resends the paid token and pays nothing."
+        ).strip()
+    return json.dumps(answer, indent=2)
 
 
 def _saved_challenge(ctx: "_SignupCtx", saved: "ss.SignupState") -> "Optional[L402Challenge]":
@@ -1778,11 +1888,24 @@ async def _after_paid_save_failure(
         )
         data["warning"] = (
             f"Do NOT pay again. Calling create_lightning_enable_account again for {state.email} "
-            "answers from the saved signup and never pays it twice; if the payment cannot be "
+            "answers from the saved signup and requests no new invoice (a settled invoice "
+            "cannot be paid twice); if the payment cannot be "
             "confirmed, contact support@lightningenable.com with the payment hash in "
             "recovery.paymentHash."
         )
     return json.dumps(data, indent=2)
+
+
+def _caused_by(e: BaseException, kind: type) -> bool:
+    """``e`` or an exception it was raised from / during is a ``kind``."""
+    seen: set = set()
+    current: "Optional[BaseException]" = e
+    while current is not None and id(current) not in seen:
+        if isinstance(current, kind):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
 
 
 def _pay_failure_answer(
@@ -1793,10 +1916,44 @@ def _pay_failure_answer(
     ctx: "Optional[_SignupCtx]" = None,
 ) -> str:
     """A call that paid (or tried to) and raised: the saved phase decides."""
-    from ..l402_client import L402Error, L402RedirectError
+    from ..l402_client import L402BudgetExceededError, L402Error, L402RedirectError
+    from ..operation_ledger import LedgerWriteError
 
     receipt_written = receipt_scope.receipt_written or False
     amount_paid = getattr(e, "amount_paid", None)
+    if isinstance(e, LedgerWriteError):
+        # ``operationLedger.write``: the wallet was not asked. The state stays as it was
+        # (this call's own step to paying is undone; a resumed paying state stays paying).
+        if state.phase == ss.PAYING and not progress.resumed_paying:
+            state.phase = ss.CHALLENGE
+            try:
+                state.save(allow_downgrade_from_paying=True)
+            except Exception as ex:  # noqa: BLE001 — paying is the safe side
+                logger.warning("The signup state could not be restored: %s", type(ex).__name__)
+        answer = _unpaid_failure(
+            "payment_refused", _exception_text(e, 400), 0,
+            "Make the operation ledger file writable, then call create_lightning_enable_account "
+            "again with the same email: it pays the same saved invoice.",
+            "payment",
+        )
+        answer.update({"retryable": True, "ledgerFile": str(e.path)})
+        return json.dumps(answer, indent=2)
+    if (
+        state.phase == ss.PAYING
+        and progress.resumed_paying
+        and not progress.wallet_asked
+        and isinstance(e, L402BudgetExceededError)
+    ):
+        # ``phases.paying``: refused by the budget before the wallet was asked.
+        answer = _unpaid_failure(
+            "payment_refused", _exception_text(e, 300), 402,
+            "Nothing was paid by this call. Fix what refused the payment (for example the "
+            "budget), then call create_lightning_enable_account again with the same email: it "
+            "pays the same saved invoice, never a new one.",
+            "payment",
+        )
+        answer["retryable"] = True
+        return json.dumps(answer, indent=2)
     if progress.paid_saved:
         # The preimage is on disk: the paid-retry answers (``signupState.paidRetryAnswers``).
         if isinstance(e, L402RedirectError):
@@ -1825,8 +1982,14 @@ def _pay_failure_answer(
         if amount_paid or receipt_scope.receipt_written is not None:
             return json.dumps(_payment_unproven(state, receipt_written, detail), indent=2)
         # A resumed paying state refused before the wallet was asked: nothing paid THIS call.
+        from ..idempotent_wallet import DuplicateSubmissionError
+        from ..operation_ledger import LedgerReadError
+
+        fixed = after_pay_detail(
+            _caused_by(e, LedgerReadError), _caused_by(e, DuplicateSubmissionError)
+        )
         return json.dumps(
-            _signup_unknown(state, "unknown" if progress.wallet_asked else False, detail),
+            _signup_unknown(state, "unknown" if progress.wallet_asked else False, fixed),
             indent=2,
         )
     if progress.hooked and not amount_paid and receipt_scope.receipt_written is None:

@@ -534,10 +534,15 @@ always safe:
   stored. It does not mint or pay a second claim.
 - **Payment outcome unknown** (the wallet may have paid but gave no answer): an LND wallet is
   asked about the payment hash first, and a settled payment is redeemed without paying. Otherwise
-  it pays THE SAME saved invoice only when the operation ledger, re-read from disk, shows it was never submitted
-  and it has not expired. Otherwise it reports `payment_state_unknown` (not retryable) with the
-  payment hash and never pays that claim again. Check the wallet's payment history and contact
-  support.
+  it pays THE SAME saved invoice only when the operation ledger, re-read from disk, shows it was
+  never submitted and it has not expired; storage is checked only then. Otherwise it reports
+  `payment_state_unknown` (not retryable) with the payment hash and a fixed `detail` sentence
+  naming the cause, and requests no new invoice for that claim. A ledger that cannot be read
+  counts as "may have been submitted", never as "never submitted". Check the wallet's payment history and contact support. If the ledger's `submitted`
+  record cannot be written, the wallet is not asked and the answer is `payment_refused`
+  (`retryable: true`). Deleting the ledger file removes this protection: the same saved invoice
+  would then be submitted once more, which cannot cost a second fee because a settled invoice
+  cannot be paid twice.
 
 `retryable` is true exactly when calling again with the same arguments can make progress, and
 the result's `recovery` matches it: a retry block (with `retryDeadlineNote`) when it is true, a
@@ -573,8 +578,10 @@ No dashboard, no REST client, no human in the loop. Each step is one tool call:
    where it is. Restart the server so the gated tools unlock. *(Skip if you already have a key.)*
    The tool keeps an owner-only record of the payment in progress
    (`signup/signup-<hash>.json` beside the config, one per API URL and email), so calling it
-   again after a crash or a lost answer never pays a second fee: a paid signup is retried with the
-   saved payment, and a finished one answers `already_activated` without sending anything. Two
+   again after a crash or a lost answer requests no new invoice while a payment may be in flight:
+   a paid signup is retried with the saved payment, an unconfirmed one pays only the same saved
+   invoice and only when the operation ledger shows it was never submitted (a settled invoice
+   cannot be paid twice), and a finished one answers `already_activated` without sending anything. Two
    calls for the same email at once: one answers `signup_busy`. A paid signup that can be retried
    says until when in `recovery.retryDeadlineNote`; the .NET and Python servers give the same
    error codes and fields for every signup outcome. The fee goes through the same budget,

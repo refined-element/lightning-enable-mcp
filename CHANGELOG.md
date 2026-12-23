@@ -234,21 +234,59 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
   both ports print the same value. The whole body is scrubbed first and only then cut to length. Success
   bodies, other tools' error text, the verification block, file paths, ids and hashes do not get
   this pass.
-- **Never paid twice for one signup or claim (both ports).** A signup or claim in phase `paying` is
-  never deleted, replaced, treated as expired or stepped back, and no new invoice is requested for it.
-  A later call re-reads the operation ledger from disk (not a per-process copy) and pays THE SAME
-  saved invoice only when the ledger shows it was never submitted and the invoice has not expired;
-  in every other case it answers `payment_state_unknown` and pays nothing. When the wallet can report
-  on a payment hash (LND only, through its payment-tracking route, bounded to 10 seconds), both
-  tools ask it first: a settled payment whose preimage hashes to the payment hash moves the state
-  to `paid` and the retry goes ahead without paying; a failed payment, one the node never sent, or
-  a wallet that cannot answer (Strike, OpenNode, NWC, an LND node without the route) falls back to
-  the ledger rule; anything else is `payment_state_unknown`. `payment_state_unknown` and `payment_unproven` are final answers
+- **No new invoice for a signup or claim whose payment may be in flight (both ports).** A signup or
+  claim in phase `paying` is never deleted, replaced, treated as expired or stepped back, and no new
+  invoice is requested for it. In order, a later call: (1) asks the wallet about the payment hash
+  when the wallet can answer (LND only, in both ports, through its payment-tracking route with the
+  hash as padded base64url, connecting included in a 10-second bound): a settled payment whose
+  preimage hashes to the payment hash moves the state to `paid`; a failed payment, one the node
+  never sent, or a wallet that cannot answer (Strike, OpenNode, NWC, an LND node without the route)
+  falls back to (2); anything else is `payment_state_unknown`; (2) re-reads the operation ledger
+  from disk (not a per-process copy) and submits THE SAME saved invoice again only when that read
+  succeeds, finds no record of it, and the invoice has not expired. A missing ledger file, or a torn
+  last line (no newline after it: the `submitted` line is written before the wallet is called, so a
+  torn line means the wallet was never asked), is no record; a complete line that names this
+  payment but cannot be read as a record, or any other read failure (another process holding the
+  file without sharing, permissions), is `payment_state_unknown`; a complete unreadable line naming
+  another payment is skipped; (3) only when
+  it is about to pay or to redeem, checks storage (a settled payment about to be redeemed needs a
+  writable directory, not persistent storage). A call that will neither pay nor redeem never
+  answers a storage refusal. Python: with no wallet configured, a `paying` state answers
+  `payment_state_unknown`, not "no wallet" (.NET answers "no wallet" when the ledger would allow
+  paying the saved invoice). A resumed `paying` state refused by the budget before the
+  wallet is asked answers `payment_refused` (`paid: false`, `retryable: true`; the next call pays
+  the same saved invoice). A client that cannot be told to pay the saved invoice never pays for a
+  `paying` state. `payment_state_unknown` and `payment_unproven` are final answers
   (`retryable: false`) whose recovery is `{method: "support", paymentHash, instructions}`: check the
-  wallet's payment history for the hash and contact support; calling again never pays again, and
-  finishes only if the wallet can confirm the payment. They no
-  longer carry a retry block or a `retryDeadlineNote` (with no preimage saved, a retry cannot
-  redeem).
+  wallet's payment history for the hash and contact support; calling again requests no new invoice,
+  and finishes only if the payment can be confirmed. They carry no retry block or
+  `retryDeadlineNote` (with no preimage saved, a retry cannot redeem). The limit: deleting the
+  operation ledger file removes this protection, and a `paying` state would then submit its same
+  saved invoice once more. A settled invoice cannot be paid twice (the receiving node refuses it),
+  so this cannot cost a second fee.
+- **The operation ledger fails closed (both ports).** Reading: before an invoice or on-chain send
+  is handed to the wallet, the ledger is read from disk (another server process may have paid it),
+  and a ledger that cannot be read (by the rule above) stops the payment: the wallet is not asked.
+  Writing: the `submitted` record is appended before the wallet is asked; when that append fails
+  the wallet is not called. `create_lightning_enable_account` and `sell_url` answer a failed append
+  with `payment_refused` (`paid: false`, `paidThisCall: false`, `retryable: true`, `ledgerFile`;
+  the claim's `payment_refused` is retryable like the signup's), and an unreadable ledger with
+  `payment_state_unknown`. `pay_invoice`, `pay_l402_challenge` and `send_onchain` answer an error
+  with `errorCode: "LEDGER_WRITE_FAILED"` or `"LEDGER_UNREADABLE"` (Python also sends `reason`,
+  `paidThisCall: false`, `retryable: true` and `ledgerFile`) and release the budget reservation;
+  tools that pay through the L402 client (`access_l402_resource`, the renewal) answer their unpaid
+  failure with a message saying nothing was paid. Readers and writers share the file with other
+  processes of either port. Rotation moves the file over the previous generation in one step and
+  never deletes it first; a failed rotation keeps both generations.
+- **`payment_state_unknown` at the payment step says why, in fixed words (both ports, both
+  tools).** Its `detail` is one fixed sentence per cause, never text from the wallet, the server or
+  an exception: the wallet lookup was unclear; this call's payment had no clear outcome; the ledger
+  records the saved invoice as submitted; the ledger could not be read; no ledger is available; the
+  saved invoice has expired; or the call stopped unexpectedly at the payment step. The claim's
+  answer now carries `paidThisCall` like the signup's: `"unknown"` only on the call that handed the
+  invoice to the wallet, `false` on every other call (Python: `"unknown"` after an unexpected stop
+  in the signup, where it cannot tell). A paid claim refused with `invalid_l402_token` carries
+  `redeemAttempts` like the other phase-2 answers.
 - **`retryable` means a same-argument call can make progress (both tools).** It is true exactly when
   calling again with the same arguments can move the signup or claim forward, and the recovery block
   always matches it: the retry block (`paymentSpent`, `stateFile`, `retryDeadlineNote`, ...) with
@@ -273,13 +311,14 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
   name with non-ASCII case or whitespace may hash differently than before.
 - **An expired token deadline is worded as expired.** A `tokenExpiresAt` already in the past is
   given as "expired at X", never "until X", in `retryDeadlineNote` and the retry sentences. With no
-  stated deadline, the claim note gives the challenge time in whole seconds with `Z`.
+  stated deadline, the note says "about an hour on current servers, set by the server", and the
+  claim note puts the challenge time (whole seconds with `Z`) inside that same parenthesis.
 - **Smaller fixes.** The saved macaroon and preimage are redacted as literals as soon as a state is
   loaded or saved (a server echoing them is redacted). A lock heartbeat that fails once is retried on
   the next beat. A timestamp is exempt from secret registration only when it has exactly the
   `YYYY-MM-DDTHH:MM:SS[.fraction](Z|±hh:mm)` shape with ASCII digits. Python: a signup state path
   whose parent is a file is treated as no state on POSIX too. Python: the LND wallet can report on
-  an outgoing payment by its hash (used only by the signup's `paying` rule above).
+  an outgoing payment by its hash (used only by the `paying` rule above, in both tools).
 - **Wire details.** .NET: a signup's `merchantId` is the server's number, no longer a string. Python:
   a successful signup's `activation.amountSats` is always a number (`0` where it used to be
   `null`).
@@ -288,10 +327,23 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
   `config.json` had become unparseable, not an object, or missing, dropping the spending limits loaded
   at startup. A reload now keeps the configuration loaded last (its spending limits, session limits
   and confirmation settings) and logs one warning that names the file, never its contents.
-- **Python: state and config objects no longer print secrets.** The `repr()` and `str()` of the
-  signup and claim state, the wallet and confirmation settings, the LND, NWC, Strike and OpenNode
-  configs, the L402/MPP challenge and token objects and the x402 offer leave out the macaroon,
-  preimage, invoice, API key, NWC secret and webhook secret.
+- **State and config objects no longer print secrets (both ports).** .NET: records holding a
+  secret no longer print it in their text form (`ToString()`). Python: the `repr()` and `str()` of
+  the signup and claim state, the wallet and confirmation settings, the LND, NWC, Strike and
+  OpenNode configs, the L402/MPP challenge and token objects and the x402 offer leave out the
+  macaroon, preimage, invoice, API key, NWC secret and webhook secret.
+- **Python: small parity fixes.** The signup email is trimmed of ASCII whitespace only before it is
+  validated and hashed (a trailing no-break space is an invalid email, as in .NET). A key file is
+  read with a leading byte order mark removed before its fingerprint is taken.
+- **Python 3.10: timestamps read the same as on newer Pythons.** Before 3.11,
+  `datetime.fromisoformat` takes only 3 or 6 fractional digits and no `Z`, so on 3.10 a
+  timestamp with another fractional length (the server and the .NET port can write 1 to 7) was
+  unreadable. A signup or claim then showed no `tokenExpiresAt` (and no "expired at" wording),
+  a saved claim invoice of unreadable age was treated as expired and not paid, and an MPP
+  challenge was treated as expired and refused. Every timestamp on these paths (the signup and
+  claim state, the token deadline, the invoice and MPP challenge expiry, the renewal's saved
+  credential) is now parsed by one strict pattern (`YYYY-MM-DDTHH:MM:SS`, any fractional length,
+  `Z` or an offset), the same on every supported Python.
 - **An unconfirmed payment refused for storage no longer promises a free retry (both ports).** When
   a signup or claim whose payment may have been made (no proof of payment saved) is refused by the
   storage check, the answer is the ordinary `storage_not_writable` / `storage_not_durable` refusal

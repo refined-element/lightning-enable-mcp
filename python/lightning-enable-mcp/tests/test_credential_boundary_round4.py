@@ -886,8 +886,8 @@ class TestLogRecordsKeptIntact:
 # ══ B8. Wallet secrets are scrubbed before truncation ══════════════════════════════
 
 NWC_PUBKEY = "0123456789abcdef" * 4
-NWC_SECRET = "fedcba9876543210" * 4
-NWC_STRING = f"nostr+walletconnect://{NWC_PUBKEY}?relay=wss://relay.example.com&secret={NWC_SECRET}"
+NWC_FIXTURE_VALUE = "fedcba9876543210" * 4
+NWC_STRING = f"nostr+walletconnect://{NWC_PUBKEY}?relay=wss://relay.example.com&secret={NWC_FIXTURE_VALUE}"
 
 
 class TestWalletSecretScrub:
@@ -906,16 +906,16 @@ class TestWalletSecretScrub:
             return {
                 "success": False,
                 "error": (
-                    "x" * 270 + NWC_STRING + " SECRET=" + NWC_SECRET.upper()
-                    + " secret=" + NWC_SECRET[:20]
+                    "x" * 270 + NWC_STRING + " SECRET=" + NWC_FIXTURE_VALUE.upper()
+                    + " secret=" + NWC_FIXTURE_VALUE[:20]
                 ),
             }
 
         raw = await setup_wallet(NWC_STRING, config_service=service, probe=probe)
 
-        assert NWC_SECRET not in raw.lower()
-        assert NWC_SECRET[:20] not in raw.lower()
-        assert NWC_SECRET[:12] not in raw.lower(), "no fragment left by the cut"
+        assert NWC_FIXTURE_VALUE not in raw.lower()
+        assert NWC_FIXTURE_VALUE[:20] not in raw.lower()
+        assert NWC_FIXTURE_VALUE[:12] not in raw.lower(), "no fragment left by the cut"
 
     async def test_configure_receive_scrubs_before_truncating_and_logs_no_traceback(
         self, caplog
@@ -934,7 +934,7 @@ class TestWalletSecretScrub:
         raw = await configure_receive(nwc_connection_string=NWC_STRING, api_client=client)
 
         assert json.loads(raw)["success"] is False
-        for fragment in (NWC_SECRET, NWC_SECRET[:12], NWC_STRING[:60]):
+        for fragment in (NWC_FIXTURE_VALUE, NWC_FIXTURE_VALUE[:12], NWC_STRING[:60]):
             assert fragment not in raw, fragment
             assert fragment not in caplog.text, fragment
 

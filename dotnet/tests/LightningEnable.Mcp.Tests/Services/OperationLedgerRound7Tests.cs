@@ -25,6 +25,56 @@ public class OperationLedgerRound7Tests
         return Path.Combine(dir, "operations.jsonl");
     }
 
+    /// <summary>
+    /// A REAL write failure the OS enforces on both platforms (round 9): the file is made read-only
+    /// (Windows: the read-only attribute; POSIX: mode 0400). Holding the file with FileShare.Read
+    /// does not do it on Linux: .NET maps every FileShare other than None to an advisory
+    /// flock(LOCK_SH), which neither another LOCK_SH nor the ledger's open(O_APPEND) respects.
+    /// The constructor proves the refusal is in force (it is not under root, which ignores the
+    /// mode), so a test can never pass on a simulation that did not happen.
+    /// </summary>
+    internal sealed class ReadOnlyFile : IDisposable
+    {
+        private readonly string _path;
+        private readonly FileAttributes _attributes;
+        private readonly UnixFileMode _mode;
+
+        public ReadOnlyFile(string path)
+        {
+            _path = path;
+            if (OperatingSystem.IsWindows())
+            {
+                _attributes = File.GetAttributes(path);
+                File.SetAttributes(path, _attributes | FileAttributes.ReadOnly);
+            }
+            else
+            {
+                _mode = File.GetUnixFileMode(path);
+                File.SetUnixFileMode(path, UnixFileMode.UserRead);
+            }
+
+            try
+            {
+                using (new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite)) { }
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return; // the OS refuses a write: the simulation is real
+            }
+            Dispose();
+            throw new InvalidOperationException(
+                "The read-only file was still writable (running as root?): this test needs an OS-enforced write refusal.");
+        }
+
+        public void Dispose()
+        {
+            if (OperatingSystem.IsWindows())
+                File.SetAttributes(_path, _attributes);
+            else
+                File.SetUnixFileMode(_path, _mode);
+        }
+    }
+
     private static string PythonLine(string id, string state = "submitted") =>
         "{\"type\":\"operation\",\"operationId\":\"" + id + "\",\"state\":\"" + state
         + "\",\"amountSats\":100,\"timestamp\":\"2026-12-23T00:00:00.000Z\"}\n";
@@ -180,7 +230,7 @@ public class OperationLedgerRound7Tests
         var path = TempPath();
         File.WriteAllText(path, PythonLine("ln:fixture-string-other"));
         var ledger = new OperationLedger(path);
-        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)) // no write sharing
+        using (new ReadOnlyFile(path)) // a real write failure on every platform
         {
             var act = () => ledger.RecordSubmitted(Id, 100, "nwc");
             act.Should().Throw<OperationLedgerWriteException>().Which.LedgerPath.Should().Be(path);
@@ -196,7 +246,7 @@ public class OperationLedgerRound7Tests
         var path = TempPath();
         File.WriteAllText(path, PythonLine("ln:fixture-string-other"));
         var ledger = new OperationLedger(path);
-        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+        using (new ReadOnlyFile(path))
         {
             var act = () => ledger.TryBeginSubmission("onchain:fixture-string-r7", 5000, "strike", out _);
             act.Should().Throw<OperationLedgerWriteException>();
@@ -224,19 +274,24 @@ public class OperationLedgerRound7Tests
     public void R7_L8_Rotation_MoveFails_KeepsThePreviousGeneration()
     {
         var path = TempPath();
-        File.WriteAllText(path + ".1", PythonLine("ln:fixture-string-previous-generation"));
+        // The rotated name is a directory holding the previous generation: the move fails on every
+        // platform (Linux rename(2) answers EISDIR, Windows MoveFileEx access denied). Holding the
+        // current file without delete sharing fails the move on Windows only: rename(2) ignores
+        // open handles.
+        var previous = Path.Combine(path + ".1", "previous-generation");
+        Directory.CreateDirectory(path + ".1");
+        File.WriteAllText(previous, PythonLine("ln:fixture-string-previous-generation"));
         File.WriteAllText(path, PythonLine("ln:fixture-string-current") + new string(' ', 200) + "\n");
         var ledger = new OperationLedger(path, maxBytes: 100);
 
-        // Another process holds the current file open without delete sharing: the move fails.
-        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-            ledger.RecordSubmitted(Id, 100, "nwc");
+        ledger.RecordSubmitted(Id, 100, "nwc");
 
-        File.ReadAllText(path + ".1").Should().Contain("ln:fixture-string-previous-generation");
-        var fresh = new OperationLedger(path);
-        fresh.LookupDurable("ln:fixture-string-previous-generation").Should().NotBeNull();
-        fresh.LookupDurable("ln:fixture-string-current").Should().NotBeNull();
-        fresh.LookupDurable(Id).Should().NotBeNull("the record is appended to the current file when the move fails");
+        File.ReadAllText(previous).Should().Contain("ln:fixture-string-previous-generation",
+            "a failed move deletes nothing");
+        var current = File.ReadAllText(path);
+        current.Should().Contain("ln:fixture-string-current", "the current file was not moved away");
+        current.Should().Contain(Id, "the record is appended to the current file when the move fails");
+        File.Exists(path + ".lock").Should().BeFalse("the rotation lock is released");
     }
 
     [Fact]
@@ -358,7 +413,7 @@ public class OperationLedgerRound7Tests
         var invoice = TestInvoices.Build("lnbc1000n");
 
         Exception? thrown;
-        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)) // the append cannot open the file
+        using (new ReadOnlyFile(path)) // the append cannot open the file, on every platform
             thrown = await Record.ExceptionAsync(() => client.PayChallengeAsync("fixture-string-macaroon", invoice, 1000));
 
         thrown.Should().BeOfType<InvalidOperationException>();

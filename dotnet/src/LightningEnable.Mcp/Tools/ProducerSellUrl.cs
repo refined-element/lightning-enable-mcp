@@ -667,7 +667,14 @@ internal static class ProducerSellUrl
 
         // Anything not provably refused before the wallet is ambiguous: keep 'paying'. A FRESH claim
         // refused before the wallet never consults the ledger (round 8 H2): it goes back to challenge.
-        if (!IsKnownPreWalletRefusal(pay) || (resumedPaying && LedgerKnows(ctx.Ledger, state.Invoice)))
+        // Round 9 (smoke 7, A4): the idempotent wallet's unreadable-ledger refusal asked no wallet, and
+        // nothing before this call could have paid an invoice still in challenge, so for a FRESH claim
+        // it is pre-wallet too; a resumed paying claim keeps payment_state_unknown (operationLedger.read).
+        var ledgerUnreadable = CreateAccountTool.IsLedgerUnreadableRefusal(GetString(pay["error"]));
+        var refusedBeforeWallet = resumedPaying
+            ? IsKnownPreWalletRefusal(pay) && !LedgerKnows(ctx.Ledger, state.Invoice)
+            : IsKnownPreWalletRefusal(pay) || ledgerUnreadable;
+        if (!refusedBeforeWallet)
         {
             return Unknown(state, CreateAccountTool.AfterPayDetail(GetString(pay["error"]), IsKnownPreWalletRefusal(pay)),
                 walletAsked: true);
@@ -716,7 +723,12 @@ internal static class ProducerSellUrl
             ["paid"] = false,
             ["paidThisCall"] = false,
             ["priceSats"] = state.PriceSats,
-            ["nextStep"] = (ledgerWriteFailed
+            ["nextStep"] = (ledgerUnreadable
+                               ? "The operation ledger could not be read, so the wallet was not asked. Fix the file's "
+                                 + "access (another program may hold it open), then call sell_url again with the same "
+                                 + "arguments. The next call reuses the saved invoice while it is valid; the wallet never "
+                                 + "saw it, so once it expires the tool requests a new one."
+                               : ledgerWriteFailed
                                ? "The record that guards against a double payment could not be saved, so the wallet was "
                                  + "not asked. Fix that file's permissions (or free disk space) on the machine running the "
                                  + "MCP server, then call sell_url again with the same arguments."
@@ -727,7 +739,7 @@ internal static class ProducerSellUrl
                                  + "one; if that invoice expires first, the tool does not start over on its own."
                                : ""),
         };
-        if (ledgerWriteFailed && (ctx.Ledger as OperationLedger)?.Path is { } ledgerFile)
+        if ((ledgerWriteFailed || ledgerUnreadable) && (ctx.Ledger as OperationLedger)?.Path is { } ledgerFile)
             refused["ledgerFile"] = Path.GetFullPath(ledgerFile);
         if (pay["budget"] is JsonNode budget)
             refused["budget"] = budget.DeepClone();
@@ -748,7 +760,8 @@ internal static class ProducerSellUrl
             return true;
         var error = GetString(pay["error"]) ?? string.Empty;
         // Contract operationLedger.write: the 'submitted' record could not be saved, so the wallet
-        // was not asked. (An unreadable ledger is not listed: that is unknown.)
+        // was not asked. (An unreadable ledger is not listed: it is pre-wallet only for a fresh claim,
+        // decided by the caller; for a resumed paying claim it is unknown.)
         return error.StartsWith("Payment failed: " + IdempotentWalletService.LedgerWriteRefusalPrefix, StringComparison.Ordinal)
                || error.StartsWith("Confirmation code is invalid", StringComparison.Ordinal)
                || error.StartsWith("Invoice has no amount", StringComparison.Ordinal)

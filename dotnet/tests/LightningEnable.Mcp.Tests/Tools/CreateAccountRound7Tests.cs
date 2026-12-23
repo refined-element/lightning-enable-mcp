@@ -125,8 +125,11 @@ public partial class CreateAccountToolTests
     }
 
     [Fact]
-    public async Task R7_H2_LedgerUnreadableRefusalFromTheWallet_IsUnknown_NotRefused()
+    public async Task R7_H2_LedgerUnreadableRefusalFromTheWallet_FreshSignup_IsRefused_BackToChallenge()
     {
+        // Round 9 (smoke 7, A4): on a FRESH signup the wallet's unreadable-ledger refusal asked no
+        // wallet, so it is payment_refused and the state goes back to challenge. The resumed case
+        // (still payment_state_unknown) is R9_A4_ResumedPaying_UnreadableRefusalFromTheWallet_StaysUnknown_Paying.
         _realLedger = new OperationLedger(LedgerPath);
         _signup.Enqueue(402, ChallengeBody());
         _l402ClientMock
@@ -136,7 +139,8 @@ public partial class CreateAccountToolTests
 
         var raw = await Signup();
 
-        J(raw).GetProperty("error").GetString().Should().Be("payment_state_unknown", raw);
+        J(raw).GetProperty("error").GetString().Should().Be("payment_refused", raw);
+        SignupFile()["phase"]!.GetValue<string>().Should().Be(SignupState.Challenge);
     }
 
     // ── M4: a resumed paying state refused by the budget before the wallet is asked ──

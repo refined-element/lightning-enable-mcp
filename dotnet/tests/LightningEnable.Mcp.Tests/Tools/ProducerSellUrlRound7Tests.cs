@@ -109,8 +109,11 @@ public sealed partial class ProducerSellUrlTests
     }
 
     [Fact]
-    public async Task R7_H2_LedgerUnreadableRefusalFromTheWallet_IsUnknown_NotRefused()
+    public async Task R7_H2_LedgerUnreadableRefusalFromTheWallet_FreshClaim_IsRefused_BackToChallenge()
     {
+        // Round 9 (smoke 7, A4): on a FRESH claim the wallet's unreadable-ledger refusal asked no
+        // wallet, so it is payment_refused and the claim goes back to challenge. The resumed case
+        // (still payment_state_unknown) is R9_A4_ResumedPaying_UnreadableRefusalFromTheWallet_StaysUnknown_Paying.
         _ledger = new OperationLedger(ClaimLedgerPath);
         QueueQuoteAndChallenge();
         PayThrows("Payment failed: " + IdempotentWalletService.LedgerUnreadableRefusalPrefix
@@ -118,7 +121,8 @@ public sealed partial class ProducerSellUrlTests
 
         var raw = await SellAsync();
 
-        Parse(raw).GetProperty("error").GetString().Should().Be("payment_state_unknown", raw);
+        Parse(raw).GetProperty("error").GetString().Should().Be("payment_refused", raw);
+        OnlyState()["phase"]!.GetValue<string>().Should().Be("challenge");
     }
 
     // ── M4 ─────────────────────────────────────────────────────────────────────────

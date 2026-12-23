@@ -440,10 +440,15 @@ public static class CreateAccountTool
             if (ctx.ReceiptScope.ReceiptWritten != null)
                 return PaymentUnproven(state, ctx, detail);
             var preWallet = IsKnownPreWalletRefusal(ex);
+            // Round 9 (smoke 7, A4): the idempotent wallet could not read the ledger, so it refused
+            // before asking the wallet. Nothing before this call could have paid an invoice that was
+            // still in challenge, so for a state THIS call moved that refusal is pre-wallet too. A
+            // resumed paying state keeps the read rule (operationLedger.read): payment_state_unknown.
+            var ledgerUnreadable = IsLedgerUnreadableRefusal(ex);
             // Round 8 H2: a state THIS call moved from challenge, refused before the wallet was asked,
             // goes back to challenge (the wallet never saw the invoice, so it may expire and be
             // replaced), without consulting the ledger: payment_refused, never payment_state_unknown.
-            if (preWallet && movedFromChallenge)
+            if ((preWallet || ledgerUnreadable) && movedFromChallenge)
             {
                 state.Phase = SignupState.Challenge;
                 try
@@ -457,7 +462,7 @@ public static class CreateAccountTool
                     state.Phase = SignupState.Paying;
                 }
                 return PaymentRefused(detail, ctx, ledgerWriteFailed: IsLedgerWriteRefusal(ex.Message),
-                    steppedBack: state.Phase == SignupState.Challenge);
+                    steppedBack: state.Phase == SignupState.Challenge, ledgerUnreadable: ledgerUnreadable);
             }
             // Anything not provably refused before the wallet is ambiguous: keep 'paying'.
             if (!preWallet || ProducerSellUrl.LedgerKnows(ctx.Ledger, state.Invoice))
@@ -591,7 +596,7 @@ public static class CreateAccountTool
     /// A ledger-write refusal names the ledger file.
     /// </summary>
     private static JsonObject PaymentRefused(string message, Ctx ctx, bool ledgerWriteFailed = false,
-        JsonNode? budget = null, bool steppedBack = false)
+        JsonNode? budget = null, bool steppedBack = false, bool ledgerUnreadable = false)
     {
         var result = new JsonObject
         {
@@ -605,10 +610,13 @@ public static class CreateAccountTool
             ["retryable"] = true,
             ["activation"] = new JsonObject { ["paid"] = false, ["amountSats"] = 0 },
         };
-        if (ledgerWriteFailed && (ctx.Ledger as OperationLedger)?.Path is { } ledgerFile)
+        if ((ledgerWriteFailed || ledgerUnreadable) && (ctx.Ledger as OperationLedger)?.Path is { } ledgerFile)
             result["ledgerFile"] = Path.GetFullPath(ledgerFile);
         if (budget != null) result["budget"] = budget;
-        result["hint"] = (ledgerWriteFailed
+        result["hint"] = (ledgerUnreadable
+                             ? "The operation ledger could not be read, so the wallet was not asked and nothing was "
+                               + "paid. Fix the file's access (another program may hold it open), then call "
+                             : ledgerWriteFailed
                              ? "The record that guards against a double payment could not be saved, so the wallet was "
                                + "not asked and nothing was paid. Fix that file's permissions (or free disk space) on the "
                                + "machine running the MCP server, then call "
@@ -623,6 +631,17 @@ public static class CreateAccountTool
         return result;
     }
 
+    /// <summary>
+    /// The idempotent wallet refused because the ledger could not be read (it asked no wallet).
+    /// Pre-wallet only for a state this call moved from challenge (round 9); see <see cref="PayAsync"/>.
+    /// </summary>
+    internal static bool IsLedgerUnreadableRefusal(string? error) =>
+        error != null && error.StartsWith("Payment failed: " + IdempotentWalletService.LedgerUnreadableRefusalPrefix,
+            StringComparison.Ordinal);
+
+    private static bool IsLedgerUnreadableRefusal(Exception ex) =>
+        ex is InvalidOperationException && IsLedgerUnreadableRefusal(ex.Message);
+
     /// <summary>The idempotent wallet refused because the 'submitted' record could not be written.</summary>
     internal static bool IsLedgerWriteRefusal(string? error) =>
         error != null && error.Contains(IdempotentWalletService.LedgerWriteRefusalPrefix, StringComparison.Ordinal);
@@ -631,8 +650,9 @@ public static class CreateAccountTool
     /// The pay errors <see cref="IL402HttpClient.PayChallengeAsync"/> raises only BEFORE the
     /// wallet is asked: no wallet, an amountless or invalid invoice, the maxSats ceiling, the
     /// budget reservation, and the idempotent wallet's ledger-write refusal (contract
-    /// operationLedger.write). Everything else may have reached the wallet, including an
-    /// unreadable ledger (operationLedger.read: unknown, never "never submitted").
+    /// operationLedger.write). An unreadable-ledger refusal is not listed: it counts as pre-wallet
+    /// only for a state this call moved from challenge (round 9); for a resumed paying state it is
+    /// unknown (operationLedger.read). Everything else may have reached the wallet.
     /// </summary>
     private static bool IsKnownPreWalletRefusal(Exception ex)
     {

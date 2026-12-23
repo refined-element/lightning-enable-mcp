@@ -418,6 +418,7 @@ public static class CreateAccountTool
         // be a challenge (a paying state is never stepped back).
         if (state.Phase == SignupState.Challenge && AmountRefusal(state, ctx) is { } amountRefusal)
             return amountRefusal;
+        var movedFromChallenge = state.Phase == SignupState.Challenge;
         state.Phase = SignupState.Paying;
         state.Save(); // immediately before the wallet is asked
         ctx.Options.CrashPoint?.Invoke("paying_saved");
@@ -438,12 +439,32 @@ public static class CreateAccountTool
             // Money left the wallet (or is in flight) without a proof: the wallet seam wrote a receipt.
             if (ctx.ReceiptScope.ReceiptWritten != null)
                 return PaymentUnproven(state, ctx, detail);
+            var preWallet = IsKnownPreWalletRefusal(ex);
+            // Round 8 H2: a state THIS call moved from challenge, refused before the wallet was asked,
+            // goes back to challenge (the wallet never saw the invoice, so it may expire and be
+            // replaced), without consulting the ledger: payment_refused, never payment_state_unknown.
+            if (preWallet && movedFromChallenge)
+            {
+                state.Phase = SignupState.Challenge;
+                try
+                {
+                    state.Save(allowDowngradeFromPaying: true);
+                }
+                catch (Exception saveEx) when (saveEx is IOException or UnauthorizedAccessException
+                                                   or InvalidOperationException)
+                {
+                    // Left paying: the next call follows the paying rule (the ledger has no record).
+                    state.Phase = SignupState.Paying;
+                }
+                return PaymentRefused(detail, ctx, ledgerWriteFailed: IsLedgerWriteRefusal(ex.Message),
+                    steppedBack: state.Phase == SignupState.Challenge);
+            }
             // Anything not provably refused before the wallet is ambiguous: keep 'paying'.
-            if (!IsKnownPreWalletRefusal(ex) || ProducerSellUrl.LedgerKnows(ctx.Ledger, state.Invoice))
-                return Unknown(state, ctx, AfterPayDetail(ex.Message, IsKnownPreWalletRefusal(ex)));
+            if (!preWallet || ProducerSellUrl.LedgerKnows(ctx.Ledger, state.Invoice))
+                return Unknown(state, ctx, AfterPayDetail(ex.Message, preWallet));
 
-            // Refused before the wallet was asked. The state stays paying (contract phases.paying):
-            // the next call pays this same invoice once the ledger shows it was never submitted.
+            // A RESUMED paying state refused before the wallet was asked stays paying (contract
+            // phases.paying): the next call pays this same invoice once the ledger shows it was never submitted.
             return PaymentRefused(detail, ctx, ledgerWriteFailed: IsLedgerWriteRefusal(ex.Message));
         }
 
@@ -570,7 +591,7 @@ public static class CreateAccountTool
     /// A ledger-write refusal names the ledger file.
     /// </summary>
     private static JsonObject PaymentRefused(string message, Ctx ctx, bool ledgerWriteFailed = false,
-        JsonNode? budget = null)
+        JsonNode? budget = null, bool steppedBack = false)
     {
         var result = new JsonObject
         {
@@ -593,9 +614,12 @@ public static class CreateAccountTool
                                + "machine running the MCP server, then call "
                              : "The L402 activation challenge could not be completed and no payment was made. Check "
                                + "wallet balance, budget and configuration, then call ")
-                         + "create_lightning_enable_account again with the same email: it pays the same saved invoice "
-                         + "while it is valid and never requests a new one. If that invoice expires first, the tool does "
-                         + "not start over on its own.";
+                         + "create_lightning_enable_account again with the same email: "
+                         + (steppedBack
+                             ? "it reuses the saved invoice while it is valid; the wallet never saw it, so once it "
+                               + "expires the tool requests a new one."
+                             : "it pays the same saved invoice while it is valid and never requests a new one. If that "
+                               + "invoice expires first, the tool does not start over on its own.");
         return result;
     }
 

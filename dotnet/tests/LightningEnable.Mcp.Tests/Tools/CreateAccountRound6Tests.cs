@@ -144,7 +144,9 @@ public partial class CreateAccountToolTests
 
         J(first).GetProperty("error").GetString().Should().Be("payment_refused", first);
         J(first).GetProperty("paid").GetBoolean().Should().BeFalse();
-        SignupFile()["phase"]!.GetValue<string>().Should().Be("paying", "never stepped back, even after a refusal");
+        // Round 8 H2: THIS call moved it from challenge and the wallet was never asked, so it goes back to
+        // challenge; the next call reuses the same unexpired invoice (still no second 402).
+        SignupFile()["phase"]!.GetValue<string>().Should().Be("challenge");
 
         SetupPay();
         _signup.Enqueue(200, AccountJson);

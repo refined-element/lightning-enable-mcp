@@ -688,6 +688,94 @@ public sealed class CredentialStorageTests : IDisposable
         Directory.GetFiles(_dir, "*.stale-*").Should().BeEmpty("a renamed lock is never left behind");
     }
 
+    /// <summary>
+    /// Round 7 CI (Linux): waiter B judges the lock stale and is delayed; waiter A takes the stale
+    /// lock over and holds a FRESH lock. B must never move A's lock away: if it did, the path would
+    /// be empty and a third waiter D would get in while A is still inside. Deterministic: B is held
+    /// at the seam between judging and taking over, and D tries to acquire right after any rename.
+    /// </summary>
+    [Fact]
+    public void A3_DelayedTaker_NeverMovesAFreshHoldersLockAway_NoThirdWaiterGetsIn()
+    {
+        var lockPath = ConfigFileLock.LockPathFor(_configPath);
+        File.WriteAllText(lockPath, "fixture-string-left-by-a-crashed-process");
+        File.SetLastWriteTimeUtc(lockPath, DateTime.UtcNow - ConfigFileLock.StaleAfter - TimeSpan.FromSeconds(5));
+
+        using var bJudgedStale = new ManualResetEventSlim(false);
+        using var aHolds = new ManualResetEventSlim(false);
+        IDisposable? dHandle = null;
+        Exception? bOutcome = null;
+
+        var b = new Thread(() =>
+        {
+            var first = true;
+            using (FileLock.InjectBeforeStaleTakeover(_ =>
+                   {
+                       if (!first) return;
+                       first = false;
+                       bJudgedStale.Set();
+                       aHolds.Wait(TimeSpan.FromSeconds(10));
+                   }))
+            using (FileLock.InjectAfterStaleRename(_ =>
+                   {
+                       // Whatever B renamed, a waiter arriving now must not get in while A holds.
+                       try { dHandle ??= ConfigFileLock.Acquire(_configPath, TimeSpan.FromMilliseconds(300)); }
+                       catch (ConfigLockTimeoutException) { /* correct: still held */ }
+                   }))
+            {
+                try
+                {
+                    using (ConfigFileLock.Acquire(_configPath, TimeSpan.FromMilliseconds(1500))) { }
+                }
+                catch (Exception ex)
+                {
+                    bOutcome = ex;
+                }
+            }
+        });
+        b.Start();
+        bJudgedStale.Wait(TimeSpan.FromSeconds(10)).Should().BeTrue();
+
+        var a = ConfigFileLock.Acquire(_configPath, TimeSpan.FromSeconds(5)); // A takes the stale lock over
+        var aContent = File.ReadAllText(lockPath);
+        aHolds.Set();
+        b.Join(TimeSpan.FromSeconds(15)).Should().BeTrue();
+
+        try
+        {
+            dHandle.Should().BeNull("a third waiter got the lock while A was still inside");
+            bOutcome.Should().BeOfType<ConfigLockTimeoutException>("A is still inside, so B must time out");
+            File.ReadAllText(lockPath).Should().Be(aContent, "A's lock was neither moved nor replaced");
+        }
+        finally
+        {
+            dHandle?.Dispose();
+            a.Dispose();
+        }
+    }
+
+    [Fact]
+    public void A3_ALiveTakeoverGuard_BlocksTheTakeover_AStaleOneIsRemovedAndTheLockTaken()
+    {
+        var lockPath = ConfigFileLock.LockPathFor(_configPath);
+        var guardPath = FileLock.GuardPathFor(lockPath);
+        File.WriteAllText(lockPath, "fixture-string-left-by-a-crashed-process");
+        File.SetLastWriteTimeUtc(lockPath, DateTime.UtcNow - ConfigFileLock.StaleAfter - TimeSpan.FromSeconds(5));
+
+        // Another taker is at work: nobody else takes the stale lock over.
+        File.WriteAllText(guardPath, "fixture-string-another-taker");
+        var blocked = () => ConfigFileLock.Acquire(_configPath, TimeSpan.FromMilliseconds(300));
+        blocked.Should().Throw<ConfigLockTimeoutException>();
+        File.ReadAllText(lockPath).Should().Be("fixture-string-left-by-a-crashed-process");
+
+        // That taker stopped: its guard goes stale and is removed, then the lock is taken over.
+        File.SetLastWriteTimeUtc(guardPath, DateTime.UtcNow - FileLock.GuardStaleAfter - TimeSpan.FromSeconds(1));
+        using (ConfigFileLock.Acquire(_configPath, TimeSpan.FromSeconds(5)))
+            File.ReadAllText(lockPath).Should().NotContain("crashed-process");
+        File.Exists(guardPath).Should().BeFalse("the guard is released after the takeover");
+        File.Exists(lockPath).Should().BeFalse();
+    }
+
     [Fact]
     public void A3_ManyWaitersOnOneStaleLock_NeverTwoInside()
     {

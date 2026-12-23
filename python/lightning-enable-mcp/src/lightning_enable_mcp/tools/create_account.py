@@ -1446,7 +1446,8 @@ async def _gate_payment(
     policy: list,
 ) -> "Optional[str]":
     """The budget and out-of-band confirmation gate, before anything is paid. Returns an
-    answer when the payment may not go ahead; ``policy[0]`` receives the approval label."""
+    answer when the payment may not go ahead; ``policy[0]`` receives the approval label, and
+    ``policy`` gets a second item, the denial reason, when the budget denied the payment."""
     # Budget gating BEFORE payment (mirrors settle_agent_service / pay_l402_challenge).
     # We gate on max_sats (the ceiling) because the exact fee isn't known until the
     # 402 challenge is minted inside fetch — the confirmation is bound to max_sats,
@@ -1459,6 +1460,7 @@ async def _gate_payment(
         policy[0] = policy_label(approval.level)
 
         if approval.level == ApprovalLevel.DENY:
+            policy.append(str(approval.denial_reason or "Denied by budget policy."))
             return json.dumps({
                 "success": False,
                 "error": f"Account activation denied by budget policy: {approval.denial_reason}",
@@ -1717,6 +1719,21 @@ async def _signup_locked(ctx: "_SignupCtx") -> str:
         ctx.budget_service, ctx.max_sats, ctx.confirmation_nonce, ctx.email, signup_url, policy
     )
     if gate is not None:
+        if saved is not None and saved.phase == ss.PAYING and len(policy) > 1:
+            # ``phases.paying``: a resumed paying state refused by the budget before the wallet
+            # is asked: nothing paid by this call, the state stays paying, and the next call
+            # pays the same saved invoice.
+            answer = _unpaid_failure(
+                "payment_refused",
+                f"Account activation denied by budget policy: {policy[1]}",
+                402,
+                "Nothing was paid by this call. Fix what refused the payment (for example the "
+                "budget), then call create_lightning_enable_account again with the same email: "
+                "it pays the same saved invoice, never a new one.",
+                "payment",
+            )
+            answer["retryable"] = True
+            return json.dumps(answer, indent=2)
         return gate
 
     state = saved or ss.SignupState(
@@ -1917,14 +1934,38 @@ def _pay_failure_answer(
 ) -> str:
     """A call that paid (or tried to) and raised: the saved phase decides."""
     from ..l402_client import L402BudgetExceededError, L402Error, L402RedirectError
-    from ..operation_ledger import LedgerWriteError
+    from ..operation_ledger import LedgerReadError, LedgerWriteError
 
     receipt_written = receipt_scope.receipt_written or False
     amount_paid = getattr(e, "amount_paid", None)
+    stepped_back_hint = (
+        "it reuses the saved invoice while it is valid; the wallet never saw it, so once it "
+        "expires the tool requests a new one."
+    )
+    if isinstance(e, LedgerReadError) and not progress.resumed_paying:
+        # Refused before the wallet, on a state THIS call moved from challenge: back to
+        # challenge, never payment_state_unknown (the wallet was not asked, and nothing
+        # before this call could have paid an invoice still in challenge).
+        if state.phase == ss.PAYING:
+            state.phase = ss.CHALLENGE
+            try:
+                state.save(allow_downgrade_from_paying=True)
+            except Exception as ex:  # noqa: BLE001 — paying is the safe side
+                logger.warning("The signup state could not be restored: %s", type(ex).__name__)
+        answer = _unpaid_failure(
+            "payment_refused", _exception_text(e, 400), 0,
+            "The operation ledger could not be read, so the wallet was not asked and nothing "
+            "was paid. Fix the file's access (another program may hold it open), then call "
+            "create_lightning_enable_account again with the same email: " + stepped_back_hint,
+            "payment",
+        )
+        answer.update({"retryable": True, "ledgerFile": str(e.path)})
+        return json.dumps(answer, indent=2)
     if isinstance(e, LedgerWriteError):
-        # ``operationLedger.write``: the wallet was not asked. The state stays as it was
-        # (this call's own step to paying is undone; a resumed paying state stays paying).
-        if state.phase == ss.PAYING and not progress.resumed_paying:
+        # ``operationLedger.write``: the wallet was not asked. This call's own step to paying
+        # is undone (back to challenge); a resumed paying state stays paying.
+        stepped_back = state.phase == ss.PAYING and not progress.resumed_paying
+        if stepped_back:
             state.phase = ss.CHALLENGE
             try:
                 state.save(allow_downgrade_from_paying=True)
@@ -1933,7 +1974,10 @@ def _pay_failure_answer(
         answer = _unpaid_failure(
             "payment_refused", _exception_text(e, 400), 0,
             "Make the operation ledger file writable, then call create_lightning_enable_account "
-            "again with the same email: it pays the same saved invoice.",
+            "again with the same email: "
+            + (stepped_back_hint if stepped_back
+               else "it pays the same saved invoice while it is valid and never requests a new "
+                    "one. If that invoice expires first, the tool does not start over on its own."),
             "payment",
         )
         answer.update({"retryable": True, "ledgerFile": str(e.path)})

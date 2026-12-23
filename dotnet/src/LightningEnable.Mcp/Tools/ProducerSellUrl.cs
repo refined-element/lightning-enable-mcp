@@ -665,8 +665,9 @@ internal static class ProducerSellUrl
                 detail: CreateAccountTool.Scrub(pay["error"]?.ToString(), 300));
         }
 
-        // Anything not provably refused before the wallet is ambiguous: keep 'paying'.
-        if (!IsKnownPreWalletRefusal(pay) || LedgerKnows(ctx.Ledger, state.Invoice))
+        // Anything not provably refused before the wallet is ambiguous: keep 'paying'. A FRESH claim
+        // refused before the wallet never consults the ledger (round 8 H2): it goes back to challenge.
+        if (!IsKnownPreWalletRefusal(pay) || (resumedPaying && LedgerKnows(ctx.Ledger, state.Invoice)))
         {
             return Unknown(state, CreateAccountTool.AfterPayDetail(GetString(pay["error"]), IsKnownPreWalletRefusal(pay)),
                 walletAsked: true);

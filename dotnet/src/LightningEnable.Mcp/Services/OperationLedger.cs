@@ -139,6 +139,31 @@ public sealed class OperationLedger : IOperationLedger
 
     public string Path => _path;
 
+    /// <summary>How long an append waits for the rotation lock before skipping rotation this time.</summary>
+    internal TimeSpan RotationLockTimeout { get; init; } = TimeSpan.FromSeconds(2);
+
+    private static readonly AsyncLocal<Action?> BetweenReads = new();
+    private static readonly AsyncLocal<Action?> BeforeRotationRecheck = new();
+
+    /// <summary>Test seam: runs between reading the first and the second ledger file.</summary>
+    internal static IDisposable InjectBetweenReads(Action hook) => Seam(BetweenReads, hook);
+
+    /// <summary>Test seam: runs after the rotation lock is taken, before the size is checked again.</summary>
+    internal static IDisposable InjectBeforeRotationRecheck(Action hook) => Seam(BeforeRotationRecheck, hook);
+
+    private static IDisposable Seam(AsyncLocal<Action?> slot, Action hook)
+    {
+        var previous = slot.Value;
+        slot.Value = hook;
+        return new SeamReset(() => slot.Value = previous);
+    }
+
+    private sealed class SeamReset(Action undo) : IDisposable
+    {
+        private Action? _undo = undo;
+        public void Dispose() => Interlocked.Exchange(ref _undo, null)?.Invoke();
+    }
+
     public OperationRecord? Lookup(string operationId)
     {
         if (string.IsNullOrEmpty(operationId)) return null;
@@ -221,7 +246,9 @@ public sealed class OperationLedger : IOperationLedger
         state = default;
         if (string.IsNullOrWhiteSpace(raw)) return false;
         var s = raw.Trim().Replace("_", string.Empty);
-        if (Enum.TryParse<OperationState>(s, ignoreCase: true, out state)) return true;
+        // Names only (round 8 M4): Enum.TryParse also accepts "4" and "99", which name no state.
+        if (s.Length > 0 && (char.IsDigit(s[0]) || s[0] is '-' or '+')) return false;
+        if (Enum.TryParse<OperationState>(s, ignoreCase: true, out state) && Enum.IsDefined(state)) return true;
         if (s.Equals("failed", StringComparison.OrdinalIgnoreCase)) { state = OperationState.FailedNoFunds; return true; }
         return false;
     }
@@ -304,24 +331,84 @@ public sealed class OperationLedger : IOperationLedger
     /// finds none. Contract <c>operationLedger.read</c>: any failure to read throws
     /// <see cref="OperationLedgerUnreadableException"/>; only a missing file counts as empty.
     /// </summary>
+    private const int MaxReadAttempts = 5;
+
     private OperationRecord? ReadFromDisk(string operationId)
     {
-        OperationRecord? latest = null;
-        foreach (var p in new[] { _path + ".1", _path })
+        // Round 8 H1.3: the LIVE file first, then .1. A rotation between the two reads moves the
+        // live file to .1, so its records are still read; the live file's identity (its first line,
+        // or its absence) is checked again at the end, and a changed file is read again.
+        var rotated = _path + ".1";
+        for (var attempt = 0; attempt < MaxReadAttempts; attempt++)
         {
-            byte[]? bytes;
-            try
-            {
-                bytes = ReadShared(p);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
-            {
-                throw new OperationLedgerUnreadableException(p, ex.GetType().Name, ex);
-            }
-            if (bytes == null) continue; // no such file: an empty ledger
-            ParseLines(bytes, operationId, strictPath: p, rec => latest = rec);
+            var live = StrictRead(_path);
+            BetweenReads.Value?.Invoke();
+            var previous = StrictRead(rotated);
+            if (!SameLiveFile(live, StrictPrefix(_path, IdentityLength(live)))) continue;
+
+            OperationRecord? latest = null;
+            if (previous != null) ParseLines(previous, operationId, strictPath: rotated, rec => latest = rec);
+            if (live != null) ParseLines(live, operationId, strictPath: _path, rec => latest = rec); // the live file wins
+            return latest;
         }
-        return latest;
+        throw new OperationLedgerUnreadableException(_path, "the file kept changing while it was read", null);
+    }
+
+    private static byte[]? StrictRead(string path)
+    {
+        try
+        {
+            return ReadShared(path); // null: no such file, an empty ledger
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            throw new OperationLedgerUnreadableException(path, ex.GetType().Name, ex);
+        }
+    }
+
+    /// <summary>The bytes that identify the live file: its first line, newline included (all of it when none).</summary>
+    private static int IdentityLength(byte[]? live)
+    {
+        if (live == null) return 0;
+        var nl = Array.IndexOf(live, (byte)'\n');
+        return nl >= 0 ? nl + 1 : live.Length;
+    }
+
+    /// <summary>The first <paramref name="length"/> bytes of the file now, or null when it does not exist.</summary>
+    private static byte[]? StrictPrefix(string path, int length)
+    {
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var buffer = new byte[length];
+            var read = 0;
+            while (read < length)
+            {
+                var n = fs.Read(buffer, read, length - read);
+                if (n == 0) break;
+                read += n;
+            }
+            return read == length ? buffer : buffer[..read];
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            throw new OperationLedgerUnreadableException(path, ex.GetType().Name, ex);
+        }
+    }
+
+    /// <summary>
+    /// Whether the live file is still the one read: both absent, or the file now starts with the
+    /// first line that was read (a rotated-in file starts with a different line).
+    /// </summary>
+    private static bool SameLiveFile(byte[]? live, byte[]? prefixNow)
+    {
+        if (live == null || prefixNow == null) return live == null && prefixNow == null;
+        var length = IdentityLength(live);
+        return prefixNow.Length == length && live.AsSpan(0, length).SequenceEqual(prefixNow);
     }
 
     /// <summary>Every parseable line (only <paramref name="onlyId"/>'s when given), oldest first.
@@ -386,7 +473,7 @@ public sealed class OperationLedger : IOperationLedger
             // mid-line leaves a fragment the next append completes with ITS line: the record after
             // the fragment is read, the fragment is not. Only content that yields no record at all,
             // on a complete line naming this operation, is undecodable (operationLedger.read).
-            if (!TryParseSegment(segment, out var rec, out var blank))
+            if (!TryParseSegment(segment, out var rec, out var blank, out var namedId))
             {
                 if (complete && strictPath != null && onlyId != null
                     && System.Text.Encoding.UTF8.GetString(segment).Contains(onlyId, StringComparison.Ordinal))
@@ -394,7 +481,15 @@ public sealed class OperationLedger : IOperationLedger
                 continue; // a torn last line, or one for another operation
             }
             if (blank) continue;
-            if (rec == null) continue;
+            if (rec == null)
+            {
+                // Round 8 M4: a complete line naming this operation whose state is not a defined name
+                // (unknown, empty, numeric) may be its record: unreadable, never "no record".
+                if (complete && strictPath != null && onlyId != null
+                    && string.Equals(namedId, onlyId, StringComparison.Ordinal))
+                    throw new OperationLedgerUnreadableException(strictPath, "a line naming this operation has no recognized state");
+                continue;
+            }
             if (onlyId != null && !string.Equals(rec.OperationId, onlyId, StringComparison.Ordinal)) continue;
             // Last line wins — the file is append-only in chronological order.
             onRecord(rec);
@@ -405,17 +500,19 @@ public sealed class OperationLedger : IOperationLedger
     /// A line's record: the whole line, else the first suffix starting at a '{' that decodes (a torn
     /// fragment followed by a complete line). False when no part of it decodes.
     /// </summary>
-    private static bool TryParseSegment(ReadOnlySpan<byte> segment, out OperationRecord? rec, out bool blank)
+    private static bool TryParseSegment(ReadOnlySpan<byte> segment, out OperationRecord? rec, out bool blank,
+        out string? namedId)
     {
         rec = null;
         blank = false;
+        namedId = null;
         for (var from = 0; from < segment.Length || from == 0; )
         {
             try
             {
                 var text = StrictUtf8.GetString(segment[from..]).Trim();
                 if (from == 0 && text.Length == 0) { blank = true; return true; }
-                rec = ParseRecord(text);
+                rec = ParseRecord(text, out namedId);
                 return true;
             }
             catch (Exception ex) when (ex is System.Text.DecoderFallbackException or System.Text.Json.JsonException
@@ -431,10 +528,12 @@ public sealed class OperationLedger : IOperationLedger
         return false;
     }
 
-    private static OperationRecord? ParseRecord(string line)
+    private static OperationRecord? ParseRecord(string line, out string? namedId)
     {
+        namedId = null;
         if (JsonNode.Parse(line) is not JsonObject obj) return null;
-        var id = obj["operationId"]?.GetValue<string>();
+        var id = obj["operationId"] is JsonValue idValue && idValue.TryGetValue<string>(out var idText) ? idText : null;
+        namedId = id;
         var stateStr = obj["state"]?.GetValue<string>();
         if (string.IsNullOrEmpty(id) || !TryParseState(stateStr, out var state)) return null;
         return new OperationRecord(id, state,
@@ -451,30 +550,77 @@ public sealed class OperationLedger : IOperationLedger
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         RotateIfNeeded();
         var isNew = !File.Exists(_path);
-        // Contract operationLedger.sharing + write: shared with other appenders, flushed to disk.
-        using (var fs = new FileStream(_path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
-        {
-            var bytes = System.Text.Encoding.UTF8.GetBytes(line + "\n");
-            fs.Write(bytes, 0, bytes.Length);
-            fs.Flush(flushToDisk: true);
-        }
+        AppendLineToFile(_path, line);
         if (isNew) RestrictPerms();
     }
 
     /// <summary>
-    /// Contract <c>operationLedger.rotation</c>: the current file replaces the rotated one in ONE
-    /// move, so a move that fails (another process holds the file) leaves the previous generation
-    /// in place and the record goes to the current file.
+    /// One line appended to <paramref name="path"/> with no in-process lock (round 8 H1.1): the OS
+    /// makes it atomic across processes of either port. Windows: a handle opened with
+    /// FILE_APPEND_DATA only (no FILE_WRITE_DATA), sharing read|write|delete, written at the
+    /// end-of-file offset. POSIX: open(2) with O_APPEND (.NET's FileMode.Append is not O_APPEND on
+    /// Unix: it opens O_WRONLY|O_CREAT and seeks to the end once). One write call with the complete
+    /// line and its newline, then flushed to disk. Internal so tests can drive it from many threads
+    /// the way separate processes would.
+    /// </summary>
+    internal static void AppendLineToFile(string path, string line)
+    {
+        var bytes = System.Text.Encoding.UTF8.GetBytes(line + "\n");
+        if (OperatingSystem.IsWindows())
+            AtomicAppend.Windows(path, bytes);
+        else
+            AtomicAppend.Posix(path, bytes);
+    }
+
+    /// <summary>
+    /// Round 8 H1.2: rotation is serialized across processes by the cross-port lock-file helper on
+    /// <c>operations.jsonl.lock</c>, and the size is checked again under the lock (another process
+    /// may have rotated meanwhile). A lock that cannot be taken in <see cref="RotationLockTimeout"/>
+    /// skips rotation this time: rotation is never a reason to refuse an append. The current file
+    /// replaces the rotated one in ONE move, so a failed move leaves the previous generation.
     /// </summary>
     private void RotateIfNeeded()
+    {
+        if (!Oversized()) return;
+        IDisposable held;
+        try
+        {
+            held = FileLock.Acquire(_path + ".lock", RotationLockTimeout, RotationLockStaleAfter,
+                () => $"Another process is rotating {_path}.");
+        }
+        catch
+        {
+            return; // held elsewhere or not creatable: append without rotating
+        }
+        using (held)
+        {
+            BeforeRotationRecheck.Value?.Invoke();
+            if (!Oversized()) return;
+            try
+            {
+                File.Move(_path, _path + ".1", overwrite: true);
+            }
+            catch
+            {
+                // Best effort; nothing was deleted.
+            }
+        }
+    }
+
+    /// <summary>Same stale limit as the config lock: a rotation holds the lock for one move.</summary>
+    private static readonly TimeSpan RotationLockStaleAfter = TimeSpan.FromSeconds(30);
+
+    private bool Oversized()
     {
         try
         {
             var fi = new FileInfo(_path);
-            if (fi.Exists && fi.Length > _maxBytes)
-                File.Move(_path, _path + ".1", overwrite: true);
+            return fi.Exists && fi.Length > _maxBytes;
         }
-        catch { /* rotation is best-effort; nothing was deleted */ }
+        catch
+        {
+            return false;
+        }
     }
 
     private void RestrictPerms()
@@ -495,5 +641,113 @@ public sealed class OperationLedger : IOperationLedger
             return string.IsNullOrWhiteSpace(p) ? null : System.IO.Path.GetDirectoryName(p);
         }
         catch { return null; }
+    }
+}
+
+/// <summary>Round 8 H1.1: an append the OS makes atomic across processes (see <see cref="OperationLedger.AppendLineToFile"/>).</summary>
+internal static class AtomicAppend
+{
+    private const uint FileAppendData = 0x0004;
+    private const uint Synchronize = 0x00100000;
+    private const uint ShareReadWriteDelete = 0x1 | 0x2 | 0x4;
+    private const uint OpenAlways = 4;
+    private const uint FileAttributeNormal = 0x80;
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct Overlapped
+    {
+        public UIntPtr Internal;
+        public UIntPtr InternalHigh;
+        public uint Offset;
+        public uint OffsetHigh;
+        public IntPtr EventHandle;
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, uint share,
+        IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool WriteFile(Microsoft.Win32.SafeHandles.SafeFileHandle handle, byte[] buffer, uint count,
+        out uint written, ref Overlapped overlapped);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FlushFileBuffers(Microsoft.Win32.SafeHandles.SafeFileHandle handle);
+
+    /// <summary>
+    /// CreateFileW(path, FILE_APPEND_DATA | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE |
+    /// FILE_SHARE_DELETE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL); one WriteFile at offset
+    /// 0xFFFFFFFF:0xFFFFFFFF (end of file); FlushFileBuffers.
+    /// </summary>
+    public static void Windows(string path, byte[] bytes)
+    {
+        using var handle = CreateFileW(path, FileAppendData | Synchronize, ShareReadWriteDelete, IntPtr.Zero,
+            OpenAlways, FileAttributeNormal, IntPtr.Zero);
+        if (handle.IsInvalid) throw WindowsError(path);
+        var at = new Overlapped { Offset = 0xFFFFFFFF, OffsetHigh = 0xFFFFFFFF };
+        if (!WriteFile(handle, bytes, (uint)bytes.Length, out var written, ref at)) throw WindowsError(path);
+        if (written != bytes.Length) throw new IOException($"short write to {path}: {written} of {bytes.Length} bytes");
+        if (!FlushFileBuffers(handle)) throw WindowsError(path);
+    }
+
+    private static Exception WindowsError(string path)
+    {
+        var code = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
+        return code == 5 // ERROR_ACCESS_DENIED
+            ? new UnauthorizedAccessException($"access to {path} was denied (Win32 error 5)")
+            : new IOException($"{path}: Win32 error {code}", code);
+    }
+
+    [System.Runtime.InteropServices.DllImport("libc", SetLastError = true, EntryPoint = "open")]
+    private static extern int PosixOpen([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPUTF8Str)] string path,
+        int flags, int mode);
+
+    [System.Runtime.InteropServices.DllImport("libc", SetLastError = true, EntryPoint = "write")]
+    private static extern nint PosixWrite(int fd, byte[] buffer, nuint count);
+
+    [System.Runtime.InteropServices.DllImport("libc", SetLastError = true, EntryPoint = "fsync")]
+    private static extern int PosixFsync(int fd);
+
+    [System.Runtime.InteropServices.DllImport("libc", SetLastError = true, EntryPoint = "close")]
+    private static extern int PosixClose(int fd);
+
+    /// <summary>open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600); write; fsync; close.</summary>
+    public static void Posix(string path, byte[] bytes)
+    {
+        int flags;
+        if (OperatingSystem.IsLinux()) flags = 0x1 | 0x40 | 0x400 | 0x80000;                                      // Linux
+        else if (OperatingSystem.IsMacOS() || OperatingSystem.IsIOS()) flags = 0x1 | 0x200 | 0x8 | 0x1000000;    // Darwin
+        else if (OperatingSystem.IsFreeBSD()) flags = 0x1 | 0x200 | 0x8 | 0x100000;                              // FreeBSD
+        else throw new PlatformNotSupportedException("no O_APPEND mapping for this platform");
+
+        var fd = PosixOpen(path, flags, Convert.ToInt32("600", 8));
+        if (fd < 0) throw PosixError(path);
+        try
+        {
+            var pending = bytes;
+            while (pending.Length > 0)
+            {
+                var n = PosixWrite(fd, pending, (nuint)pending.Length);
+                if (n < 0)
+                {
+                    if (System.Runtime.InteropServices.Marshal.GetLastPInvokeError() == 4) continue; // EINTR
+                    throw PosixError(path);
+                }
+                pending = pending[(int)n..]; // a regular file takes the whole line in one write
+            }
+            if (PosixFsync(fd) != 0) throw PosixError(path);
+        }
+        finally
+        {
+            PosixClose(fd);
+        }
+    }
+
+    private static Exception PosixError(string path)
+    {
+        var errno = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
+        return errno is 1 or 13 // EPERM, EACCES
+            ? new UnauthorizedAccessException($"access to {path} was denied (errno {errno})")
+            : new IOException($"{path}: errno {errno}", errno);
     }
 }

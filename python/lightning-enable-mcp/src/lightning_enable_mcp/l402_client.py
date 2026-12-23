@@ -171,16 +171,12 @@ class MppChallenge:
         if not self.expires:
             return False
         value = self.expires.strip()
-        # The contract's forms (any fractional length) read the same on every supported
-        # Python; anything else keeps the interpreter's own reading, and fails closed.
+        # Only the strict parser: the contract's forms (any fractional length; no offset
+        # read as UTC) read the same on every supported Python, and anything else fails
+        # closed, never the interpreter's own fromisoformat reading.
         expires_at = parse_timestamp(value, naive_utc=True)
         if expires_at is None:
-            try:
-                expires_at = datetime.fromisoformat(
-                    value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
-                )
-            except ValueError:
-                return True
+            return True
         if expires_at.tzinfo is None:
             expires_at = expires_at.replace(tzinfo=timezone.utc)
         current = now or datetime.now(timezone.utc)

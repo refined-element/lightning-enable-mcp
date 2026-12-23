@@ -540,7 +540,12 @@ always safe:
   naming the cause, and requests no new invoice for that claim. A ledger that cannot be read
   counts as "may have been submitted", never as "never submitted". Check the wallet's payment history and contact support. If the ledger's `submitted`
   record cannot be written, the wallet is not asked and the answer is `payment_refused`
-  (`retryable: true`). Deleting the ledger file removes this protection: the same saved invoice
+  (`retryable: true`). On a call that moved the claim from `challenge` to `paying`, any refusal
+  before the wallet (a failed append, an unreadable ledger, the budget) puts it back to
+  `challenge` and answers `payment_refused` (`retryable: true`). Each ledger line is appended in
+  one write at the end of the file by the system and flushed to disk before the wallet is asked,
+  so server processes of either port can share the file without losing a line; rotating it to
+  `.1` is serialized by `operations.jsonl.lock`. Deleting the ledger file removes this protection: the same saved invoice
   would then be submitted once more, which cannot cost a second fee because a settled invoice
   cannot be paid twice.
 

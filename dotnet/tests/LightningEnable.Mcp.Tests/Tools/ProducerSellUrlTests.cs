@@ -1220,16 +1220,24 @@ public sealed partial class ProducerSellUrlTests : IDisposable
     }
 
     [Fact]
-    public async Task KnownPreWalletShape_ButTheLedgerSawTheInvoice_IsStillUnknown()
+    public async Task KnownPreWalletShape_ButTheLedgerSawTheInvoice_FreshClaim_IsRefused_ResumedIsUnknown()
     {
+        // Round 8 H2: a FRESH claim refused before the wallet never consults the ledger.
         _ledger = LedgerWithRecord().Object;
         _l402.Setup(c => c.PayChallengeAsync(Macaroon, It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
             .ThrowsAsync(new InvalidOperationException("Budget check failed: session cap"));
         QueueQuoteAndChallenge();
 
-        var result = Parse(await SellAsync());
+        var fresh = Parse(await SellAsync());
 
-        result.GetProperty("error").GetString().Should().Be("payment_state_unknown");
+        fresh.GetProperty("error").GetString().Should().Be("payment_refused");
+        OnlyState()["phase"]!.GetValue<string>().Should().Be("challenge");
+
+        // A RESUMED paying claim keeps the rule: the ledger saw the invoice, so it is unknown.
+        foreach (var f in StateFiles()) File.Delete(f);
+        SaveState(ProducerSellUrl.ClaimState.Paying);
+        var resumed = Parse(await SellAsync());
+        resumed.GetProperty("error").GetString().Should().Be("payment_state_unknown");
         OnlyState()["phase"]!.GetValue<string>().Should().Be("paying");
     }
 

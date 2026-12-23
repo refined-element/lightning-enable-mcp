@@ -302,15 +302,36 @@ internal sealed class ConfigLockTimeoutException(string message) : TimeoutExcept
 /// <c>claimLock</c>). Acquire: exclusive creation (<see cref="FileMode.CreateNew"/>, O_CREAT|O_EXCL)
 /// of the lock file, holding a unique token. Busy: wait 10-40 ms (jittered), checking the deadline
 /// on every iteration. Stale: a lock FILE whose last write is older than the stale limit (a missing
-/// file is never stale); it is taken over by renaming it to <c>{lock}.stale-{32 hex}</c> (no
-/// overwrite, so only one taker wins), checking the renamed file is the one judged stale, then
-/// deleting it. Release: delete the lock only while its content is exactly what this holder wrote.
+/// file is never stale). It is taken over only by the holder of the takeover guard
+/// <c>{lock}.takeover</c> (created exclusively, like the lock): under the guard the taker judges the
+/// lock again (still stale, still the exact bytes it read), renames it to
+/// <c>{lock}.stale-{32 hex}</c>, checks the renamed file is the one judged stale, then deletes it.
+/// Without the guard, a taker delayed after judging could rename a FRESH lock another taker had
+/// just created, leaving the path empty for a third waiter while the fresh holder is still inside
+/// (CI, Linux, round 7). A guard older than <see cref="GuardStaleAfter"/> was left by a taker that
+/// stopped and is itself taken over the same way. Release: delete the lock only while its content
+/// is exactly what this holder wrote.
 /// A lock that cannot be created for a reason other than being held (permission, a directory in
 /// its place) is reported as such, never as "another process".
 /// </summary>
 internal static class FileLock
 {
     private static readonly AsyncLocal<Action<string>?> BeforeTakeover = new();
+    private static readonly AsyncLocal<Action<string>?> AfterTakeoverRename = new();
+
+    /// <summary>A takeover guard older than this was left by a taker that stopped mid-takeover.</summary>
+    internal static readonly TimeSpan GuardStaleAfter = TimeSpan.FromSeconds(10);
+
+    /// <summary>The takeover guard beside a lock file.</summary>
+    internal static string GuardPathFor(string lockPath) => lockPath + ".takeover";
+
+    /// <summary>Test seam: runs after the takeover rename succeeded, before the renamed file is checked.</summary>
+    internal static IDisposable InjectAfterStaleRename(Action<string> hook)
+    {
+        var previous = AfterTakeoverRename.Value;
+        AfterTakeoverRename.Value = hook;
+        return new Reset(() => AfterTakeoverRename.Value = previous);
+    }
 
     /// <summary>Test seam: runs after a lock is judged stale, before the takeover rename.</summary>
     internal static IDisposable InjectBeforeStaleTakeover(Action<string> hook)
@@ -505,23 +526,102 @@ internal static class FileLock
             }
             BeforeTakeover.Value?.Invoke(lockPath);
 
-            var renamed = $"{lockPath}.stale-{Guid.NewGuid():N}";
+            var guard = TryTakeGuard();
+            if (guard == null) return; // another taker is at work: the next attempt decides
+            var tookOver = false;
             try
             {
-                File.Move(lockPath, renamed, overwrite: false);
-            }
-            catch
-            {
-                return; // another taker won the rename, or the owner released it
-            }
+                // Judged again under the guard: a taker delayed since its first look must never move
+                // a lock someone created after that look.
+                string current;
+                try
+                {
+                    if (!IsStale(lockPath, staleAfter)) return;
+                    current = File.ReadAllText(lockPath);
+                }
+                catch
+                {
+                    return;
+                }
+                if (!string.Equals(current, judged, StringComparison.Ordinal)) return;
 
-            try
-            {
+                var renamed = $"{lockPath}.stale-{Guid.NewGuid():N}";
+                try
+                {
+                    File.Move(lockPath, renamed, overwrite: false);
+                }
+                catch
+                {
+                    return; // the owner released it meanwhile
+                }
+                tookOver = true;
+                AfterTakeoverRename.Value?.Invoke(lockPath);
                 FinishTakeover(renamed, judged);
             }
             finally
             {
-                RemoveOldStaleFiles();
+                ReleaseGuard(guard);
+                if (tookOver) RemoveOldStaleFiles();
+            }
+        }
+
+        /// <summary>
+        /// Creates the takeover guard exclusively, or null when another taker holds it. A guard left
+        /// by a taker that stopped (older than <see cref="GuardStaleAfter"/>) is removed by rename
+        /// (only while it still holds the bytes judged), and this attempt gives way to the next.
+        /// </summary>
+        private string? TryTakeGuard()
+        {
+            var guardPath = GuardPathFor(lockPath);
+            var content = $"{{\"pid\":{Environment.ProcessId},\"token\":\"{Guid.NewGuid():N}\",\"takeover\":true}}";
+            try
+            {
+                using (var stream = new FileStream(guardPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    var bytes = Encoding.UTF8.GetBytes(content);
+                    stream.Write(bytes, 0, bytes.Length);
+                }
+                return content;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                RemoveStaleGuard(guardPath);
+                return null;
+            }
+        }
+
+        private static void RemoveStaleGuard(string guardPath)
+        {
+            try
+            {
+                if (!IsStale(guardPath, GuardStaleAfter)) return;
+                var judged = File.ReadAllText(guardPath);
+                var renamed = $"{guardPath}.stale-{Guid.NewGuid():N}";
+                File.Move(guardPath, renamed, overwrite: false);
+                string? got;
+                try { got = File.ReadAllText(renamed); } catch { got = null; }
+                if (string.Equals(got, judged, StringComparison.Ordinal))
+                    File.Delete(renamed);
+                else
+                    File.Move(renamed, guardPath, overwrite: false); // a live guard: put it back
+            }
+            catch
+            {
+                // Gone, or another waiter removed it: the next attempt decides.
+            }
+        }
+
+        private void ReleaseGuard(string content)
+        {
+            var guardPath = GuardPathFor(lockPath);
+            try
+            {
+                if (string.Equals(File.ReadAllText(guardPath), content, StringComparison.Ordinal))
+                    File.Delete(guardPath);
+            }
+            catch
+            {
+                // Left behind, it goes stale after GuardStaleAfter and is removed.
             }
         }
 
@@ -1103,7 +1203,7 @@ internal static class MerchantKeyStore
         // ReadAllText already drops a byte-order mark it detects; a BOM character left in the text
         // (a file saved twice with a BOM, or written as text with one) is removed here too.
         var text = File.ReadAllText(path).Trim();
-        while (text.Length > 0 && text[0] == '﻿')
+        while (text.Length > 0 && text[0] == '\uFEFF')
             text = text[1..].Trim();
         return text;
     }

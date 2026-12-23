@@ -203,11 +203,16 @@ internal sealed class SignupState
     /// Writes the state, re-reading the file first: a save never moves the phase backwards
     /// (contract phases.paying: a paying state is never stepped back to challenge).
     /// </summary>
-    public void Save()
+    /// <param name="allowDowngradeFromPaying">
+    /// Only for a state THIS call moved from challenge to paying and that was refused before the
+    /// wallet was asked (contract operationLedger.write, round 8 H2): paying may go back to challenge.
+    /// </param>
+    public void Save(bool allowDowngradeFromPaying = false)
     {
         var directory = Path.GetDirectoryName(FilePath)!;
         var onDisk = Load(directory, ApiUrl, Email, out _);
-        if (onDisk != null && Rank(onDisk.Phase) > Rank(Phase))
+        var allowed = allowDowngradeFromPaying && onDisk?.Phase == Paying && Phase == Challenge;
+        if (onDisk != null && !allowed && Rank(onDisk.Phase) > Rank(Phase))
             throw new ProducerSellUrl.ClaimStateConflictException(
                 $"The signup state moved to '{onDisk.Phase}' elsewhere; not overwriting it with '{Phase}'.");
 

@@ -758,14 +758,30 @@ class TestAmbiguousPayments:
         assert_no_secrets(raw)
 
     async def test_known_pre_wallet_shape_but_ledger_saw_the_invoice_is_still_unknown(self, env):
+        # A RESUMED paying claim consults the ledger (round 8 H2 leaves it unchanged).
+        save_state(env, sell.PAYING)
+        env["ledger"] = ledger_with_record()
+        env["budget"] = make_budget(ApprovalLevel.DENY, denial="over the cap")
+
+        result, _ = await call(env)
+
+        assert result["error"] == "payment_state_unknown"
+        assert only_state(env)["phase"] == "paying"
+
+    async def test_a_fresh_pre_wallet_refusal_never_consults_the_ledger(self, env):
+        # Round 8 H2: THIS call moved the claim from challenge, so a refusal before the
+        # wallet proves it unpaid; it goes back to challenge.
         env["ledger"] = ledger_with_record()
         env["budget"] = make_budget(ApprovalLevel.DENY, denial="over the cap")
         queue_quote_and_challenge(env)
 
         result, _ = await call(env)
 
-        assert result["error"] == "payment_state_unknown"
-        assert only_state(env)["phase"] == "paying"
+        assert result["error"] == "payment_refused"
+        assert result["retryable"] is True and result["paidThisCall"] is False
+        assert "once it expires the tool requests a new one" in result["nextStep"]
+        assert only_state(env)["phase"] == "challenge"
+        env["ledger"].lookup.assert_not_called()
 
     async def test_payment_unproven_pending_is_paid_true(self, env):
         env["wallet"].pay_invoice = AsyncMock(

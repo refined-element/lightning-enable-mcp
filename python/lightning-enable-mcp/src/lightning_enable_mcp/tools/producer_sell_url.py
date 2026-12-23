@@ -223,6 +223,13 @@ RECOVERY_EMAIL_WARNING = (
     "that is not registered yet, a Nostr public key, or no recovery."
 )
 
+#: A claim this call moved from challenge and that was refused before the wallet was asked
+#: goes back to challenge (``phases.paying``): its invoice is reused while valid, then replaced.
+STEPPED_BACK_NOTE = (
+    " The next call reuses the saved invoice while it is valid; the wallet never saw it, so "
+    "once it expires the tool requests a new one."
+)
+
 REPLAY_ROTATED_NOTE = (
     "This claim was replayed, so the server rotated the account's API key: the newly stored key "
     "is now the only valid one, and any earlier key for this account no longer works."
@@ -1657,7 +1664,8 @@ async def _pay_then_redeem(state: ClaimState, ctx: "_Ctx") -> str:
     detail = sanitize_error(str(pay.get("error") or ""), 300)
 
     if pay.get("reason") == "ledger_write_failed":
-        # ``operationLedger.write``: the wallet was not asked. The claim stays as it was.
+        # ``operationLedger.write``: the wallet was not asked. This call's own step to paying
+        # is undone (back to challenge); a resumed paying claim stays paying.
         if not resumed_paying:
             state.phase = CHALLENGE
             await asyncio.to_thread(state.save, True)
@@ -1674,8 +1682,11 @@ async def _pay_then_redeem(state: ClaimState, ctx: "_Ctx") -> str:
             "priceSats": state.price_sats,
             "nextStep": (
                 "Make the operation ledger file writable, then call sell_url again with exactly "
-                "the same arguments: it pays the same saved invoice."
-            ),
+                "the same arguments."
+            ) + (STEPPED_BACK_NOTE if not resumed_paying else (
+                " It pays the same saved invoice while it is valid and never requests a new one; "
+                "if that invoice expires first, the tool does not start over on its own."
+            )),
         })
 
     # Money left the wallet (or is in flight) without a proof.
@@ -1689,11 +1700,20 @@ async def _pay_then_redeem(state: ClaimState, ctx: "_Ctx") -> str:
         )
 
     # Anything not provably refused before the wallet is ambiguous: keep 'paying'.
-    refused_before_wallet = is_known_pre_wallet_refusal(pay) and not _ledger_knows(
-        ctx.ledger, state.invoice
-    )
+    from ..operation_ledger import LEDGER_UNREADABLE
+
+    if resumed_paying:
+        refused_before_wallet = is_known_pre_wallet_refusal(pay) and not _ledger_knows(
+            ctx.ledger, state.invoice
+        )
+    else:
+        # THIS call moved the claim from challenge: a pre-wallet refusal (an unreadable
+        # ledger included) proves the invoice unpaid without consulting the ledger, and the
+        # claim goes back to challenge.
+        refused_before_wallet = (
+            is_known_pre_wallet_refusal(pay) or pay.get("errorCode") == LEDGER_UNREADABLE
+        )
     if not refused_before_wallet:
-        from ..operation_ledger import LEDGER_UNREADABLE
         from .create_account import after_pay_detail
 
         known = is_known_pre_wallet_refusal(pay) or pay.get("errorCode") == "ALREADY_SUBMITTED"
@@ -1753,14 +1773,22 @@ async def _pay_then_redeem(state: ClaimState, ctx: "_Ctx") -> str:
         "stage": "payment",
         "error": "payment_refused",
         "message": "The claim was not paid: " + (detail or "unknown error") + " Nothing was charged.",
-        "retryable": False,
+        "retryable": True,
         "paid": False,
+        "paidThisCall": False,
         "priceSats": state.price_sats,
         "nextStep": (
             "If a confirmation code was rejected, call sell_url again with the same arguments and "
             "no confirmation_nonce to request a new one."
-        ),
+        ) + STEPPED_BACK_NOTE,
     }
+    if pay.get("errorCode") == LEDGER_UNREADABLE:
+        refused["ledgerFile"] = pay.get("ledgerFile")
+        refused["nextStep"] = (
+            "The operation ledger could not be read, so the wallet was not asked. Fix the file's "
+            "access (another program may hold it open), then call sell_url again with the same "
+            "arguments."
+        ) + STEPPED_BACK_NOTE
     if "confirmationChannel" in pay:
         refused["confirmationChannel"] = pay["confirmationChannel"]
     return _dumps(refused)

@@ -305,12 +305,15 @@ async def test_claim_this_calls_pay_without_a_clear_outcome(env):
     _assert_unknown(answer, OUTCOME_UNCLEAR, "unknown")
 
 
-async def test_claim_pay_refused_by_an_unreadable_ledger_is_unknown_with_that_detail(env):
+async def test_claim_pay_refused_by_an_unreadable_ledger_is_payment_refused(env):
+    # Round 8 H2 supersedes round 7 here: a FRESH claim refused before the wallet (the ledger
+    # unreadable) goes back to challenge with payment_refused, never payment_state_unknown.
     queue_quote_and_challenge(env)
     env["ledger"] = _unreadable_for(env["dir"] / "ops.jsonl", CLAIM_INVOICE)
     env["wallet"] = IdempotentWallet(env["wallet"], env["ledger"])
     answer, raw = await call(env)
-    _assert_unknown(answer, UNREADABLE, "unknown")
+    assert answer["error"] == "payment_refused", raw
+    assert answer["retryable"] is True and answer["paidThisCall"] is False
 
 
 async def test_claim_unexpected_stop_in_paying(env, monkeypatch):

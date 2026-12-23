@@ -242,7 +242,7 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
   preimage hashes to the payment hash moves the state to `paid`; a failed payment, one the node
   never sent, or a wallet that cannot answer (Strike, OpenNode, NWC, an LND node without the route)
   falls back to (2); anything else is `payment_state_unknown`; (2) re-reads the operation ledger
-  from disk (not a per-process copy) and submits THE SAME saved invoice again only when that read
+  from disk (the file first; this process's own record only when the file has none) and submits THE SAME saved invoice again only when that read
   succeeds, finds no record of it, and the invoice has not expired. A missing ledger file, or a torn
   last line (no newline after it: the `submitted` line is written before the wallet is called, so a
   torn line means the wallet was never asked), is no record; a complete line that names this
@@ -267,17 +267,38 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
 - **The operation ledger fails closed (both ports).** Reading: before an invoice or on-chain send
   is handed to the wallet, the ledger is read from disk (another server process may have paid it),
   and a ledger that cannot be read (by the rule above) stops the payment: the wallet is not asked.
-  Writing: the `submitted` record is appended before the wallet is asked; when that append fails
-  the wallet is not called. `create_lightning_enable_account` and `sell_url` answer a failed append
-  with `payment_refused` (`paid: false`, `paidThisCall: false`, `retryable: true`, `ledgerFile`;
-  the claim's `payment_refused` is retryable like the signup's), and an unreadable ledger with
-  `payment_state_unknown`. `pay_invoice`, `pay_l402_challenge` and `send_onchain` answer an error
+  Writing: the `submitted` record is appended and flushed to disk before the wallet is asked; when
+  that append fails the wallet is not called. In `create_lightning_enable_account` and `sell_url`,
+  a refusal before the wallet on a call that moved the signup or claim from `challenge` to
+  `paying` (a failed append, an unreadable ledger, the budget) puts it back to `challenge` and
+  answers `payment_refused` (`paid: false`, `paidThisCall: false`, `retryable: true`, and
+  `ledgerFile` for a ledger failure; the claim's `payment_refused` is retryable like the
+  signup's), with a hint that the saved invoice is reused while it is valid and replaced after
+  it expires (the wallet never saw it); the ledger is not consulted for that answer. A call that resumed a `paying` state
+  keeps it `paying`: a failed append or a budget refusal is `payment_refused`, and an unreadable
+  ledger is `payment_state_unknown`. `pay_invoice`, `pay_l402_challenge` and `send_onchain` answer an error
   with `errorCode: "LEDGER_WRITE_FAILED"` or `"LEDGER_UNREADABLE"` (Python also sends `reason`,
   `paidThisCall: false`, `retryable: true` and `ledgerFile`) and release the budget reservation;
   tools that pay through the L402 client (`access_l402_resource`, the renewal) answer their unpaid
-  failure with a message saying nothing was paid. Readers and writers share the file with other
-  processes of either port. Rotation moves the file over the previous generation in one step and
-  never deletes it first; a failed rotation keeps both generations.
+  failure with a message saying nothing was paid. Appends are atomic across processes of either
+  port: each line is one write at the end of the file by the system (Windows: a handle with append
+  access only; POSIX: `O_APPEND`), flushed to disk. Rotation is serialized across processes by
+  `operations.jsonl.lock` (waited for up to 2 seconds; a busy lock skips rotation this time and the append goes ahead; the
+  size is checked again under the lock), moves the file over the previous generation in one step
+  and never deletes it first; a failed rotation keeps both generations. Readers read the live file
+  first, then `.1`, and read again when a rotation moved the live file during the read (at most 5
+  reads; still changing is unreadable); a reader does not block a rotation. A complete line
+  naming the payment whose state is unknown, empty or not a string is unreadable, never "no
+  record".
+- **Stale-lock takeover guard (both ports).** A lock file (`config.json.lock`, the signup and
+  claim locks, `operations.jsonl.lock`) judged stale is taken over only by the process that
+  creates `{lock}.takeover` exclusively. Under that guard it judges again (still stale by its
+  modification time, still the exact bytes it read), then renames the lock away, compares the
+  renamed bytes and deletes it. Before, a delayed taker could rename a fresh lock another taker
+  had just created, and a third waiter could get in, so two holders were inside. The guard is
+  released only while it holds the taker's own bytes; a guard older than 10 seconds is removed
+  the same way (renamed, compared, put back if it changed), and that attempt does not take the
+  lock.
 - **`payment_state_unknown` at the payment step says why, in fixed words (both ports, both
   tools).** Its `detail` is one fixed sentence per cause, never text from the wallet, the server or
   an exception: the wallet lookup was unclear; this call's payment had no clear outcome; the ledger
@@ -343,7 +364,8 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
   challenge was treated as expired and refused. Every timestamp on these paths (the signup and
   claim state, the token deadline, the invoice and MPP challenge expiry, the renewal's saved
   credential) is now parsed by one strict pattern (`YYYY-MM-DDTHH:MM:SS`, any fractional length,
-  `Z` or an offset), the same on every supported Python.
+  `Z` or an offset), the same on every supported Python. An MPP `expires` outside that pattern is
+  treated as expired (never paid) on every version; an MPP `expires` with no offset is read as UTC.
 - **An unconfirmed payment refused for storage no longer promises a free retry (both ports).** When
   a signup or claim whose payment may have been made (no proof of payment saved) is refused by the
   storage check, the answer is the ordinary `storage_not_writable` / `storage_not_durable` refusal

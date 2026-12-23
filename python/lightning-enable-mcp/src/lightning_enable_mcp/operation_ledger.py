@@ -30,6 +30,97 @@ logger = logging.getLogger("lightning-enable-mcp.operation-ledger")
 OPERATIONS_FILENAME = "operations.jsonl"
 MAX_OPERATIONS_BYTES = 5 * 1024 * 1024  # 5 MB, rotate to ".1"
 
+#: Rotation is serialized across processes (either port) by ``operations.jsonl.lock``, the
+#: shared lock-file helper. A busy lock skips rotation this time: never a reason to refuse.
+ROTATION_LOCK_TIMEOUT_SECONDS = 2.0
+ROTATION_LOCK_STALE_SECONDS = 30.0
+#: A read is repeated while the live file's identity changes under it (a rotation).
+READ_ATTEMPTS = 5
+
+_IS_WINDOWS = os.name == "nt"
+_FILE_APPEND_DATA = 0x0004
+_SYNCHRONIZE = 0x00100000
+_GENERIC_READ = 0x80000000
+_FILE_SHARE_READ_WRITE_DELETE = 0x7
+_OPEN_EXISTING = 3
+_OPEN_ALWAYS = 4
+_FILE_ATTRIBUTE_NORMAL = 0x80
+_kernel32_dll = None
+
+
+def _kernel32():
+    """kernel32 with ``CreateFileW`` typed (Windows only)."""
+    global _kernel32_dll
+    if _kernel32_dll is None:
+        import ctypes
+        from ctypes import wintypes
+
+        dll = ctypes.WinDLL("kernel32", use_last_error=True)
+        dll.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                    wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
+                                    wintypes.HANDLE]
+        dll.CreateFileW.restype = wintypes.HANDLE
+        dll.CloseHandle.argtypes = [wintypes.HANDLE]
+        _kernel32_dll = dll
+    return _kernel32_dll
+
+
+def _win_fd(path: Path, access: int, disposition: int, crt_flags: int) -> int:
+    """A CRT file descriptor over ``CreateFileW`` with read|write|delete sharing."""
+    import ctypes
+    import msvcrt
+
+    kernel32 = _kernel32()
+    handle = kernel32.CreateFileW(str(path), access, _FILE_SHARE_READ_WRITE_DELETE, None,
+                                  disposition, _FILE_ATTRIBUTE_NORMAL, None)
+    if handle in (None, ctypes.c_void_p(-1).value):
+        error = ctypes.get_last_error()
+        raise OSError(None, ctypes.FormatError(error), str(path), error)
+    try:
+        return msvcrt.open_osfhandle(handle, crt_flags)
+    except Exception:
+        kernel32.CloseHandle(handle)
+        raise
+
+
+def _open_append_fd(path: Path) -> int:
+    """A descriptor whose every write lands at the end of the file, atomically, across
+    processes of either port: on Windows a handle with FILE_APPEND_DATA | SYNCHRONIZE (no
+    FILE_WRITE_DATA, so the system appends; the CRT never seeks), as the .NET port opens it;
+    on POSIX O_APPEND."""
+    if _IS_WINDOWS:
+        return _win_fd(path, _FILE_APPEND_DATA | _SYNCHRONIZE, _OPEN_ALWAYS, 0)
+    return os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_CLOEXEC", 0),
+                   0o600)
+
+
+def _open_shared_read(path: Path):
+    """A binary reader that does not stop another process renaming or deleting the file
+    (Windows: read|write|delete sharing), so a reader never blocks a rotation."""
+    if _IS_WINDOWS:
+        return os.fdopen(_win_fd(path, _GENERIC_READ, _OPEN_EXISTING, os.O_RDONLY), "rb")
+    return open(path, "rb")
+
+
+def _read_bytes(path: Path) -> bytes:
+    with _open_shared_read(path) as f:
+        return f.read()
+
+
+def _identity(path: Path):
+    """The file at ``path`` (device and file id), or None when there is none."""
+    try:
+        st = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _acquire_rotation_lock(lock: Path) -> bytes:
+    from .credential_store import acquire_lock_file
+
+    return acquire_lock_file(lock, ROTATION_LOCK_TIMEOUT_SECONDS, ROTATION_LOCK_STALE_SECONDS)
+
 
 class LedgerWriteError(Exception):
     """The 'submitted' record could not be appended (``operationLedger.write``): the wallet
@@ -199,21 +290,24 @@ class OperationLedger:
         return self._index.get(operation_id)  # type: ignore[union-attr]
 
     def lookup_durable(self, operation_id: str) -> Optional[OperationRecord]:
-        """The operation's record from this process (a submission whose durable append
-        failed is still known here) or from a fresh read of the ledger files, or None when
-        neither has one. Raises :class:`LedgerReadError` when a file that exists cannot be
+        """The operation's record from a fresh read of the ledger files, else this process's
+        own record (a submission whose durable append failed is still known here), else
+        None. Raises :class:`LedgerReadError` when a file that exists cannot be
         read, or a complete line naming this operation cannot be decoded into a record
         (``operationLedger.read``)."""
         if not operation_id:
             return None
-        if self._index is not None and operation_id in self._index:
-            return self._index[operation_id]
         try:
             fresh = self._read_files(strict=True, operation_id=operation_id)
         except Exception as e:  # noqa: BLE001 — unreadable: nothing is proven
             logger.warning("Operation ledger could not be read: %s", type(e).__name__)
             raise LedgerReadError(self._path, type(e).__name__) from None
-        return fresh.get(operation_id)
+        # The disk first (another process may have written since this index was loaded);
+        # this process's own record only when the disk has none.
+        record = fresh.get(operation_id)
+        if record is None and self._index is not None:
+            record = self._index.get(operation_id)
+        return record
 
     def never_submitted_on_disk(self, operation_id: str) -> bool:
         """True only when it is PROVEN that this operation was never submitted: no record in
@@ -329,82 +423,131 @@ class OperationLedger:
         'submitted' line is flushed before the wallet is called, so a torn line means the
         wallet was never asked."""
         needle = operation_id.encode("utf-8") if operation_id else None
-        index: dict = {}
-        # Read the rotated ".1" backup first (older) then the live file (newer).
-        for p in (self._path.with_name(self._path.name + ".1"), self._path):
+        live = self._path
+        older = self._path.with_name(self._path.name + ".1")
+
+        def read(p: Path) -> Optional[bytes]:
+            # ``operationLedger.read``: only a file that does not exist is empty.
             try:
-                # ``operationLedger.read``: only a file that does not exist is empty. Python's
-                # open() on Windows shares read+write, so another process's append handle
-                # does not block this read.
-                try:
-                    with open(p, "rb") as f:
-                        data = f.read()
-                except (FileNotFoundError, NotADirectoryError):
-                    continue
-                segments = data.split(b"\n")
-                # The segment after the last newline is torn unless empty.
-                lines = [(raw.strip(), i < len(segments) - 1) for i, raw in enumerate(segments)]
-                for raw, complete in lines:
-                    if not raw:
-                        continue
-
-                    def undecodable() -> None:
-                        if strict and complete and (needle is None or needle in raw):
-                            raise ValueError("undecodable ledger line naming the operation")
-
-                    try:
-                        obj = json.loads(raw.decode("utf-8"))
-                    except Exception:
-                        undecodable()
-                        continue  # a torn last line, or another operation's line
-                    if not isinstance(obj, dict):
-                        undecodable()
-                        continue
-                    op_id = obj.get("operationId")
-                    state_str = obj.get("state")
-                    state = parse_state(state_str) if isinstance(state_str, str) else None
-                    if not op_id or not isinstance(op_id, str) or state is None:
-                        undecodable()
-                        continue
-                    try:
-                        amount = int(obj.get("amountSats", 0) or 0)
-                    except (TypeError, ValueError):
-                        undecodable()
-                        continue
-                    # Last line wins — append-only file is in chronological order.
-                    index[op_id] = OperationRecord(
-                        op_id,
-                        state,
-                        amount,
-                        obj.get("paymentHash"),
-                        kind=obj.get("kind"),
-                        provider=obj.get("provider"),
-                        payment_id=obj.get("paymentId"),
-                        quote_id=obj.get("quoteId"),
-                        tx_id=obj.get("txId"),
-                    )
-            except Exception as e:  # pragma: no cover - defensive
+                return _read_bytes(p)
+            except (FileNotFoundError, NotADirectoryError):
+                return None
+            except Exception as e:
                 if strict:
                     raise
                 logger.warning("Failed to load operation ledger from %s: %s", p, e)
+                return None
+
+        # The LIVE file first, then ".1"; if the live file changed identity meanwhile (a
+        # rotation moved it), read both again. A record in the live file wins.
+        for _ in range(READ_ATTEMPTS):
+            before = _identity(live)
+            live_data = read(live)
+            older_data = read(older)
+            if _identity(live) == before:
+                break
+        else:
+            if strict:
+                raise ValueError("the ledger kept changing while it was read")
+
+        index: dict = {}
+        for data in (older_data, live_data):
+            if data is not None:
+                self._parse_into(index, data, strict, needle)
         return index
 
+    @staticmethod
+    def _parse_into(index: dict, data: bytes, strict: bool, needle: Optional[bytes]) -> None:
+        segments = data.split(b"\n")
+        # The segment after the last newline is torn unless empty.
+        lines = [(raw.strip(), i < len(segments) - 1) for i, raw in enumerate(segments)]
+        for raw, complete in lines:
+            if not raw:
+                continue
+
+            def undecodable() -> None:
+                if strict and complete and (needle is None or needle in raw):
+                    raise ValueError("undecodable ledger line naming the operation")
+
+            try:
+                obj = json.loads(raw.decode("utf-8"))
+            except Exception:
+                undecodable()
+                continue  # a torn last line, or another operation's line
+            if not isinstance(obj, dict):
+                undecodable()
+                continue
+            op_id = obj.get("operationId")
+            state_str = obj.get("state")
+            state = parse_state(state_str) if isinstance(state_str, str) else None
+            if not op_id or not isinstance(op_id, str) or state is None:
+                undecodable()
+                continue
+            try:
+                amount = int(obj.get("amountSats", 0) or 0)
+            except (TypeError, ValueError):
+                undecodable()
+                continue
+            # Last line wins — append-only file is in chronological order.
+            index[op_id] = OperationRecord(
+                op_id,
+                state,
+                amount,
+                obj.get("paymentHash"),
+                kind=obj.get("kind"),
+                provider=obj.get("provider"),
+                payment_id=obj.get("paymentId"),
+                quote_id=obj.get("quoteId"),
+                tx_id=obj.get("txId"),
+            )
+
     def _append(self, line: str) -> None:
+        """One write of the complete line, at the end of the file by the system (atomic
+        across processes of either port), then flushed to disk. No lock: appends need none."""
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._rotate_if_needed()
         is_new = not self._path.exists()
-        with open(self._path, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        data = (line + "\n").encode("utf-8")
+        fd = _open_append_fd(self._path)
+        try:
+            written = os.write(fd, data)
+            if written != len(data):
+                raise OSError(f"short write to the operation ledger ({written} of {len(data)})")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
         if is_new:
             self._restrict_perms()
 
     def _rotate_if_needed(self) -> None:
+        """Move a full live file to ".1" under ``operations.jsonl.lock``, re-checking the
+        size once the lock is held (another process may have rotated meanwhile). A busy or
+        unusable lock skips rotation this time; the append goes ahead either way."""
         try:
-            if self._path.exists() and self._path.stat().st_size > MAX_OPERATIONS_BYTES:
-                backup = self._path.with_name(self._path.name + ".1")
-                os.replace(self._path, backup)
-        except Exception as e:  # pragma: no cover - defensive
-            logger.warning("Operation ledger rotation failed: %s", e)
+            if os.stat(self._path).st_size <= MAX_OPERATIONS_BYTES:
+                return
+        except OSError:
+            return
+        lock = self._path.with_name(self._path.name + ".lock")
+        try:
+            token = _acquire_rotation_lock(lock)
+        except Exception as e:  # noqa: BLE001 — rotation is never a reason to refuse
+            logger.info("Operation ledger rotation skipped this time: %s", type(e).__name__)
+            return
+        try:
+            try:
+                size = os.stat(self._path).st_size
+            except FileNotFoundError:
+                return
+            if size > MAX_OPERATIONS_BYTES:
+                # One rename over the previous generation; never deleted first.
+                os.replace(self._path, self._path.with_name(self._path.name + ".1"))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Operation ledger rotation failed: %s", type(e).__name__)
+        finally:
+            from .credential_store import release_lock_file
+
+            release_lock_file(lock, token)
 
     def _restrict_perms(self) -> None:
         try:

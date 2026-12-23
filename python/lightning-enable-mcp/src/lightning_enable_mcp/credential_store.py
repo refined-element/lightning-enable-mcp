@@ -399,11 +399,11 @@ def _discard(path: Path) -> None:
 #   Holders compare only against their own token, so the format is free-form.
 # * Wait: every unsuccessful attempt checks the deadline, then sleeps a short, jittered
 #   interval. Past the deadline: :class:`ConfigLockTimeout`.
-# * Stale: a lock file whose mtime is older than the stale limit is taken over by renaming it
-#   to ``{lock name}.stale.{16 hex}`` in the same directory. Only the process whose rename
-#   succeeds proceeds: it checks that the renamed file still holds the bytes it judged stale
-#   (else it renames it back, see :func:`_take_over_stale`), deletes it, and creates its own
-#   lock as above (where it can still lose to another creator). A missing lock is never stale.
+# * Stale: a lock file whose mtime is older than the stale limit is taken over only by the
+#   holder of ``{lock name}.takeover`` (``lock.takeoverGuard``): under that guard it judges
+#   again, renames the lock to ``{lock name}.stale.{16 hex}``, checks the renamed bytes (else
+#   puts it back, see :func:`_take_over_stale`), deletes it, and creates its own lock as above
+#   (where it can still lose to another creator). A missing lock is never stale.
 # * Release: remove the lock only while it still holds this holder's token.
 
 
@@ -420,13 +420,84 @@ def _poll_sleep() -> None:
     time.sleep(_LOCK_POLL_SECONDS + random.uniform(0.0, _LOCK_POLL_JITTER_SECONDS))
 
 
-def _take_over_stale(lock: Path, stale_after_seconds: float) -> None:
-    """Take a stale lock over by atomic rename; a no-op for anyone who loses the rename.
+#: ``lock.takeoverGuard``: a takeover guard older than this is abandoned.
+TAKEOVER_GUARD_STALE_SECONDS = 10
 
-    The bytes are read before the rename and compared after it: if they differ, a new holder
-    created a fresh lock between this process's age check and its rename, and the renamed
-    file is that holder's live lock, so it is put back (only if no other lock appeared
-    meanwhile; never over one)."""
+
+def _takeover_pause(stage: str) -> None:
+    """A delay seam for tests (``judged``, ``guarded``, ``guard_judged``); does nothing."""
+
+
+def _create_exclusive(path: Path, data: bytes) -> bool:
+    """Create ``path`` holding ``data`` only if it does not exist; False when it exists or
+    cannot be created (nothing is left behind)."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+                     0o600)
+    except OSError:
+        return False
+    try:
+        os.write(fd, data)
+    except OSError:
+        os.close(fd)
+        _discard(path)
+        return False
+    os.close(fd)
+    return True
+
+
+def _remove_if_holds(path: Path, expected: bytes) -> bool:
+    """Remove ``path`` only if it holds ``expected``: rename it to a unique name (atomic),
+    compare the renamed bytes, and discard it, or put it back (never over a new file) when
+    they differ. True when it was removed."""
+    moved = path.with_name(f"{path.name}.stale.{_secrets_mod.token_hex(8)}")
+    try:
+        os.rename(path, moved)
+    except OSError:
+        return False
+    try:
+        same = moved.read_bytes() == expected
+    except OSError:
+        same = False
+    if same:
+        _discard(moved)
+        return True
+    try:
+        _place_new(moved, path)
+    except (OSError, CredentialWriteError):
+        _discard(moved)
+    return False
+
+
+def _clear_abandoned_guard(guard: Path) -> None:
+    """A guard older than :data:`TAKEOVER_GUARD_STALE_SECONDS` is removed, but only if it
+    still holds the bytes judged abandoned (else it is put back)."""
+    try:
+        age = time.time() - os.stat(guard).st_mtime
+    except OSError:
+        return
+    if age <= TAKEOVER_GUARD_STALE_SECONDS:
+        return
+    try:
+        judged = guard.read_bytes()
+    except OSError:
+        return
+    _takeover_pause("guard_judged")
+    if _remove_if_holds(guard, judged):
+        logger.warning("Removed an abandoned lock takeover guard (%.0f s old)", age)
+
+
+def _take_over_stale(lock: Path, stale_after_seconds: float) -> None:
+    """Take a stale lock over; a no-op for anyone who does not hold the takeover guard.
+
+    ``lock.takeoverGuard`` (shared with the .NET port): only the process that creates
+    ``{lock}.takeover`` exclusively may take over. Under the guard it judges again (still
+    stale by mtime, still the exact bytes it read before), then renames the lock to a unique
+    name, compares the renamed bytes and discards it (or puts it back, never over a new
+    lock). Without the guard, a delayed taker could rename a FRESH lock another taker had
+    just created, and a third waiter could get in while the path was empty. The guard is
+    released only while it holds this taker's bytes. A guard older than its stale limit is
+    removed (rename and compare); that attempt does not take the lock."""
     # Age first, by stat (which does not hold the file open): opening a live lock on Windows
     # would make its holder's delete fail.
     try:
@@ -439,24 +510,25 @@ def _take_over_stale(lock: Path, stale_after_seconds: float) -> None:
         judged = lock.read_bytes()
     except OSError:
         return
-    taken = lock.with_name(f"{lock.name}.stale.{_secrets_mod.token_hex(8)}")
-    try:
-        os.rename(lock, taken)  # atomic; exactly one taker succeeds
-    except OSError:
-        return  # someone else won the rename, or the holder released it
-    try:
-        still_judged = taken.read_bytes() == judged
-    except OSError:
-        still_judged = False
-    if still_judged:
-        logger.warning("Took over a stale lock file (%.0f s old)", age)
-        _discard(taken)
+    _takeover_pause("judged")
+    guard = lock.with_name(lock.name + ".takeover")
+    mine = _new_token()
+    if not _create_exclusive(guard, mine):
+        _clear_abandoned_guard(guard)
         return
-    # Not the file judged stale: a live lock. Put it back without replacing anything.
     try:
-        _place_new(taken, lock)
-    except (OSError, CredentialWriteError):
-        _discard(taken)
+        _takeover_pause("guarded")
+        try:
+            still_stale = time.time() - os.stat(lock).st_mtime > stale_after_seconds
+            still_judged = still_stale and lock.read_bytes() == judged
+        except OSError:
+            return
+        if not still_judged:
+            return
+        if _remove_if_holds(lock, judged):
+            logger.warning("Took over a stale lock file (%.0f s old)", age)
+    finally:
+        _remove_if_holds(guard, mine)
 
 
 def _refuse_directory(lock: Path) -> None:

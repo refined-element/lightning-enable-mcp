@@ -7,6 +7,7 @@ Handles L402 protocol for HTTP requests with automatic payment.
 import asyncio
 import base64
 import hashlib
+from contextvars import ContextVar
 import json
 import logging
 import re
@@ -262,6 +263,22 @@ def _b64url_decode(value: str) -> bytes:
     normalized = value.strip().replace("-", "+").replace("_", "/")
     padded = normalized + "=" * ((4 - len(normalized) % 4) % 4)
     return base64.b64decode(padded, validate=True)
+
+
+#: The payment hash (SHA-256 of the preimage) of the last invoice :meth:`L402Client.fetch`
+#: paid in the CURRENT task, so a caller can name the payment even when the server sent no
+#: Payment-Receipt. Task-local: concurrent calls never see each other's value. Never the
+#: preimage.
+last_paid_payment_hash: ContextVar["str | None"] = ContextVar(
+    "le_last_paid_payment_hash", default=None
+)
+
+
+def _note_paid_hash(preimage: "str | None") -> None:
+    try:
+        last_paid_payment_hash.set(hashlib.sha256(bytes.fromhex(str(preimage).strip())).hexdigest())
+    except (ValueError, TypeError):
+        last_paid_payment_hash.set(None)
 
 
 def parse_payment_receipt(header_value: str | None) -> dict | None:
@@ -992,6 +1009,7 @@ class L402Client:
             # The paid exchange produced a response body (2xx or an error page): keep its
             # request/response SHA-256 for a later attestation. Redirects have no body worth
             # attesting and are skipped (parity with .NET).
+            _note_paid_hash(preimage)
             self._record_exchange_digest(preimage, method, url, content, response)
 
             if response.status_code >= 400:

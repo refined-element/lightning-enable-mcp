@@ -230,14 +230,13 @@ class TestWiderKeyForms:
         "make",
         [
             lambda k: "see https://x.example/?k=" + k.replace("+", "%2B").replace("/", "%2F").replace("=", "%3D"),
-            lambda k: "https://x.example/keys/" + k,
-            lambda k: "x" + k,
-            lambda k: "key: " + k.rstrip("=") + " end",
             lambda k: '{"apiKey":"' + k.replace("+", "\\u002B") + '"}',
             lambda k: '{"apiKey":"' + k.replace("/", "\\/") + '"}',
-            lambda k: k + k,
         ],
-        ids=["url-encoded", "after-slash", "after-alnum", "no-padding", "u002B", "escaped-slash", "twice"],
+        # Round 4 (``redaction.scope``): the after-slash, after-alnum, no-padding and glued
+        # forms were heuristics outside the final scope and are gone; round 6's known-limit
+        # test documents that they are NOT redacted for an unissued key.
+        ids=["url-encoded", "u002B", "escaped-slash"],
     )
     def test_the_form_is_redacted(self, make):
         for key in (ISSUED, NEVER_ISSUED, STORED):

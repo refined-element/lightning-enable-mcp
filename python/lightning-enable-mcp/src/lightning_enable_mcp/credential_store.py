@@ -22,6 +22,7 @@ anything running as the same OS user can still read these files.
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import logging
 import os
@@ -34,6 +35,7 @@ import time
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, Sequence
+from urllib.parse import quote
 
 logger = logging.getLogger("lightning-enable-mcp.credential_store")
 
@@ -456,6 +458,16 @@ def _take_over_stale(lock: Path, stale_after_seconds: float) -> None:
         _discard(taken)
 
 
+def _refuse_directory(lock: Path) -> None:
+    """A directory in the lock file's place never goes away by itself: the lock cannot be
+    created (``claimLock``), answered at once rather than waited out as a held lock."""
+    if lock.is_dir():
+        raise CredentialWriteError(
+            f"cannot create the lock file in {lock.parent}: a directory is in the lock "
+            "file's place"
+        )
+
+
 def acquire_lock_file(
     lock: Path,
     timeout_seconds: float,
@@ -464,6 +476,7 @@ def acquire_lock_file(
     """Acquire ``lock`` (see the protocol above) and return this holder's token."""
     lock = Path(lock)
     ensure_private_directory(lock.parent)
+    _refuse_directory(lock)
     token = _new_token()
     deadline = time.monotonic() + timeout_seconds
     denied_without_lock = 0
@@ -474,9 +487,12 @@ def acquire_lock_file(
                 lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600
             )
         except FileExistsError:
+            _refuse_directory(lock)
             denied_without_lock = 0
             _take_over_stale(lock, stale_after_seconds)
         except PermissionError:
+            # Windows answers access-denied for a directory at the path.
+            _refuse_directory(lock)
             if os.name == "posix":
                 raise CredentialWriteError(
                     f"cannot create the lock file in {lock.parent}: permission denied"
@@ -580,6 +596,29 @@ class LockHeartbeat:
 
     def is_alive(self) -> bool:
         return self._thread.is_alive()
+
+
+async def finish_in_thread(func: Callable[..., Any], *args: Any) -> Any:
+    """Run ``func`` in a worker thread and wait for it, even through a cancellation.
+
+    Used for storing a received key and saving the claim state: if the calling task is
+    cancelled, it still waits for the worker to finish (and is cancelled afterwards), so the
+    locks it holds are not released while the key is half stored. A second process could
+    otherwise replay the claim and rotate the key under it."""
+    import asyncio
+
+    task = asyncio.ensure_future(asyncio.to_thread(func, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except Exception:  # noqa: BLE001 — the cancellation is what is reported
+                break
+        raise
 
 
 def release_lock_file(lock: Path, token: bytes) -> None:
@@ -835,58 +874,63 @@ def register_sensitive_members(value: Any, _under_sensitive: bool = False) -> No
             register_sensitive_members(v, _under_sensitive)
 
 
-#: Wider forms of a merchant key (round 3, item 1d), checked after the contract pattern:
-#: the key URL-encoded (``%2B``, ``%2F``, ``%3D``), JSON-escaped (``\\u002B``, ``\\/``),
-#: directly after ``/`` or a letter or digit, or with its trailing ``=`` stripped. A
-#: candidate is the last 43 base64 characters (encoded or not) of a run, optionally followed
-#: by one padding character, and is redacted only if, decoded, it has the shape of 32 random
-#: bytes: its last character is one a 32-byte value can end in (``[AEIMQUYcgkosw048]``) and
-#: it holds an upper-case letter, a lower-case letter and a digit. Hex payment hashes and
-#: BOLT11 invoices are single-case, proxy ids are lower-case with ``-``, and URLs break on
-#: ``.``, ``:``, ``-``, ``?`` and ``&``, so they do not qualify.
-_ENC_CHAR = r"(?:[A-Za-z0-9+/]|%2[BbFf]|\\u002[BbFf]|\\/)"
-_ENC_PAD = r"(?:=|%3[Dd]|\\u003[Dd])"
-_ENC_KEY_CANDIDATE = re.compile(
-    rf"{_ENC_CHAR}{{43}}(?:{_ENC_PAD})?"
-    r"(?![A-Za-z0-9+/=]|%2[BbFf]|%3[Dd]|\\u00[0-9A-Fa-f]{2}|\\/)"
+# ``redaction.scope`` (final, identical in both ports): exactly three mechanisms.
+#   (A) literal: every registered value, raw, JSON-escaped (\u002B, \u002b, \u002F, \/,
+#       \u003D) or URL-encoded (:func:`redact_secrets`);
+#   (B) pattern: the padded key shape on decoded text, plus the same shape written with JSON
+#       escapes or URL encoding INCLUDING its padding (:data:`MERCHANT_KEY_FORMS_PATTERN`);
+#   (C) sensitive members dropped from copied server error bodies (:func:`server_copy`).
+# Nothing else: no rule for a key without its '=', glued to other base64 characters, or
+# written with HTML entities (those matched ownership tokens, path segments and ids).
+
+_B_CHAR = r"(?:[A-Za-z0-9+/]|\\u002[BbFf]|\\/|%2[BbFf])"
+_B_PAD = r"(?:=|\\u003[Dd]|%3[Dd])"
+#: (B): :data:`MERCHANT_KEY_PATTERN` and its JSON-escaped and URL-encoded forms, padding
+#: required. Not preceded by a base64 character, ``%`` or ``\`` (so it never starts in the
+#: middle of an escape), and not followed by another base64 character, padding, or an
+#: escaped one.
+MERCHANT_KEY_FORMS_PATTERN = re.compile(
+    rf"(?<![A-Za-z0-9+/%\\]){_B_CHAR}{{43}}{_B_PAD}"
+    r"(?![A-Za-z0-9+/=]|%2[BbFf]|%3[Dd]|\\u002[BbFf]|\\u003[Dd]|\\/)"
 )
-_ENC_DECODE = re.compile(r"%2[Bb]|%2[Ff]|%3[Dd]|\\u002[Bb]|\\u002[Ff]|\\u003[Dd]|\\/")
-_ENC_VALUES = {"%2b": "+", "%2f": "/", "%3d": "=", "\\u002b": "+", "\\u002f": "/",
-               "\\u003d": "=", "\\/": "/"}
-_KEY_LAST_CHARS = frozenset("AEIMQUYcgkosw048")
 
 
-def _decode_candidate(candidate: str) -> str:
-    return _ENC_DECODE.sub(lambda m: _ENC_VALUES[m.group(0).lower()], candidate)
+def _hex_class(digit: str) -> str:
+    return f"[{digit.upper()}{digit.lower()}]" if digit.isalpha() else digit
 
 
-def _looks_like_key(candidate: str) -> bool:
-    body = _decode_candidate(candidate).rstrip("=")
-    return (
-        len(body) == 43
-        and body[-1] in _KEY_LAST_CHARS
-        and any(c.isupper() for c in body)
-        and any(c.islower() for c in body)
-        and any(c.isdigit() for c in body)
-    )
+def _char_forms(ch: str) -> str:
+    """A regex alternation for one character of a registered value: the character, its JSON
+    escapes and its URL encoding."""
+    forms = {re.escape(ch)}
+    if ch == "+":
+        forms |= {r"\\u002[Bb]"}
+    elif ch == "/":
+        forms |= {r"\\u002[Ff]", r"\\/"}
+    elif ch == "=":
+        forms |= {r"\\u003[Dd]"}
+    for escaped in (json.dumps(ch)[1:-1], json.dumps(ch, ensure_ascii=False)[1:-1]):
+        if escaped != ch:
+            forms.add(re.escape(escaped))
+    encoded = quote(ch, safe="")
+    if encoded != ch:
+        forms.add("".join(
+            "%" + _hex_class(part[0]) + _hex_class(part[1])
+            for part in encoded.split("%")[1:]
+        ))
+    return forms.pop() if len(forms) == 1 else "(?:" + "|".join(sorted(forms)) + ")"
 
 
-def _find_encoded_key(text: str) -> bool:
-    return any(_looks_like_key(m.group(0)) for m in _ENC_KEY_CANDIDATE.finditer(text))
-
-
-def _redact_encoded_keys(text: str) -> str:
-    return _ENC_KEY_CANDIDATE.sub(
-        lambda m: REDACTED if _looks_like_key(m.group(0)) else m.group(0), text
-    )
+@functools.lru_cache(maxsize=256)
+def _literal_pattern(value: str) -> "re.Pattern[str]":
+    return re.compile("".join(_char_forms(ch) for ch in value))
 
 
 def scrub_text(text: Any) -> Any:
-    """Registered values and anything shaped like a merchant key replaced: the contract's
-    pattern first, then the wider forms above. No truncation."""
+    """(A) then (B) on one string. No truncation."""
     if not isinstance(text, str):
         return text
-    return _redact_encoded_keys(MERCHANT_KEY_PATTERN.sub(REDACTED, redact_secrets(text)))
+    return MERCHANT_KEY_FORMS_PATTERN.sub(REDACTED, redact_secrets(text))
 
 
 def server_copy(value: Any, drop_sensitive: bool = False) -> Any:
@@ -942,25 +986,20 @@ def secret_scope() -> Iterator[None]:
 
 
 def redact_secrets(text: Any) -> Any:
-    """Replace every registered value (and its JSON-escaped form) in ``text``."""
+    """(A): replace every registered value, raw, JSON-escaped or URL-encoded, in ``text``."""
     if not isinstance(text, str):
         return text
     for value in tuple(_secret_values.get()):
-        text = text.replace(value, REDACTED)
-        escaped = json.dumps(value)[1:-1]
-        if escaped != value:
-            text = text.replace(escaped, REDACTED)
+        text = _literal_pattern(value).sub(REDACTED, text)
     return text
 
 
 def _needs_redaction(text: Optional[str]) -> bool:
     if not text:
         return False
-    if any(
-        value in text or json.dumps(value)[1:-1] in text for value in tuple(_secret_values.get())
-    ):
+    if any(_literal_pattern(value).search(text) for value in tuple(_secret_values.get())):
         return True
-    return MERCHANT_KEY_PATTERN.search(text) is not None or _find_encoded_key(text)
+    return MERCHANT_KEY_FORMS_PATTERN.search(text) is not None
 
 
 def _install_log_redaction() -> None:

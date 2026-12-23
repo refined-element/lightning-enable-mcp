@@ -64,14 +64,14 @@ public sealed partial class ProducerSellUrlTests
     // ── 1d: other spellings of a key inside a server error string ────────────────────
 
     [Fact]
-    public void R3_1d_UrlEncoded_AfterASlash_AndWithoutTheTrailingEquals_AreRedacted()
+    public void R3_1d_UrlEncoded_AndJsonEscaped_WithTheirPadding_AreRedacted()
     {
+        // Round 4 (contract redaction.scope): the round-3 "after a slash" and "no trailing ="
+        // heuristics were removed; R4_KnownLimit pins that those forms are NOT redacted.
         var key = CredentialBoundary.RealShapeKey(3);
         var forms = new Dictionary<string, string>
         {
             ["url-encoded"] = $"see https://x.test/?k={Uri.EscapeDataString(key)}&a=1",
-            ["after a slash"] = $"GET /keys/{key} failed",
-            ["no trailing ="] = $"key {key.TrimEnd('=')} expired",
             ["json-escaped"] = "body {\"k\":" + JsonSerializer.Serialize(key) + "}",
         };
         foreach (var (name, text) in forms)

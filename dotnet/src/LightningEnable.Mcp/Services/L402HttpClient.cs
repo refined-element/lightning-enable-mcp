@@ -810,7 +810,7 @@ public class L402HttpClient : IL402HttpClient
             }
 
             return L402FetchResult.Failed(url, $"Request failed after payment: HTTP {(int)retryResponse.StatusCode}: {content}",
-                (int)retryResponse.StatusCode, amountSats, signature, protocol) with { X402 = details };
+                (int)retryResponse.StatusCode, amountSats, signature, protocol, failureBody: content) with { X402 = details };
         }
         catch (Exception ex)
         {

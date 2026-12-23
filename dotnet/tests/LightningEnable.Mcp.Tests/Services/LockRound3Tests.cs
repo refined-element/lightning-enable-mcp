@@ -27,8 +27,10 @@ public sealed class LockRound3Tests : IDisposable
         try { Directory.Delete(_dir, recursive: true); } catch { /* best effort */ }
     }
 
-    private static readonly TimeSpan Stale = TimeSpan.FromSeconds(1);
-    private static readonly TimeSpan Beat = TimeSpan.FromMilliseconds(150);
+    // Round 4: wide enough that thread-pool delay under full-suite load cannot fail the live-holder
+    // test (a beat would have to be late by more than Stale - Beat = 2.6 s).
+    private static readonly TimeSpan Stale = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan Beat = TimeSpan.FromMilliseconds(400);
 
     [Fact]
     public void TheContractSetsTheHeartbeat()
@@ -47,10 +49,28 @@ public sealed class LockRound3Tests : IDisposable
         var holderContent = File.ReadAllText(lockPath);
 
         // The second caller waits for twice the stale limit: without a heartbeat it would take over.
-        var act = () => ClaimLock.AcquireAsync(_statePath, Stale * 2.5, CancellationToken.None, Stale, Beat);
+        var act = () => ClaimLock.AcquireAsync(_statePath, Stale * 2, CancellationToken.None, Stale, Beat);
 
         await act.Should().ThrowAsync<ConfigLockTimeoutException>();
         File.ReadAllText(lockPath).Should().Be(holderContent, "the live holder still owns its lock");
+    }
+
+    [Fact]
+    public async Task AHeartbeat_KeepsRefreshing_AfterAReaderHeldTheFile()
+    {
+        // A waiter reading the lock file blocks the refresh for a moment (a sharing violation on
+        // Windows). The holder must keep its heartbeat, not stop it for good.
+        var lockPath = ClaimLock.LockPathFor(_statePath);
+        using var held = await ClaimLock.AcquireAsync(_statePath, TimeSpan.FromSeconds(1), CancellationToken.None,
+            Stale, TimeSpan.FromMilliseconds(100));
+        using (new FileStream(lockPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            await Task.Delay(600); // several beats fail while the reader holds the file
+        }
+        var before = File.GetLastWriteTimeUtc(lockPath);
+        await Task.Delay(800);
+
+        File.GetLastWriteTimeUtc(lockPath).Should().BeAfter(before, "the heartbeat resumed once the reader let go");
     }
 
     [Fact]
@@ -81,12 +101,12 @@ public sealed class LockRound3Tests : IDisposable
         using var abandoned = await ClaimLock.AcquireAsync(_statePath, TimeSpan.FromSeconds(1), cts.Token, Stale, Beat);
         cts.Cancel();
         var content = File.ReadAllText(lockPath);
-        using var next = await ClaimLock.AcquireAsync(_statePath, TimeSpan.FromSeconds(4), CancellationToken.None, Stale, Beat);
+        using var next = await ClaimLock.AcquireAsync(_statePath, TimeSpan.FromSeconds(10), CancellationToken.None, Stale, Beat);
         File.ReadAllText(lockPath).Should().NotBe(content, "a holder that stopped refreshing goes stale");
     }
 
     [Fact]
-    public void LeftoverStaleFiles_OlderThanTheStaleLimit_AreRemovedOnALaterAcquire()
+    public void LeftoverStaleFiles_OlderThanTheStaleLimit_AreRemovedAfterATakeover_NeverOnAnOrdinaryAcquire()
     {
         var configPath = Path.Combine(_dir, "config.json");
         var lockPath = ConfigFileLock.LockPathFor(configPath);
@@ -99,9 +119,16 @@ public sealed class LockRound3Tests : IDisposable
         File.WriteAllText(unrelated, "fixture-string-not-ours");
         File.SetLastWriteTimeUtc(unrelated, DateTime.UtcNow - ConfigFileLock.StaleAfter - TimeSpan.FromSeconds(5));
 
+        // An ordinary acquire does not list the directory (round 4, item 5e).
+        using (ConfigFileLock.Acquire(configPath)) { }
+        File.Exists(old).Should().BeTrue("only a takeover cleans up");
+
+        // A dead holder's lock: the takeover removes the old leftovers.
+        File.WriteAllText(lockPath, "fixture-string-left-by-a-stopped-process");
+        File.SetLastWriteTimeUtc(lockPath, DateTime.UtcNow - ConfigFileLock.StaleAfter - TimeSpan.FromSeconds(5));
         using (ConfigFileLock.Acquire(configPath)) { }
 
-        File.Exists(old).Should().BeFalse("a leftover past the stale limit is removed");
+        File.Exists(old).Should().BeFalse("a leftover past the stale limit is removed after a takeover");
         File.Exists(fresh).Should().BeTrue("a recent one may still be in a takeover");
         File.Exists(unrelated).Should().BeTrue("only this lock's leftovers are touched");
     }

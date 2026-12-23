@@ -508,8 +508,9 @@ For an operator with no account who wants to charge for an API they already run:
    restart. If `config.json` cannot be updated (unparseable, read-only, or its lock held too
    long), the key goes to the key file and the note says why. If a replay rotates the key, the
    new key replaces this claim's old one where it was stored (the config slot, or this claim's
-   own key file), but only while that place still holds the old key; `replacedRotatedKey` is
-   then true. A person who needs the key itself opens that file on the server's machine.
+   own key file), but only while that place still holds a key of this claim (the last one
+   stored, or one a stopped run was writing; a claim started by the other port counts too);
+   `replacedRotatedKey` is then true. Another account's key is never replaced. A person who needs the key itself opens that file on the server's machine.
 
 `name` defaults to the target's hostname, and `default_price_sats` (the per-call price buyers
 pay) defaults to the server's. The claim body is written once and sent twice; the payment is
@@ -534,7 +535,8 @@ refusal before payment costs nothing. Two calls for the same claim, even from tw
 processes sharing one config directory, never run at the same time: the second waits up to 10
 seconds, then answers `claim_busy` without requesting or paying anything. The running call
 refreshes its lock while it works; a lock left by a stopped process expires after ten
-minutes. If the lock file cannot be created at all, the answer follows the saved claim: an
+minutes. If the lock file cannot be created at all (a directory in its place included,
+answered at once), the answer follows the saved claim: an
 already-claimed claim answers as such, a claim with no saved state is refused like any other
 unwritable directory (`storage_not_writable`), and any other claim answers `claim_lock_failed`
 with `paid` from the saved state.
@@ -542,7 +544,8 @@ with `paid` from the saved state.
 If the tool stores the key but cannot mark the claim finished, the result is still a success
 with a `stateNote`: do not call `sell_url` again for that claim unless the stored key is lost,
 because a replay may rotate the key. If the server answers without a key and this claim's key
-is already on disk, the result reports that stored key. If it answers without a key and none
+was recorded as stored and is still on disk (no key write left unfinished), the result reports
+that stored key. If it answers without a key and none
 was stored, the result is `api_key_not_returned` (paid, not retryable) with a recovery route.
 
 ### From an API key to a paid endpoint

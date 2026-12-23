@@ -443,7 +443,6 @@ internal static class FileLock
                     var bytes = Encoding.UTF8.GetBytes(_content);
                     stream.Write(bytes, 0, bytes.Length);
                 }
-                RemoveOldStaleFiles();
                 return new Handle(lockPath, _content, heartbeat, heartbeatCancellation);
             }
             catch (UnauthorizedAccessException) when (!File.Exists(lockPath))
@@ -469,7 +468,9 @@ internal static class FileLock
 
         /// <summary>
         /// Removes <c>{lock}.stale-*</c> files a takeover left behind (it could not delete them at
-        /// the time) once they are older than the stale limit. Best effort.
+        /// the time) once they are older than the stale limit. Best effort. Runs only after a
+        /// takeover, before this caller holds the lock, so an ordinary acquire never lists the
+        /// directory and no holder waits on the listing.
         /// </summary>
         private void RemoveOldStaleFiles()
         {
@@ -514,6 +515,18 @@ internal static class FileLock
                 return; // another taker won the rename, or the owner released it
             }
 
+            try
+            {
+                FinishTakeover(renamed, judged);
+            }
+            finally
+            {
+                RemoveOldStaleFiles();
+            }
+        }
+
+        private void FinishTakeover(string renamed, string judged)
+        {
             string? got;
             try { got = File.ReadAllText(renamed); } catch { got = null; }
             if (string.Equals(got, judged, StringComparison.Ordinal) && IsStale(renamed, staleAfter))
@@ -545,7 +558,9 @@ internal static class FileLock
         private readonly string _lockPath;
         private readonly string _content;
         private readonly object _gate = new();
-        private Timer? _heartbeat;
+        // The heartbeat runs on a dedicated background thread, not a thread-pool timer, so a
+        // starved thread pool (a busy process) can never delay refreshes until the lock looks stale.
+        private ManualResetEventSlim? _heartbeat;
         private CancellationTokenRegistration _cancellation;
         private int _released;
 
@@ -555,7 +570,17 @@ internal static class FileLock
             _content = content;
             if (heartbeat is { } period && period > TimeSpan.Zero)
             {
-                _heartbeat = new Timer(_ => Beat(), null, period, period);
+                var stop = new ManualResetEventSlim(false);
+                _heartbeat = stop;
+                new Thread(() =>
+                {
+                    while (!stop.Wait(period)) Beat();
+                    stop.Dispose();
+                })
+                {
+                    IsBackground = true,
+                    Name = "lightning-enable-lock-heartbeat",
+                }.Start();
                 _cancellation = cancellation.Register(StopHeartbeat);
             }
         }
@@ -566,18 +591,37 @@ internal static class FileLock
             lock (_gate)
             {
                 if (_heartbeat == null) return;
-                try
+                // A transient I/O error (another process touching the file at that moment, an
+                // antivirus scan) is retried briefly and, if it persists, left to the next beat.
+                // Stop only when the file is gone or holds another owner's content: one failed
+                // refresh must not end the heartbeat for good.
+                for (var attempt = 0; ; attempt++)
                 {
-                    if (!string.Equals(File.ReadAllText(_lockPath), _content, StringComparison.Ordinal))
+                    try
+                    {
+                        if (!string.Equals(File.ReadAllText(_lockPath), _content, StringComparison.Ordinal))
+                        {
+                            StopHeartbeatLocked();
+                            return;
+                        }
+                        File.SetLastWriteTimeUtc(_lockPath, DateTime.UtcNow);
+                        return;
+                    }
+                    catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                    {
+                        StopHeartbeatLocked(); // gone: not ours any more
+                        return;
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        if (attempt >= 4) return; // keep the timer; the next beat tries again
+                        Thread.Sleep(10);
+                    }
+                    catch
                     {
                         StopHeartbeatLocked();
                         return;
                     }
-                    File.SetLastWriteTimeUtc(_lockPath, DateTime.UtcNow);
-                }
-                catch
-                {
-                    StopHeartbeatLocked(); // gone, unreadable or not ours: stop refreshing
                 }
             }
         }
@@ -589,7 +633,7 @@ internal static class FileLock
 
         private void StopHeartbeatLocked()
         {
-            _heartbeat?.Dispose();
+            _heartbeat?.Set(); // the thread wakes, sees the signal and exits; it disposes the event
             _heartbeat = null;
         }
 
@@ -676,35 +720,29 @@ internal static class CredentialRedaction
     public static bool IsSensitiveName(string name) => SensitiveName.IsMatch(name);
 
     /// <summary>
-    /// Spellings of a real-shape key that <see cref="MerchantKeyPattern"/> (the contract's pattern,
-    /// kept verbatim) misses, each bounded so that hex payment hashes, BOLT11 invoices, URLs and
-    /// proxy ids never match:
-    /// <list type="bullet">
-    /// <item>URL-encoded (<c>+</c> as <c>%2B</c>, <c>/</c> as <c>%2F</c>, <c>=</c> as <c>%3D</c>), 43 decoded characters then '=';</item>
-    /// <item>directly after a '/' (a URL path segment), which the contract's look-behind excludes;</item>
-    /// <item>the trailing '=' stripped: exactly 43 base64 characters, mixing upper case, lower case and
-    /// digits (hashes, invoices and proxy ids are lower case), not beside other token characters;</item>
-    /// <item>JSON-escaped inside serialized text (<c>+</c> as <c>\u002B</c>, <c>/</c> as <c>\/</c>,
-    /// <c>=</c> as <c>\u003D</c>), so a pass over a raw server body or a serialized result still matches.</item>
-    /// </list>
-    /// Still NOT caught: a key glued directly after a letter or digit (or before more base64
-    /// characters), because that text is indistinguishable from the tail of a longer base64 value.
+    /// Contract <c>redaction.scope</c> (B): the same shape as <see cref="MerchantKeyPattern"/>
+    /// written with JSON escapes (<c>\u002B</c>, <c>\u002F</c>, <c>\/</c>, <c>\u003D</c>) or URL
+    /// encoding (<c>%2B</c>, <c>%2F</c>, <c>%3D</c>), always INCLUDING the padding. Nothing else:
+    /// no heuristic for a key without its '=', glued to other characters, or after a '/'
+    /// (those matched ownership-verification tokens, path segments and ids; contract
+    /// <c>knownLimit</c>).
     /// </summary>
-    public static readonly System.Text.RegularExpressions.Regex[] SupplementaryKeyPatterns =
+    public static readonly System.Text.RegularExpressions.Regex[] EncodedKeyPatterns =
     {
-        new(@"(?<![A-Za-z0-9+/])(?:[A-Za-z0-9+/]|%2[BbFf]){43}(?:=|%3[Dd])(?![A-Za-z0-9+/=]|%2[BbFf]|%3[Dd])",
+        // JSON-escaped. A preceding \uXXXX escape (other than an escaped '+', '/' or '=') ends a
+        // token, so a key inside a body that was itself serialized as a string still matches.
+        new(@"(?:(?<![A-Za-z0-9+/])|(?<=\\u[0-9A-Fa-f]{4})(?<!\\u002[BbFf]|\\u003[Dd]))(?:[A-Za-z0-9+/]|\\u002[BbFf]|\\/){43}(?:=|\\u003[Dd])(?![A-Za-z0-9+/=]|\\u002[BbFf]|\\u003[Dd]|\\/)",
             System.Text.RegularExpressions.RegexOptions.Compiled),
-        new(@"(?<=/)[A-Za-z0-9+/]{43}=(?![A-Za-z0-9+/=])", System.Text.RegularExpressions.RegexOptions.Compiled),
-        new(@"(?<![A-Za-z0-9+/=_%-])(?=[A-Za-z0-9+/]{0,42}[A-Z])(?=[A-Za-z0-9+/]{0,42}[a-z])(?=[A-Za-z0-9+/]{0,42}[0-9])[A-Za-z0-9+/]{43}(?![A-Za-z0-9+/=_%-])",
-            System.Text.RegularExpressions.RegexOptions.Compiled),
-        new(@"(?<![A-Za-z0-9+/])(?:[A-Za-z0-9+/]|\\u002[BbFf]|\\/){43}(?:=|\\u003[Dd])(?![A-Za-z0-9+/=])",
+        // URL-encoded. A preceding %XX (other than an encoded '+', '/' or '=') ends a token.
+        new(@"(?:(?<![A-Za-z0-9+/])|(?<=%[0-9A-Fa-f]{2})(?<!%2[BbFf]|%3[Dd]))(?:[A-Za-z0-9+/]|%2[BbFf]){43}(?:=|%3[Dd])(?![A-Za-z0-9+/=]|%2[BbFf]|%3[Dd])",
             System.Text.RegularExpressions.RegexOptions.Compiled),
     };
 
+    /// <summary>Contract <c>redaction.scope</c> (B): <see cref="MerchantKeyPattern"/>, then <see cref="EncodedKeyPatterns"/>.</summary>
     public static string ScrubKeys(string text)
     {
         text = MerchantKeyPattern.Replace(text, SecretRedactor.Marker);
-        foreach (var pattern in SupplementaryKeyPatterns)
+        foreach (var pattern in EncodedKeyPatterns)
             text = pattern.Replace(text, SecretRedactor.Marker);
         return text;
     }
@@ -715,22 +753,24 @@ internal static class CredentialRedaction
     /// matched) except those <paramref name="exempt"/> names by their JSON path.
     /// </summary>
     public static JsonNode? RedactStrings(JsonNode? node, Func<string, string> redact, Func<string, bool>? exempt = null,
-        string path = "$")
+        string path = "$", Func<string, string>? exemptRedact = null)
     {
         switch (node)
         {
             case JsonObject obj:
                 var copy = new JsonObject();
-                foreach (var (k, v) in obj) copy[k] = RedactStrings(v, redact, exempt, path + "." + k);
+                foreach (var (k, v) in obj) copy[k] = RedactStrings(v, redact, exempt, path + "." + k, exemptRedact);
                 return copy;
             case JsonArray arr:
                 var list = new JsonArray();
                 var i = 0;
-                foreach (var item in arr) list.Add(RedactStrings(item, redact, exempt, $"{path}[{i++}]"));
+                foreach (var item in arr) list.Add(RedactStrings(item, redact, exempt, $"{path}[{i++}]", exemptRedact));
                 return list;
             case JsonValue value when value.GetValueKind() == JsonValueKind.String:
                 var text = value.GetValue<string>();
-                return exempt?.Invoke(path) == true ? JsonValue.Create(text) : JsonValue.Create(redact(text));
+                return exempt?.Invoke(path) == true
+                    ? JsonValue.Create(exemptRedact is null ? text : exemptRedact(text))
+                    : JsonValue.Create(redact(text));
             default:
                 return node?.DeepClone();
         }
@@ -1124,6 +1164,7 @@ internal sealed class SecretRedactor
 
     private readonly List<string> _forms = new();
     private readonly List<System.Text.RegularExpressions.Regex> _anyCase = new();
+    private readonly List<System.Text.RegularExpressions.Regex> _variants = new();
 
     /// <summary>
     /// Registers a value matched in any letter case (a hex secret a parser or relay may echo
@@ -1173,9 +1214,56 @@ internal sealed class SecretRedactor
             {
                 if (form.Length > 0 && !_forms.Contains(form)) _forms.Add(form);
             }
+            string? urlEncoded;
+            try { urlEncoded = Uri.EscapeDataString(secret); } catch (UriFormatException) { urlEncoded = null; }
+            if (!string.IsNullOrEmpty(urlEncoded) && !_forms.Contains(urlEncoded)) _forms.Add(urlEncoded);
             // Longest first, so a form never leaves a fragment of a longer one behind.
             _forms.Sort((a, b) => b.Length.CompareTo(a.Length));
+            if (secret.IndexOfAny(EscapedChars) >= 0) _variants.Add(VariantPattern(secret));
         }
+    }
+
+    private static readonly char[] EscapedChars = { '+', '/', '=' };
+
+    /// <summary>
+    /// Contract <c>redaction.scope</c> (A): every spelling of '+', '/' and '=' a JSON encoder or a
+    /// URL encoder produces (<c>\u002B</c>, <c>\u002b</c>, <c>\u002F</c>, <c>\/</c>, <c>\u003D</c>,
+    /// <c>%2B</c>, <c>%2F</c>, <c>%3D</c>), in any mix, around the value's other characters.
+    /// </summary>
+    private static System.Text.RegularExpressions.Regex VariantPattern(string secret)
+    {
+        var pattern = new StringBuilder();
+        foreach (var c in secret)
+        {
+            pattern.Append(c switch
+            {
+                '+' => @"(?:\+|\\u002[Bb]|%2[Bb])",
+                '/' => @"(?:/|\\/|\\u002[Ff]|%2[Ff])",
+                '=' => @"(?:=|\\u003[Dd]|%3[Dd])",
+                _ => System.Text.RegularExpressions.Regex.Escape(c.ToString()),
+            });
+        }
+        return new System.Text.RegularExpressions.Regex(pattern.ToString(), System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+    }
+
+    /// <summary>
+    /// Contract <c>redaction.scope</c> (A) only: the registered values in all their spellings,
+    /// without the key-shape patterns. Used for the ownership-verification block, which is never
+    /// pattern-redacted (it is removed only if it equals a registered value such as the key).
+    /// </summary>
+    public string RedactLiterals(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return string.Empty;
+        lock (_forms)
+        {
+            foreach (var form in _forms)
+                text = text.Replace(form, Marker, StringComparison.Ordinal);
+            foreach (var pattern in _variants)
+                text = pattern.Replace(text, Marker);
+            foreach (var pattern in _anyCase)
+                text = pattern.Replace(text, Marker);
+        }
+        return text;
     }
 
     /// <summary>
@@ -1233,13 +1321,6 @@ internal sealed class SecretRedactor
     public string Redact(string? text)
     {
         if (string.IsNullOrEmpty(text)) return string.Empty;
-        lock (_forms)
-        {
-            foreach (var form in _forms)
-                text = text.Replace(form, Marker, StringComparison.Ordinal);
-            foreach (var pattern in _anyCase)
-                text = pattern.Replace(text, Marker);
-        }
-        return CredentialRedaction.ScrubKeys(text);
+        return CredentialRedaction.ScrubKeys(RedactLiterals(text));
     }
 }

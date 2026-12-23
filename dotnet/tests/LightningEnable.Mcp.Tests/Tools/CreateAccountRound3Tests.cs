@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using FluentAssertions;
 using LightningEnable.Mcp.Models;
 using LightningEnable.Mcp.Services;
+using Moq;
 
 namespace LightningEnable.Mcp.Tests.Tools;
 
@@ -171,5 +172,26 @@ public partial class CreateAccountToolTests
         storage.EnumerateObject().Select(p => p.Name).Should()
             .BeEquivalentTo("written", "location", "path", "active", "host", "error");
         storage.GetProperty("error").ValueKind.Should().Be(JsonValueKind.Null);
+    }
+
+    [Fact]
+    public async Task R4_5a_A2xxWithoutAKey_WhenNothingWasPaid_SaysPaidFalse()
+    {
+        _l402ClientMock
+            .Setup(c => c.PostFirstPartyAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string url, string _, long __, CancellationToken ___) =>
+                L402FetchResult.Succeeded(url, "{\"status\":\"active\",\"merchantId\":123}", 200, "application/json",
+                    paidAmountSats: 0, l402Token: null, protocol: null));
+
+        var result = await CreateAccount(
+            email: TestEmail, l402Client: _l402ClientMock.Object, configService: _configServiceMock.Object);
+
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("error").GetString().Should().Be("api_key_not_returned", result);
+        json.GetProperty("paid").GetBoolean().Should().BeFalse("contract keyNotReturned: paid only when an amount was paid");
+        json.GetProperty("activation").GetProperty("paid").GetBoolean().Should().BeFalse();
+        json.GetProperty("phase").GetString().Should().Be("paid");
+        json.GetProperty("apiKeyStorage").GetProperty("location").GetString().Should().Be("none");
+        result.Should().NotContain("already paid");
     }
 }

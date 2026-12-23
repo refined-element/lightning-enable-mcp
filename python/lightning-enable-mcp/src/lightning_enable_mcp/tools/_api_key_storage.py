@@ -20,7 +20,7 @@ import os
 import re
 import secrets
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Collection, Optional
 
 from ..credential_store import (
     CredentialFileExists,
@@ -94,7 +94,7 @@ def _holds_key(path: Path, api_key: str) -> bool:
         return False
 
 
-def _holds_fingerprint(path: Path, key_fingerprint: str) -> bool:
+def holds_fingerprint(path: Path, key_fingerprint: str) -> bool:
     try:
         return path.is_file() and fingerprint(
             path.read_text(encoding="utf-8").strip()
@@ -106,7 +106,7 @@ def _holds_fingerprint(path: Path, key_fingerprint: str) -> bool:
 def write_key_file(
     key_file: Path,
     api_key: str,
-    replace_fingerprint: Optional[str] = None,
+    replace_fingerprint: "Optional[str | Collection[str]]" = None,
     replaced: Optional[list] = None,
 ) -> Path:
     """Write ``api_key`` to ``key_file`` without ever replacing a file that holds a
@@ -117,6 +117,10 @@ def write_key_file(
     in place and the path is appended to ``replaced``. Returns the path written. Raises
     :class:`CredentialWriteError`."""
     target = Path(key_file)
+    fingerprints = (
+        {replace_fingerprint} if isinstance(replace_fingerprint, str)
+        else set(replace_fingerprint or ())
+    )
     for _ in range(5):
         try:
             write_credential_file(target, api_key + "\n", replace=False)
@@ -124,10 +128,8 @@ def write_key_file(
         except CredentialFileExists:
             if _holds_key(target, api_key):
                 return target
-            if (
-                replace_fingerprint
-                and target == Path(key_file)
-                and _holds_fingerprint(target, replace_fingerprint)
+            if target == Path(key_file) and any(
+                holds_fingerprint(target, f) for f in fingerprints
             ):
                 write_credential_file(target, api_key + "\n", replace=True)
                 if replaced is not None:
@@ -196,7 +198,7 @@ def store_api_key(
     location: str,
     may_replace: Optional[Callable[[str], bool]] = None,
     attempt_errors: Optional[list] = None,
-    replace_key_file_fingerprint: Optional[str] = None,
+    replace_key_file_fingerprint: "Optional[str | Collection[str]]" = None,
     replaced_key_files: Optional[list] = None,
 ) -> dict:
     """Write the key where planned, falling back to the key file, and report truthfully.
@@ -254,13 +256,16 @@ def config_error_from(attempt_errors: Optional[list]) -> Optional[str]:
     return None
 
 
-def storage_note(storage: dict, config_error: Optional[str] = None) -> str:
+def storage_note(
+    storage: dict, config_error: Optional[str] = None, own_key_file: bool = False
+) -> str:
     """Where the key is, in words: never the key, never "read the file".
 
     ``config_error`` is why the config slot could not be written when it was the planned
     target (``configFallback``): the note then says so, never that another key is
     configured. "Another API key is already configured" is said only when the slot (or the
-    environment) really holds a different key."""
+    environment) really holds a different key; ``own_key_file`` (sell_url) says the key went
+    to the claim's own key file while the slot holds none."""
     if not storage.get("written"):
         return (
             "The new API key could not be saved on the machine running the MCP server "
@@ -289,6 +294,14 @@ def storage_note(storage: dict, config_error: Optional[str] = None) -> str:
         f"To use it, a person opens that file and sets the value as {API_KEY_ENV} (or "
         f"{CONFIG_KEY} in config.json) themselves."
     )
+    if own_key_file and not config_error:
+        # The key replaced this claim's earlier key in the claim's own key file; the config
+        # slot holds no other key, so nothing may say it does.
+        return (
+            "The new key was saved in this claim's own key file, where its earlier key was, "
+            f"on the machine running the MCP server, in {path} (readable only by its user), "
+            f"and is not shown here. It is not active. {use_it}"
+        )
     if config_error and _SLOT_TAKEN not in config_error:
         return (
             f"The config file could not be updated ({config_error}), so the new key was saved "

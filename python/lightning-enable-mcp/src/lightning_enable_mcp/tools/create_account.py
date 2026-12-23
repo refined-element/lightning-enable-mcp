@@ -32,7 +32,6 @@ recovery (sign in with the signup email, Settings, regenerate the key); it never
 paying again, because signup has no replay.
 """
 
-import asyncio
 import json
 import logging
 import os
@@ -42,6 +41,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 from ..credential_store import (
     CredentialWriteError,
+    finish_in_thread,
     redact_secrets,
     register_secret,
     register_sensitive_members,
@@ -252,6 +252,11 @@ def _store_and_report(
                 "action=configure_receive points payouts at your own wallet, and "
                 "action=status shows what is still missing."
                 if storage["active"]
+                # ``configFallback``: "keeps using the key it already has" only when the slot
+                # really holds a different key.
+                else "The config file could not be updated, so the new account's key is stored "
+                "in a separate file (see apiKeyNote)."
+                if location == keys.LOCATION_CONFIG and not config_block["written"]
                 else "This server keeps using the API key it already has; the new account's "
                 "key is stored separately (see apiKeyNote)."
             )
@@ -276,9 +281,16 @@ def _key_not_returned(
 ) -> dict:
     """The fee is paid and the server answered 2xx, but with no API key: never a success.
     Recovery is the dashboard; running the tool again would pay a second fee."""
+    from . import _api_key_storage as keys
+
     dashboard = _dashboard_url(account)
+    from ..l402_client import last_paid_payment_hash
+
     reference = payment_receipt.get("reference") if isinstance(payment_receipt, dict) else None
-    payment_hash = reference if isinstance(reference, str) and reference else None
+    # The server's receipt when it sent one, else the hash of the invoice this call paid.
+    payment_hash = (
+        reference if isinstance(reference, str) and reference else last_paid_payment_hash.get()
+    )
     shown_email = _server_value(account.get("email", email))
     return {
         "success": False,
@@ -287,9 +299,14 @@ def _key_not_returned(
         "paid": True,
         "accountCreated": True,
         "retryable": False,
+        "phase": "paid",
         "receipt_written": receipt_written,
         "email": shown_email,
         "activation": {"paid": True, "amountSats": amount_paid},
+        "apiKeyStorage": keys.storage_result(
+            False, keys.LOCATION_NONE, None, False,
+            "the server returned no API key for this account, so there was nothing to store",
+        ),
         "recovery": {
             "method": "dashboard",
             "dashboardUrl": dashboard,
@@ -511,6 +528,9 @@ async def _create_account(
             "l402", context="l402_fastlane_signup", policy=payment_policy
         )
         body = json.dumps({"email": email})
+        from ..l402_client import last_paid_payment_hash
+
+        last_paid_payment_hash.set(None)  # only a payment made by THIS call is named
         with receipt_scope:
             response_text, amount_paid, _payment_receipt = await l402_client.fetch(
                 url=signup_url,
@@ -572,7 +592,8 @@ async def _create_account(
 
         # Off the event loop: the config lock can be waited for (up to its timeout) and the
         # permission change on Windows runs a subprocess.
-        result = await asyncio.to_thread(
+        # Finished even if this call is cancelled (``finish_in_thread``).
+        result = await finish_in_thread(
             _store_and_report, account, api_key, email, config_path, receipt_written, paid,
             amount_paid,
         )

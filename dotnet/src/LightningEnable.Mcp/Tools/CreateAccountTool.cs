@@ -540,14 +540,18 @@ public static class CreateAccountTool
         var dashboard = string.IsNullOrWhiteSpace(dashboardUrl)
             ? $"{FirstPartyOrigin.ResolveApiBaseUrl()}/dashboard"
             : dashboardUrl;
-        const string never = " The activation is already paid and the account exists: do not pay again, and do not "
-                             + "call create_lightning_enable_account again for this email.";
+        // Contract keyNotReturned: paid is true only when this signup actually paid an amount.
+        var paid = fetch.PaidAmountSats > 0;
+        var never = paid
+            ? " The activation is already paid and the account exists: do not pay again, and do not call "
+              + "create_lightning_enable_account again for this email."
+            : " The account exists: do not call create_lightning_enable_account again for this email.";
         return new JsonObject
         {
             ["success"] = false,
             ["error"] = "api_key_not_returned",
             ["stage"] = MerchantKeyNotSavedStage,
-            ["paid"] = true,
+            ["paid"] = paid,
             ["accountCreated"] = true,
             ["retryable"] = false,
             ["phase"] = "paid",
@@ -564,14 +568,17 @@ public static class CreateAccountTool
             },
             ["receipt_written"] = fetch.PaidAmountSats > 0 ? (bool?)(receiptScope.ReceiptWritten ?? false) : null,
             ["email"] = accountEmail,
-            ["activation"] = new JsonObject { ["paid"] = true, ["amountSats"] = fetch.PaidAmountSats },
+            ["activation"] = new JsonObject { ["paid"] = paid, ["amountSats"] = fetch.PaidAmountSats },
             ["apiKeyStorage"] = MerchantKeyStore.ToJson(
                 new KeyStorage(false, MerchantKeyStore.LocationNone, null, false,
                     "The server's answer carried no API key, so none was stored."), includeReplacedRotatedKey: false),
-            ["message"] = "Paid, and the server reports the Lightning Enable account as created, but its answer carried "
+            ["message"] = (paid ? "Paid, and the" : "The")
+                          + " server reports the Lightning Enable account as created, but its answer carried "
                           + "no API key, so none could be stored. Recover the key from the dashboard as described in "
                           + "recovery.instructions." + never,
-            ["warning"] = "Do NOT re-run this tool for this email: the activation fee was already paid.",
+            ["warning"] = paid
+                ? "Do NOT re-run this tool for this email: the activation fee was already paid."
+                : "Do NOT re-run this tool for this email: the account already exists.",
         };
     }
 

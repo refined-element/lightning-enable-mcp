@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -60,6 +61,7 @@ from ..credential_store import (
     ConfigLockTimeout,
     CredentialWriteError,
     LockHeartbeat,
+    finish_in_thread,
     acquire_lock_file,
     ensure_private_directory,
     redact_secrets,
@@ -522,6 +524,36 @@ class ClaimState:
 
 # ── Body: one canonical serialization, shared with the .NET port ─────────────────────
 
+#: What .NET's ``string.Trim()`` removes (``char.IsWhiteSpace``): Python's ``str.isspace``
+#: set minus the information separators U+001C-U+001F, which .NET keeps. Every input that
+#: reaches the body is trimmed with it, so both ports hash the same claim the same way.
+_NET_WHITESPACE = "".join(
+    chr(c) for c in range(0x3001) if chr(c).isspace() and not 0x1C <= c <= 0x1F
+)
+
+
+def net_trim(value: str) -> str:
+    """``value.Trim()`` as the .NET port does it."""
+    return value.strip(_NET_WHITESPACE)
+
+
+def _blank(value: Optional[str]) -> bool:
+    """``string.IsNullOrWhiteSpace``."""
+    return not value or not net_trim(value)
+
+
+def default_service_name(target_url: str) -> str:
+    """The name sent when none is given: the target's host, as .NET's ``Uri.Host`` gives it
+    (lower case; an IPv6 literal compressed and in brackets)."""
+    host = urlsplit(target_url).hostname or ""
+    if ":" in host:
+        try:
+            host = ipaddress.IPv6Address(host.split("%", 1)[0]).compressed
+        except ValueError:
+            pass
+        return f"[{host}]"
+    return host
+
 
 def build_body(
     target_url: str,
@@ -539,8 +571,8 @@ def build_body(
     quote, backslash and control characters escaped. Both ports produce identical bytes, so the
     body sent and the state file name agree across ports."""
     body: dict[str, Any] = {"targetUrl": target_url, "name": name}
-    if description and description.strip():
-        body["description"] = description.strip()
+    if not _blank(description):
+        body["description"] = net_trim(description)
     if default_price_sats and default_price_sats > 0:
         body["defaultPriceSats"] = int(default_price_sats)
     body["receive"] = {"lightningAddress": lightning_address}
@@ -902,9 +934,9 @@ def _quote_result(
     has_recovery_email: bool,
     has_recovery: bool = False,
 ) -> str:
-    mismatch = bool(accept_terms and accept_terms.strip())
+    mismatch = bool(accept_terms and net_trim(accept_terms))
     prefix = (
-        f'acceptTerms "{accept_terms.strip()}" is not the current terms version. ' if mismatch else ""
+        f'acceptTerms "{net_trim(accept_terms)}" is not the current terms version. ' if mismatch else ""
     )
     result: dict[str, Any] = {
         "success": True,
@@ -1030,40 +1062,59 @@ def keys_store(
 
 def _store_claim_key(
     state: ClaimState, config_path: str, proxy_id: Optional[str], api_key: str, key_rotated: bool
-) -> tuple[dict, bool, Optional[str]]:
+) -> tuple[dict, bool, Optional[str], bool]:
     """Store a key the server returned, before anything else can fail, and record it in the
     state's last-stored fields only once it is on disk (``claimState``). A key that could not
-    be stored is recorded as ``pendingKeySha256`` only.
+    be stored stays recorded as ``pendingKeySha256`` only (written before the attempt).
 
     A rotated key replaces this claim's earlier key where that one was stored (the old key is
-    dead): in the config slot only while the slot still holds THAT key, and in this claim's
-    own key file only while the file still holds it (both recognised by the fingerprint),
-    never another account's key. Returns ``(apiKeyStorage, replacedRotatedKey, config
-    error)``; the config error is why a planned config write failed (``configFallback``)."""
-    previous_fingerprint = state.key_sha256
-    own_key_file = (
-        Path(state.key_path)
-        if key_rotated and state.key_location == keys.LOCATION_KEY_FILE and state.key_path
-        and previous_fingerprint
-        else None
-    )
-    replace_config = key_rotated and state.key_location == keys.LOCATION_CONFIG
-    key_file = own_key_file or _key_file_path(config_path, proxy_id)
+    dead): in the config slot only while the slot still holds a key of THIS claim, and in this
+    claim's own key file only while the file still holds one (recognised by ``keySha256`` or
+    ``pendingKeySha256``), never another account's key.
+
+    Returns ``(apiKeyStorage, replacedRotatedKey, config error, own file)``: the config error
+    is why a planned config write failed (``configFallback``); own file is True when the key
+    went to this claim's own key file although the config slot holds no different key (so
+    no note may say it does)."""
+    # This claim's own keys (``claimState``): the last one recorded as written, and one that
+    # was being written when a run stopped (it may be on disk). Only these may be replaced.
+    own = frozenset(f for f in (state.key_sha256, state.pending_key_sha256) if f)
+    # A state written before fingerprints existed keeps the earlier behaviour for its slot.
+    legacy_config = key_rotated and state.key_location == keys.LOCATION_CONFIG and not own
+    current = keys.read_config_key(config_path) if own else None
+    replace_config = legacy_config or (current is not None and keys.fingerprint(current) in own)
+    default_file = _key_file_path(config_path, proxy_id)
+    own_key_file: Optional[Path] = None
+    if not replace_config and own:
+        if state.key_location == keys.LOCATION_KEY_FILE and state.key_path:
+            own_key_file = Path(state.key_path)
+        elif any(keys.holds_fingerprint(default_file, f) for f in own):
+            own_key_file = default_file
+    key_file = own_key_file or default_file
     if own_key_file is not None:
         location = keys.LOCATION_KEY_FILE
     else:
         location, _ = keys.plan_key_target(config_path, key_file, api_key, replace_config)
+    replaced_config: list = []
     may_replace: Optional[Callable[[str], bool]] = None
     if replace_config:
-        def may_replace(current: str) -> bool:
-            # States written before fingerprints existed keep the earlier behaviour.
-            return previous_fingerprint is None or keys.fingerprint(current) == previous_fingerprint
+        def may_replace(slot_key: str) -> bool:
+            # Asked under the config lock, only when the slot holds a DIFFERENT key.
+            allowed = legacy_config or keys.fingerprint(slot_key) in own
+            if allowed:
+                replaced_config.append(True)
+            return allowed
+
+    # Recorded BEFORE the write: a crash between the write and the state save leaves a key
+    # on disk this claim can still recognise as its own.
+    state.pending_key_sha256 = keys.fingerprint(api_key)
+    _save_quietly(state)
     attempts: list = []
     replaced_files: list = []
     try:
         stored = keys.store_api_key(
             config_path, key_file, api_key, location, may_replace, attempts,
-            replace_key_file_fingerprint=previous_fingerprint if own_key_file else None,
+            replace_key_file_fingerprint=own if own_key_file else None,
             replaced_key_files=replaced_files,
         )
     except Exception as ex:  # noqa: BLE001 — reported, never raised past a received key
@@ -1073,7 +1124,7 @@ def _store_claim_key(
     replaced = bool(
         stored["written"]
         and (
-            (replace_config and stored["location"] == keys.LOCATION_CONFIG)
+            (replaced_config and stored["location"] == keys.LOCATION_CONFIG)
             or bool(replaced_files)
         )
     )
@@ -1082,10 +1133,13 @@ def _store_claim_key(
         state.key_location, state.key_path = stored["location"], stored["path"]
         state.key_sha256 = keys.fingerprint(api_key)
         state.pending_key_sha256 = None
-    else:
-        state.pending_key_sha256 = keys.fingerprint(api_key)
     config_error = keys.config_error_from(attempts) if location == keys.LOCATION_CONFIG else None
-    return stored, replaced, config_error
+    slot = keys.env_api_key() or keys.read_config_key(config_path)
+    own_file = (
+        own_key_file is not None and stored["written"]
+        and stored["location"] == keys.LOCATION_KEY_FILE and (slot is None or slot == api_key)
+    )
+    return stored, replaced, config_error, own_file
 
 
 def _save_quietly(state: ClaimState) -> Optional[str]:
@@ -1104,6 +1158,10 @@ def _stored_key_on_disk(state: ClaimState) -> bool:
     (``keylessReplayAfterStore``: its fingerprint matches ``keySha256``)."""
     if state.key_location not in (keys.LOCATION_CONFIG, keys.LOCATION_KEY_FILE) or not state.key_path:
         return False
+    # ``keylessReplayAfterStore``: a fingerprint to compare and no key still pending (one
+    # that may have reached disk and replaced the recorded one).
+    if not state.key_sha256 or state.pending_key_sha256:
+        return False
     try:
         if state.key_location == keys.LOCATION_CONFIG:
             current = keys.read_config_key(state.key_path)
@@ -1111,11 +1169,7 @@ def _stored_key_on_disk(state: ClaimState) -> bool:
             current = Path(state.key_path).read_text(encoding="utf-8").strip() or None
     except (OSError, UnicodeDecodeError):
         return False
-    if current is None:
-        return False
-    if state.key_sha256 is None:
-        return True  # a state written before fingerprints existed: the key is there
-    return keys.fingerprint(current) == state.key_sha256
+    return current is not None and keys.fingerprint(current) == state.key_sha256
 
 
 #: ``keyNotReturned``: an unauthenticated claim answered 200 without a key.
@@ -1219,7 +1273,7 @@ def _success_result(
     config_error: Optional[str] = None
     state_error: Optional[str] = None
     if has_key:
-        stored, replaced, config_error = _store_claim_key(
+        stored, replaced, config_error, own_file = _store_claim_key(
             state, config_path, real_proxy_id, api_key, key_rotated
         )
         # Written: the last-stored fields. Not written: only pendingKeySha256.
@@ -1244,10 +1298,18 @@ def _success_result(
         "claimPaidSats": state.price_sats,
     }
 
+    # ``redaction.scope.neverRedacted``: the verification block is shown and stored as the
+    # server sent it (a scrub here corrupted about one ownership token in four, on screen and
+    # in the file ``verify`` reads). The one exception: a token equal to the API key is
+    # neither shown nor stored.
+    raw_verification = claimed.get("verification")
+    if (
+        has_key and isinstance(raw_verification, dict)
+        and raw_verification.get("token") == api_key
+    ):
+        raw_verification = {k: v for k, v in raw_verification.items() if k != "token"}
     try:
-        verification = _verification_block(
-            server_copy(claimed.get("verification")), config_path, proxy_id
-        )
+        verification = _verification_block(raw_verification, config_path, proxy_id)
     except Exception as ex:  # noqa: BLE001 — never hides the key outcome
         logger.warning("The verification block could not be handled: %s", type(ex).__name__)
         verification = {"tokenNote": NO_VERIFICATION_TOKEN_NOTE.replace("{proxyId}", proxy_id)}
@@ -1267,7 +1329,7 @@ def _success_result(
                 "new key is stored." + RETRY_WINDOW_SENTENCE
             )
         else:
-            note = keys.storage_note(stored, config_error)
+            note = keys.storage_note(stored, config_error, own_key_file=own_file)
             if replaced:
                 note += " It replaced this claim's earlier key, which no longer works."
             note += keys.HUMAN_ONLY
@@ -1377,7 +1439,9 @@ async def _redeem(state: ClaimState, ctx: "_Ctx") -> str:
                 if claimed is not None:
                     # Off the event loop: storing the key can wait for the config lock and
                     # run the permission change (a subprocess on Windows).
-                    return await asyncio.to_thread(
+                    # Finished even if this call is cancelled, before the claim lock is
+                    # released (``finish_in_thread``).
+                    return await finish_in_thread(
                         _success_result,
                         claimed, state, ctx.config_path, ctx.clock(), ctx.has_recovery,
                         bool(getattr(ctx.claim_client, "sends_api_key", False)),
@@ -1712,7 +1776,7 @@ async def _run(
             "invalid_quote", "The claim quote has no terms version or price.", stage="quote"
         )
 
-    if body is None or not accept_terms or accept_terms.strip() != terms_version:
+    if body is None or not accept_terms or net_trim(accept_terms) != terms_version:
         return _quote_result(
             quote, terms_version, accept_terms, service_name, ctx.has_recovery_email,
             ctx.has_recovery,
@@ -1821,8 +1885,8 @@ async def _sell_url(
     now: Optional[Callable[[], datetime]],
 ) -> str:
     # ── Local checks: nothing is sent, nothing is minted. ────────────────────────────
-    target_url = (target_url or "").strip()
-    lightning_address = (lightning_address or "").strip()
+    target_url = net_trim(target_url or "")
+    lightning_address = net_trim(lightning_address or "")
     if not target_url:
         return _local_refusal(
             "invalid_target_url", "target_url is required: the https URL of the API to sell."
@@ -1839,20 +1903,18 @@ async def _sell_url(
             "lightning_address is required, as name@domain from a wallet provider that supports "
             "Lightning Addresses.",
         )
-    email = recovery_email.strip() if recovery_email and recovery_email.strip() else None
-    pubkey = (
-        recovery_nostr_pubkey.strip()
-        if recovery_nostr_pubkey and recovery_nostr_pubkey.strip()
-        else None
-    )
+    email = None if _blank(recovery_email) else net_trim(recovery_email)
+    pubkey = None if _blank(recovery_nostr_pubkey) else net_trim(recovery_nostr_pubkey)
     if email and pubkey:
         return _local_refusal(
             "invalid_recovery", "Give recovery_email or recovery_nostr_pubkey, not both."
         )
-    if default_price_sats is not None and default_price_sats < 0:
+    if default_price_sats is not None and (
+        default_price_sats < 0 or int(default_price_sats) != default_price_sats
+    ):
         return _local_refusal(
             "invalid_price",
-            "default_price_sats must be positive; omit it for the server default.",
+            "default_price_sats must be a positive whole number of sats; omit it for the server default.",
         )
     if claim_client is None:
         return _failure(
@@ -1861,7 +1923,7 @@ async def _sell_url(
             stage="setup",
         )
 
-    service_name = name.strip() if name and name.strip() else parts.hostname
+    service_name = default_service_name(target_url) if _blank(name) else net_trim(name)
     config_path = config_path or _default_config_path()
     state_dir = Path(config_path).parent / "claim"
     ctx = _Ctx(
@@ -1880,10 +1942,10 @@ async def _sell_url(
     body: Optional[str] = None
     lock: Optional[asyncio.Lock] = None
     try:
-        if accept_terms and accept_terms.strip():
+        if not _blank(accept_terms):
             body = build_body(
                 target_url, service_name, description, default_price_sats, lightning_address,
-                email, pubkey, list_publicly, accept_terms.strip(),
+                email, pubkey, list_publicly, net_trim(accept_terms),
             )
             key = os.path.normcase(os.path.abspath(state_dir / state_file_name(body)))
             lock = _locks.setdefault(key, asyncio.Lock())

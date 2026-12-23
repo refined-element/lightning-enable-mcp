@@ -328,9 +328,11 @@ internal static class ProducerSellUrl
     }
 
     /// <summary>
-    /// Every result string is redacted on its decoded text (registered literals, then the key
-    /// patterns; contract redaction rule 5), except the claim's own verification token, which is
-    /// shown once by design. The serialized text then gets the same pass.
+    /// Every result string is redacted on its decoded text, one by one (registered literals, then
+    /// the key patterns; contract redaction rule 5 and <c>scope</c>). The ownership-verification
+    /// block is never pattern-redacted (<c>scope.neverRedacted</c>): it loses a value only if that
+    /// value is a registered one, such as the API key. There is no pass over the serialized text,
+    /// so nothing the per-string pass leaves alone is changed afterwards.
     /// </summary>
     private static string Finish(Ctx ctx, string result)
     {
@@ -344,8 +346,10 @@ internal static class ProducerSellUrl
             return ctx.Redactor.Redact(result);
         }
         var redacted = CredentialRedaction.RedactStrings(parsed, ctx.Redactor.Redact,
-            path => path is "$.verification.token" or "$.verification.tokenPlaceholder");
-        return ctx.Redactor.Redact(redacted!.ToJsonString(Indented));
+            path => path.StartsWith("$.verification.", StringComparison.Ordinal)
+                || path.StartsWith("$.verification[", StringComparison.Ordinal),
+            exemptRedact: ctx.Redactor.RedactLiterals);
+        return redacted!.ToJsonString(Indented);
     }
 
     /// <summary>Contract <c>claimBusy</c>: this call requested and paid nothing. No lock file path.</summary>
@@ -930,8 +934,10 @@ internal static class ProducerSellUrl
                     : " With no recovery binding it is the account's only credential.";
             result["apiKeyNote"] = lead + where + person + only;
         }
-        else if (!StoredKeyIsOnDisk(state))
+        else if (state.PendingKeySha256 != null || !StoredKeyIsOnDisk(state))
         {
+            // Contract keylessReplayAfterStore: a stored key counts only with keySha256 matching
+            // what is on disk and no pendingKeySha256 (a key whose write was never recorded).
             // This port never sends X-API-Key on a claim, so every claim is unauthenticated: a 200
             // must carry the new account's key (contract keyNotReturned). Never a success, never
             // finalized: the state stays 'paid' with its token.

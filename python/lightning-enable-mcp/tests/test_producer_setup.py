@@ -271,7 +271,9 @@ class TestConfigureReceive:
 
         assert result["success"] is False
         assert expected in result["error"]
-        assert "nwc_connection_string" in result["error"]
+        # Points at routes with no wallet secret in chat (credential boundary, R2).
+        assert 'setup_wallet(action="connect")' in result["error"]
+        assert "copy it from your wallet app" not in result["error"]
         assert stub.requests == []
 
     @pytest.mark.asyncio

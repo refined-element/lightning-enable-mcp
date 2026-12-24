@@ -1,0 +1,18 @@
+{
+  "success": false,
+  "stage": "signup_lock",
+  "error": "signup_lock_failed",
+  "retryable": true,
+  "paid": true,
+  "paidThisCall": false,
+  "detail": "cannot create the lock file in C:\\fixture-dir\\signup: a directory is in the lock file\u0027s place. Nothing was changed. A person can fix that directory\u0027s permissions on the machine running the MCP server.",
+  "message": "The signup\u0027s lock file could not be created, so this call requested and paid nothing. The activation is paid; do not pay again. Make the directory writable, then call create_lightning_enable_account again with the same email promptly (see recovery.retryDeadlineNote).",
+  "recovery": {
+    "paymentSpent": true,
+    "paymentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "stateFile": "C:\\fixture-dir\\signup\\signup-a3be3f55d5d4d722.json",
+    "tokenExpiresAt": "2026-12-29T04:04:48Z",
+    "retryDeadlineNote": "The server accepts this signup\u0027s paid token until 2026-12-29T04:04:48Z (the paid token\u0027s own expiry, as the server stated it). Call create_lightning_enable_account again with the same email promptly. After that the server refuses the retry (invalid_l402_token): the payment is not lost and the account may already exist, but the API key can no longer be issued through this tool. Recovery is then the dashboard, signing in with this email and regenerating the API key, or support@lightningenable.com with the payment hash. Never pay again for this signup.",
+    "instructions": "The activation fee is spent; do not pay again. The saved signup state lets this tool finish the signup without paying: do not open, edit or share it. To retry, call create_lightning_enable_account again with the same email promptly (see retryDeadlineNote); the tool skips the payment and retries with the paid token. If it keeps failing, contact support@lightningenable.com with the payment hash only."
+  }
+}

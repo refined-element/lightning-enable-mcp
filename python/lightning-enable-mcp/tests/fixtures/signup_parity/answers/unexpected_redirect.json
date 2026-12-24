@@ -1,0 +1,20 @@
+{
+  "success": false,
+  "error": "unexpected_redirect",
+  "stage": "signup_retry",
+  "httpStatus": 302,
+  "paid": true,
+  "paidThisCall": true,
+  "retryable": false,
+  "receipt_written": false,
+  "activation": {
+    "paid": true,
+    "amountSats": 100
+  },
+  "recovery": {
+    "method": "support",
+    "paymentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "instructions": "Write to support@lightningenable.com with the payment hash aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa and this email (never the saved state file\u0027s contents). The activation is already paid: do not pay again, and do not start the signup over for this email."
+  },
+  "message": "The account activation was paid, but the server answered with a redirect instead of returning the account. Do NOT pay again; contact support@lightningenable.com with the payment hash in recovery.paymentHash."
+}

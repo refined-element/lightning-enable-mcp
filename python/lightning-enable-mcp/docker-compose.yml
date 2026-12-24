@@ -14,6 +14,9 @@ services:
       - OPENNODE_API_KEY=${OPENNODE_API_KEY}
       - STRIKE_API_KEY=${STRIKE_API_KEY}
       - LIGHTNING_ENABLE_API_KEY=${LIGHTNING_ENABLE_API_KEY}
+      # The named volume below keeps ~/.lightning-enable across runs, so a newly created
+      # API key survives: declare it (the image sets LIGHTNING_ENABLE_CONTAINER=1).
+      - LIGHTNING_ENABLE_PERSISTENT_STORAGE=1
     volumes:
       # Persist config between runs
       - lightning-enable-config:/home/mcpuser/.lightning-enable

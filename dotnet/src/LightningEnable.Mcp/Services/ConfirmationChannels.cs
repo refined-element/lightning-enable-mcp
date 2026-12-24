@@ -165,10 +165,7 @@ public sealed class FileConfirmationChannel : IConfirmationChannel
     public FileConfirmationChannel(string path) => _path = path;
 
     /// <summary>Where confirmations land when no path is configured.</summary>
-    public static string DefaultPath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-        ".lightning-enable",
-        "confirmations.jsonl");
+    public static string DefaultPath => Path.Combine(HomePaths.LightningEnableDirectory(), "confirmations.jsonl");
 
     public ConfirmationChannelKind Kind => ConfirmationChannelKind.File;
 

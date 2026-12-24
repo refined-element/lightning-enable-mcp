@@ -23,6 +23,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
+from tests.key_file_blocker import block_key_files
+
 from lightning_enable_mcp.budget_service import SpendReservationResult
 from lightning_enable_mcp.config import ApprovalLevel
 from lightning_enable_mcp.operation_ledger import OperationRecord, OperationState
@@ -181,7 +183,11 @@ def ledger_with_record():
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     """Isolated config dir, no merchant key in the environment, instant retries, 150-sat invoices."""
-    monkeypatch.delenv("LIGHTNING_ENABLE_API_KEY", raising=False)
+    for name in (
+        "LIGHTNING_ENABLE_API_KEY", "LIGHTNING_ENABLE_CONTAINER", "LIGHTNING_ENABLE_HOSTED",
+        "LIGHTNING_ENABLE_PERSISTENT_STORAGE",
+    ):
+        monkeypatch.delenv(name, raising=False)
     delays: list[float] = []
 
     async def fake_sleep(seconds):
@@ -270,8 +276,11 @@ def save_state(env, phase: str, preimage=None, **extra) -> Path:
 
 
 def assert_no_secrets(raw: str) -> None:
-    assert MACAROON not in raw, "the macaroon never enters a tool result"
-    assert PREIMAGE not in raw, "the preimage never enters a tool result"
+    from tests.secret_checks import searchable_texts
+
+    for text in searchable_texts(raw):  # raw AND decoded: an escape is no false pass
+        assert MACAROON not in text, "the macaroon never enters a tool result"
+        assert PREIMAGE not in text, "the preimage never enters a tool result"
 
 
 VERIFY_FIXTURE = json.loads(_find_shared("l402-producer-verify.json").read_text(encoding="utf-8"))
@@ -422,9 +431,11 @@ class TestHappyPath:
         assert result["listing"]["listed"] is False
         assert result["apiKeyStorage"]["location"] == "config"
         assert str(env["config"]) in result["apiKeyNote"]
-        assert "shown once" in result["apiKeyNote"]
+        assert "not shown" in result["apiKeyNote"]
 
-        assert raw.count(FRESH_KEY) == 1
+        # Credential boundary: stored, never returned.
+        assert "apiKey" not in result
+        assert FRESH_KEY not in raw
         assert json.loads(env["config"].read_text())["lightningEnableApiKey"] == FRESH_KEY
         assert_no_secrets(raw)
 
@@ -476,7 +487,7 @@ class TestHappyPath:
 
         assert result["success"] is True, raw
         assert result["keyRotated"] is True
-        assert result["apiKey"] == FRESH_KEY
+        assert "apiKey" not in result and FRESH_KEY not in raw
         assert result["apiKeyStorage"]["location"] == "key_file"
         note = result["apiKeyNote"]
         assert "rotated" in note and "only valid one" in note
@@ -486,32 +497,35 @@ class TestHappyPath:
         assert json.loads(env["config"].read_text())["lightningEnableApiKey"] == "le_other_account"
         assert_no_secrets(raw)
 
-    async def test_replay_with_key_rotated_replaces_this_claims_own_dead_key_in_config(self, env):
-        # The first redeem stored this claim's key in config, then the result was lost before the
-        # marker landed: the state still says 'paid', and records where the key went.
+    async def test_replay_with_key_rotated_and_a_fingerprintless_state_replaces_nothing(self, env):
+        # A state with no keySha256 and no pendingKeySha256 (2.6.1 recorded keyLocation as a
+        # plan, before the write) authorizes replacing NOTHING (``claimState``): the config
+        # slot may hold another account's key by now. The rotated key goes to the key file.
         env["config"].write_text(json.dumps({"lightningEnableApiKey": "le_this_claims_old_key"}))
         save_state(env, sell.PAID, PREIMAGE, key_location="config", key_path=str(env["config"]))
         env["stub"].posts.append((200, claimed_json(replayed=True, key_rotated=True), None))
 
         result, _ = await call(env)
 
-        assert result["apiKeyStorage"]["location"] == "config"
-        assert result["apiKeyStorage"]["replacedRotatedKey"] is True
-        assert json.loads(env["config"].read_text())["lightningEnableApiKey"] == FRESH_KEY
-        assert not (env["dir"] / "claim-claimed-weather-api.key").exists()
+        assert result["apiKeyStorage"]["location"] == "key_file"
+        assert result["apiKeyStorage"]["replacedRotatedKey"] is False
+        assert json.loads(env["config"].read_text())["lightningEnableApiKey"] == "le_this_claims_old_key"
+        key_file = env["dir"] / "claim-claimed-weather-api.key"
+        assert key_file.read_text().strip() == FRESH_KEY
         env["wallet"].pay_invoice.assert_not_called()
 
-    async def test_replay_without_a_key_does_not_claim_the_server_never_returns_it(self, env):
+    async def test_replay_without_a_key_and_none_stored_is_api_key_not_returned(self, env):
+        # shared/credential-boundary.json keyNotReturned: an unauthenticated claim answered
+        # 200 without a key, with no key stored before, is never a success.
         queue_quote_and_challenge(env)
         env["stub"].posts.append((200, claimed_json(replayed=True, api_key=None), None))
 
         result, _ = await call(env)
 
-        assert result["success"] is True
+        assert result["success"] is False
+        assert result["error"] == "api_key_not_returned"
         assert "apiKey" not in result
-        assert "without an API key" in result["apiKeyNote"]
-        assert "rotates" in result["apiKeyNote"]
-        assert "only the first answer" not in result["apiKeyNote"]
+        assert only_state(env)["phase"] == "paid"
 
 
 # ── Key not saved: the claim stays open until the key is on disk ─────────────────────
@@ -521,13 +535,13 @@ ROTATED_KEY = "test-rotated-key-not-a-credential-0002"  # gitleaks:allow
 
 class TestKeyNotSaved:
     async def test_unwritable_key_location_keeps_the_paid_token_and_a_retry_replays_and_finalizes(
-        self, env
+        self, env, monkeypatch
     ):
         # Both places the key can go are unwritable: config.json is malformed (never
-        # overwritten) and the per-claim key file path is occupied by a directory.
+        # overwritten) and the per-claim key file cannot be written.
         env["config"].write_text("fixture-string-not-json {", encoding="utf-8")
         blocker = env["dir"] / "claim-claimed-weather-api.key"
-        blocker.mkdir()
+        unblock = block_key_files(monkeypatch)
         queue_quote_and_challenge(env)
         env["stub"].posts.append((200, claimed_json(), None))
 
@@ -544,14 +558,14 @@ class TestKeyNotSaved:
         assert result["accountCreated"] is True
         assert result["retryable"] is True
         assert result["apiKeyStorage"]["written"] is False
-        assert result["apiKey"] == FRESH_KEY, "the key is still shown in this change"
+        assert "apiKey" not in result and FRESH_KEY not in raw, "never shown, not even now"
         assert "not saved" in result["message"]
         assert result["keyRecovery"]["stateFile"] == str(state_files(env)[0])
         assert_no_secrets(raw)
 
         # The location becomes writable; the same arguments replay without paying, and the
         # server's rotated key is stored before the claim is finalized.
-        blocker.rmdir()
+        unblock()
         env["stub"].posts.append(
             (200, claimed_json(replayed=True, key_rotated=True, api_key=ROTATED_KEY), None)
         )
@@ -559,7 +573,7 @@ class TestKeyNotSaved:
         result2, raw2 = await call(env)
 
         assert result2["success"] is True, raw2
-        assert result2["apiKey"] == ROTATED_KEY
+        assert "apiKey" not in result2 and ROTATED_KEY not in raw2
         assert result2["apiKeyStorage"]["written"] is True
         assert blocker.read_text().strip() == ROTATED_KEY
         env["wallet"].pay_invoice.assert_awaited_once()
@@ -744,14 +758,30 @@ class TestAmbiguousPayments:
         assert_no_secrets(raw)
 
     async def test_known_pre_wallet_shape_but_ledger_saw_the_invoice_is_still_unknown(self, env):
+        # A RESUMED paying claim consults the ledger (round 8 H2 leaves it unchanged).
+        save_state(env, sell.PAYING)
+        env["ledger"] = ledger_with_record()
+        env["budget"] = make_budget(ApprovalLevel.DENY, denial="over the cap")
+
+        result, _ = await call(env)
+
+        assert result["error"] == "payment_state_unknown"
+        assert only_state(env)["phase"] == "paying"
+
+    async def test_a_fresh_pre_wallet_refusal_never_consults_the_ledger(self, env):
+        # Round 8 H2: THIS call moved the claim from challenge, so a refusal before the
+        # wallet proves it unpaid; it goes back to challenge.
         env["ledger"] = ledger_with_record()
         env["budget"] = make_budget(ApprovalLevel.DENY, denial="over the cap")
         queue_quote_and_challenge(env)
 
         result, _ = await call(env)
 
-        assert result["error"] == "payment_state_unknown"
-        assert only_state(env)["phase"] == "paying"
+        assert result["error"] == "payment_refused"
+        assert result["retryable"] is True and result["paidThisCall"] is False
+        assert "once it expires the tool requests a new one" in result["nextStep"]
+        assert only_state(env)["phase"] == "challenge"
+        env["ledger"].lookup.assert_not_called()
 
     async def test_payment_unproven_pending_is_paid_true(self, env):
         env["wallet"].pay_invoice = AsyncMock(
@@ -777,9 +807,10 @@ class TestAmbiguousPayments:
         env["wallet"].pay_invoice.assert_not_called()
 
     async def test_resume_from_paying_when_the_ledger_never_saw_the_invoice_pays(self, env):
-        ledger = MagicMock()
-        ledger.lookup = MagicMock(return_value=None)
-        env["ledger"] = ledger
+        from lightning_enable_mcp.operation_ledger import OperationLedger
+
+        # A real ledger: the decision is a fresh read of its file (round 6, C1).
+        env["ledger"] = OperationLedger(env["dir"] / "ops.jsonl")
         save_state(env, sell.PAYING)
         env["stub"].posts.append((200, claimed_json(), None))
 
@@ -819,7 +850,7 @@ class TestAmbiguousPayments:
         gate.set()
         results = [r for r, _ in await asyncio.gather(first, second)]
 
-        assert sum(1 for r in results if "apiKey" in r) == 1
+        assert sum(1 for r in results if r.get("apiKeyStorage", {}).get("written") and not r.get("alreadyClaimed")) == 1
         assert sum(1 for r in results if r.get("alreadyClaimed")) == 1
         assert env["wallet"].pay_invoice.await_count == 1
         assert env["stub"].quote_calls == 1
@@ -914,7 +945,8 @@ class TestRedeem:
         result, raw = await call(env)
 
         assert result["success"] is True, raw
-        assert result["apiKey"] == FRESH_KEY
+        assert "apiKey" not in result and FRESH_KEY not in raw
+        assert result["apiKeyStorage"]["written"] is True
         assert stub.quote_calls == 1
         assert len(stub.post_requests) == posts_before + 1
         assert stub.post_requests[-1].headers["authorization"] == f"L402 {MACAROON}:{PREIMAGE}"

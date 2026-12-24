@@ -33,7 +33,7 @@ namespace LightningEnable.Mcp.Services;
 /// - Linux/Mac: xxd -ps -c 1000 ~/.lnd/data/chain/bitcoin/mainnet/admin.macaroon
 /// - Windows PowerShell: [System.BitConverter]::ToString([System.IO.File]::ReadAllBytes("$env:USERPROFILE\AppData\Local\Lnd\data\chain\bitcoin\mainnet\admin.macaroon")) -replace '-',''
 /// </summary>
-public class LndWalletService : IWalletService, IDisposable
+public class LndWalletService : IWalletService, IPaymentLookup, IDisposable
 {
     private readonly HttpClient _httpClient;
     private readonly string? _restHost;
@@ -871,6 +871,154 @@ public class LndWalletService : IWalletService, IDisposable
             return MultiCurrencyBalance.Failed("ERROR", ex.Message);
         }
     }
+
+    /// <summary>routerrpc TrackPaymentV2 (GET; the hash goes in the path, base64url).</summary>
+    internal const string RouterTrackPath = "/v2/router/track/";
+
+    /// <summary>How long a payment lookup may wait for the node's answer.</summary>
+    internal TimeSpan LookupTimeout { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// Contract signupState.phases.paying and lndLookup: what this node knows about the outgoing
+    /// payment with <paramref name="paymentHashHex"/>, asked with the hash as PADDED base64url (44
+    /// characters). SUCCEEDED with a preimage whose SHA-256 is the hash = Settled; FAILED = Failed; a
+    /// gRPC NOT_FOUND (HTTP 404, or code 5 in a stream frame) whose message says the payment isn't
+    /// initiated = NotFound; any other 404 or NOT_FOUND, for the route itself (no routerrpc) =
+    /// Unsupported; HTTP 400, in flight, the <see cref="LookupTimeout"/> (connect included) and
+    /// anything else = Unknown. Never throws except on caller cancellation.
+    /// </summary>
+    public async Task<PaymentLookupResult> LookupOutgoingPaymentAsync(
+        string paymentHashHex, CancellationToken cancellationToken = default)
+    {
+        if (!IsConfigured)
+            return PaymentLookupResult.Unsupported;
+        byte[] hash;
+        try
+        {
+            hash = Convert.FromHexString(paymentHashHex);
+        }
+        catch (FormatException)
+        {
+            return PaymentLookupResult.Unsupported;
+        }
+        if (hash.Length != 32)
+            return PaymentLookupResult.Unsupported;
+        // Contract lndLookup: PADDED base64url ('=' is a valid path character; no escaping needed).
+        var pathHash = Convert.ToBase64String(hash).Replace('+', '-').Replace('/', '_');
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(LookupTimeout);
+        var token = timeoutCts.Token;
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get,
+                $"{_baseHost}{RouterTrackPath}{pathHash}?no_inflight_updates=true");
+            using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+            if (!response.IsSuccessStatusCode)
+            {
+                if (response.StatusCode != HttpStatusCode.NotFound)
+                    return PaymentLookupResult.Unknown; // 400 included
+                var errorBody = await response.Content.ReadAsStringAsync(token);
+                return NotInitiated(ErrorMessage(errorBody))
+                    ? PaymentLookupResult.NotFound
+                    : PaymentLookupResult.Unsupported;
+            }
+
+            await using var stream = await response.Content.ReadAsStreamAsync(token);
+            using var reader = new StreamReader(stream);
+            while (await reader.ReadLineAsync(token) is { } rawLine)
+            {
+                var line = rawLine.Trim();
+                if (line.Length == 0) continue;
+                JsonNode? frame;
+                try
+                {
+                    frame = JsonNode.Parse(line);
+                }
+                catch (JsonException)
+                {
+                    continue;
+                }
+                if (frame is not JsonObject frameObj) continue;
+                if (frameObj["error"] is { } error)
+                {
+                    if (!IsGrpcNotFound(error as JsonObject))
+                        return PaymentLookupResult.Unknown;
+                    return NotInitiated(error is JsonObject e ? StringOrNull(e["message"]) : StringOrNull(error))
+                        ? PaymentLookupResult.NotFound
+                        : PaymentLookupResult.Unsupported;
+                }
+                if (frameObj["result"] is not JsonObject payment) continue;
+                var status = (StringOrNull(payment["status"]) ?? "").ToUpperInvariant();
+                if (status == "SUCCEEDED")
+                {
+                    var preimage = StringOrNull(payment["payment_preimage"]);
+                    return PreimageMatches(preimage, hash) ? PaymentLookupResult.Settled(preimage!) : PaymentLookupResult.Unknown;
+                }
+                if (status == "FAILED")
+                    return PaymentLookupResult.Failed;
+            }
+            return PaymentLookupResult.Unknown;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[LND] Payment lookup did not complete ({ex.GetType().Name}); reporting unknown");
+            return PaymentLookupResult.Unknown;
+        }
+    }
+
+    /// <summary>The <c>message</c> of a JSON error body (or the body itself when it is not JSON).</summary>
+    private static string? ErrorMessage(string body)
+    {
+        try
+        {
+            return JsonNode.Parse(body) is JsonObject o ? StringOrNull(o["message"]) ?? body : body;
+        }
+        catch (JsonException)
+        {
+            return body;
+        }
+    }
+
+    /// <summary>A stream error frame carrying gRPC NOT_FOUND (code 5, or HTTP 404 / "NOT_FOUND").</summary>
+    private static bool IsGrpcNotFound(JsonObject? error)
+    {
+        if (error == null) return false;
+        try
+        {
+            if (error["code"] is JsonValue c && c.TryGetValue<int>(out var code) && code == 5) return true;
+            if (error["http_code"] is JsonValue h && h.TryGetValue<int>(out var http) && http == 404) return true;
+            return string.Equals(StringOrNull(error["http_status"]), "NOT_FOUND", StringComparison.OrdinalIgnoreCase)
+                   || string.Equals(StringOrNull(error["http_status"]), "Not Found", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or FormatException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>A 64-hex preimage whose SHA-256 is the payment hash asked about.</summary>
+    private static bool PreimageMatches(string? preimageHex, byte[] hash)
+    {
+        if (string.IsNullOrEmpty(preimageHex) || preimageHex.Length != 64) return false;
+        try
+        {
+            return System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
+                System.Security.Cryptography.SHA256.HashData(Convert.FromHexString(preimageHex)), hash);
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+    }
+
+    private static bool NotInitiated(string? text) =>
+        text != null && (text.Contains("isn't initiated", StringComparison.OrdinalIgnoreCase)
+                         || text.Contains("not initiated", StringComparison.OrdinalIgnoreCase));
 
     public void Dispose()
     {

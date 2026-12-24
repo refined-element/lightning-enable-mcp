@@ -299,6 +299,12 @@ public class Program
         builder.Services.AddHttpClient<IProducerClaimClient, ProducerClaimClient>()
             .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false });
 
+        // The account signup (create_lightning_enable_account): the 402 is handled by the tool so
+        // the invoice, macaroon and preimage are saved between the steps (contract signupState).
+        // Redirects are not followed, so the paid Authorization header never leaves the origin.
+        builder.Services.AddHttpClient<ISignupClient, SignupClient>()
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false });
+
         // Register price service for USD/sats conversion
         builder.Services.AddHttpClient<IPriceService, PriceService>();
 

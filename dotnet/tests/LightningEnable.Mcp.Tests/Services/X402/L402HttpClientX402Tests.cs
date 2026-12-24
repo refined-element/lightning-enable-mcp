@@ -431,6 +431,20 @@ public class L402HttpClientX402Tests
     }
 
     [Fact]
+    public async Task PaidRetryFailure_KeepsTheRawBodyForRedaction_LikeTheL402Path()
+    {
+        const string body = "{\"error\":\"boom\",\"detail\":\"fixture-string-server-detail\"}";
+        var h = Build(new MockSeller { Paid = () => new HttpResponseMessage(HttpStatusCode.InternalServerError) { Content = new StringContent(body) } });
+
+        var result = await h.Client.FetchWithL402Async(ArticleAUrl, maxSats: 100);
+
+        result.Success.Should().BeFalse();
+        result.PaidAmountSats.Should().Be(25);
+        result.FailureBody.Should().Be(body);
+        result.Content.Should().BeNull("the raw body is never returned as content");
+    }
+
+    [Fact]
     public async Task AccessTool_L402OutputHasNoX402Fields()
     {
         var seller = new MockSeller { WwwAuthenticate = $"L402 macaroon=\"YWJj\", invoice=\"{EncodeInvoice()}\"" };

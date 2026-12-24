@@ -7,12 +7,13 @@ Handles L402 protocol for HTTP requests with automatic payment.
 import asyncio
 import base64
 import hashlib
+from contextvars import ContextVar
 import json
 import logging
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
@@ -23,6 +24,7 @@ from . import x402_lnbtc
 from ._redirect import resolve_redirect_location
 from ._url_redact import redact_url_for_display
 from ._version import USER_AGENT_PYTHON
+from .credential_store import describe_response_body, parse_timestamp, scrub_server_text
 from .ssrf_transport import build_ssrf_safe_async_transport
 from .wallet_errors import PaymentProofUnavailableError
 
@@ -113,8 +115,8 @@ class L402BudgetExceededError(L402Error):
 class L402Challenge:
     """Parsed L402 challenge from WWW-Authenticate header."""
 
-    macaroon: str
-    invoice: str
+    macaroon: str = field(repr=False)
+    invoice: str = field(repr=False)
     amount_msat: int | None = None
 
     @property
@@ -138,7 +140,7 @@ class MppChallenge:
     for the credential echo (``request_encoded`` is never decoded/re-encoded).
     """
 
-    invoice: str
+    invoice: str = field(repr=False)
     amount: str | None = None
     realm: str | None = None
     amount_msat: int | None = None
@@ -168,12 +170,12 @@ class MppChallenge:
         an unparseable expires fails closed (treated as expired): this is the money path."""
         if not self.expires:
             return False
-        try:
-            value = self.expires.strip()
-            if value.endswith(("Z", "z")):
-                value = value[:-1] + "+00:00"
-            expires_at = datetime.fromisoformat(value)
-        except ValueError:
+        value = self.expires.strip()
+        # Only the strict parser: the contract's forms (any fractional length; no offset
+        # read as UTC) read the same on every supported Python, and anything else fails
+        # closed, never the interpreter's own fromisoformat reading.
+        expires_at = parse_timestamp(value, naive_utc=True)
+        if expires_at is None:
             return True
         if expires_at.tzinfo is None:
             expires_at = expires_at.replace(tzinfo=timezone.utc)
@@ -223,8 +225,8 @@ class MppChallenge:
 class L402Token:
     """L402 authorization token (macaroon + preimage)."""
 
-    macaroon: str
-    preimage: str
+    macaroon: str = field(repr=False)
+    preimage: str = field(repr=False)
 
     def to_header(self) -> str:
         """Format as Authorization header value."""
@@ -235,7 +237,7 @@ class L402Token:
 class MppToken:
     """MPP authorization token (preimage only, no macaroon)."""
 
-    preimage: str
+    preimage: str = field(repr=False)
 
     def to_header(self) -> str:
         """Format as Authorization header value."""
@@ -261,6 +263,82 @@ def _b64url_decode(value: str) -> bytes:
     normalized = value.strip().replace("-", "+").replace("_", "/")
     padded = normalized + "=" * ((4 - len(normalized) % 4) % 4)
     return base64.b64decode(padded, validate=True)
+
+
+#: The payment hash (SHA-256 of the preimage) of the last invoice :meth:`L402Client.fetch`
+#: paid in the CURRENT task, so a caller can name the payment even when the server sent no
+#: Payment-Receipt. Task-local: concurrent calls never see each other's value. Never the
+#: preimage.
+last_paid_payment_hash: ContextVar["str | None"] = ContextVar(
+    "le_last_paid_payment_hash", default=None
+)
+
+
+def _note_paid_hash(preimage: "str | None") -> None:
+    try:
+        last_paid_payment_hash.set(hashlib.sha256(bytes.fromhex(str(preimage).strip())).hexdigest())
+    except (ValueError, TypeError):
+        last_paid_payment_hash.set(None)
+
+
+class PaymentProgress:
+    """Optional hooks a first-party caller passes to :meth:`L402Client.fetch` to record a
+    payment's progress durably (``signupState``). Called only for an L402 challenge:
+
+    * :meth:`on_challenge` after the challenge passed every check, BEFORE the wallet is asked
+      (a failure here stops the call; nothing is paid);
+    * :meth:`on_paying` immediately before the wallet is asked (a failure stops the call);
+    * :meth:`on_paid` immediately after the wallet returned the preimage, before the retry
+      request (a failure is logged, never raised past the payment).
+    """
+
+    async def on_challenge(self, challenge: "L402Challenge", response_text: "str | None") -> None:
+        return None
+
+    async def on_paying(self, challenge: "L402Challenge") -> None:
+        return None
+
+    async def on_paid(self, challenge: "L402Challenge", preimage: str) -> None:
+        return None
+
+
+def _response_error_code(text: "str | None") -> "str | None":
+    """The ``error`` member of a JSON error body (a short code), else None."""
+    try:
+        data = json.loads(text or "")
+    except (ValueError, TypeError):
+        return None
+    code = data.get("error") if isinstance(data, dict) else None
+    if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", code):
+        return code
+    return None
+
+
+def _response_error_detail(text: "str | None", limit: int = 300) -> "str | None":
+    """The ``message`` (else ``detail``, else ``error``) member of a JSON error body, its sensitive members
+    registered first and the text scrubbed BEFORE the cut; else None."""
+    from .credential_store import register_sensitive_members
+
+    try:
+        data = json.loads(text or "")
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    register_sensitive_members(data)
+    # The server's own words: its message, else its detail, else its error code.
+    for name in ("message", "detail", "error"):
+        value = data.get(name)
+        if isinstance(value, str) and value:
+            # Beyond the anchored key pattern: the key shape ANYWHERE in this copy, so a key
+            # glued to other base64 characters (which no anchored pattern can see) is
+            # redacted too. A false positive in a server message costs nothing.
+            clean = scrub_server_text(value)
+            return clean if len(clean) <= limit else clean[:limit] + "..."
+    return None
+
+
+#: The padded merchant-key shape with no boundary on either side.
 
 
 def parse_payment_receipt(header_value: str | None) -> dict | None:
@@ -424,12 +502,16 @@ class FetchResult(tuple):
 
     protocol: str | None = None
     x402: dict | None = None
+    #: The HTTP status of the answer returned (the unpaid answer, or the paid retry's).
+    status_code: int | None = None
 
     def __new__(cls, text: str, amount_paid: int | None, payment_receipt: dict | None,
-                *, protocol: str | None = None, x402: dict | None = None) -> "FetchResult":
+                *, protocol: str | None = None, x402: dict | None = None,
+                status_code: int | None = None) -> "FetchResult":
         instance = super().__new__(cls, (text, amount_paid, payment_receipt))
         instance.protocol = protocol
         instance.x402 = x402
+        instance.status_code = status_code
         return instance
 
 
@@ -796,6 +878,8 @@ class L402Client:
         max_sats: int = 1000,
         *,
         first_party_write: bool = False,
+        progress: "PaymentProgress | None" = None,
+        saved_challenge: "L402Challenge | None" = None,
     ) -> tuple[str, int | None, dict | None]:
         """
         Fetch a URL with automatic L402 payment handling.
@@ -812,6 +896,10 @@ class L402Client:
                 (the create_account bootstrap against the fixed signup origin) to permit
                 POST. It is never derived from a tool argument — tools must not expose
                 it — so a model cannot widen the generic GET/HEAD rule.
+            progress: INTERNAL, keyword-only. :class:`PaymentProgress` hooks that record the
+                payment's progress; with them only an L402 challenge is paid.
+            saved_challenge: INTERNAL, keyword-only. An unexpired L402 challenge saved by an
+                earlier call: paid (after the same checks) instead of requesting a new one.
 
         Returns:
             Tuple of (response text, amount paid in sats or None, Payment-Receipt dict
@@ -829,6 +917,11 @@ class L402Client:
 
         headers = headers or {}
         content = body.encode() if body else None
+
+        if saved_challenge is not None:
+            return await self._pay_and_retry(
+                saved_challenge, None, url, method, headers, content, max_sats, progress
+            )
 
         # Initial request
         response = await self._http_client.request(
@@ -871,152 +964,239 @@ class L402Client:
                     x402_header, response, url, method, headers, content, max_sats
                 )
 
-            # Modern draft-00 sanity check: an expired challenge must never be paid.
-            if isinstance(challenge, MppChallenge) and challenge.is_modern and challenge.is_expired():
-                raise L402Error(
-                    f"Payment challenge expired at {challenge.expires} — refusing to pay. "
-                    "Request a fresh challenge from the endpoint."
-                )
-
-            # Reject no-amount invoices (security: could bypass budget checks)
-            if challenge.amount_sats is None or challenge.amount_sats <= 0:
-                raise L402Error(
-                    "Invoice has no amount specified. For security, only invoices with explicit amounts are supported."
-                )
-
-            # Check budget
-            if challenge.amount_sats > max_sats:
-                raise L402BudgetExceededError(
-                    f"Invoice amount {challenge.amount_sats} sats exceeds maximum {max_sats} sats"
-                )
-
-            # Modern draft-00 sanity check: the declared amount must agree with the
-            # invoice. A mismatch means the challenge is inconsistent — refuse before
-            # any payment.
-            if (
-                isinstance(challenge, MppChallenge)
-                and challenge.is_modern
-                and challenge.amount is not None
-                and challenge.amount.isdigit()
-                and int(challenge.amount) != challenge.amount_sats
-            ):
-                raise L402Error(
-                    f"Payment challenge declares {int(challenge.amount)} sats but the invoice is for "
-                    f"{challenge.amount_sats} sats — refusing to pay an inconsistent challenge."
-                )
-
-            # Atomically reserve against the session cap BEFORE paying — closes the
-            # check-then-pay race so two concurrent fetches can't both pass against the same
-            # balance. Raises L402BudgetExceededError (denied) before any wallet call.
-            reservation_id = await self._reserve(challenge.amount_sats)
-
-            # Pay invoice
-            protocol = "MPP" if isinstance(challenge, MppChallenge) else "L402"
-            logger.info(f"Paying {protocol} invoice for {challenge.amount_sats} sats")
-            try:
-                preimage = await self.wallet.pay_invoice(challenge.invoice)
-            except PaymentProofUnavailableError as e:
-                # The wallet has no preimage for us (it never returns them, or the
-                # payment hasn't settled), so L402 cannot be completed — but the
-                # funds have left (or are leaving) the wallet. SINGLE SOURCE OF TRUTH:
-                # commit the reservation as spend + arm the cooldown here (once) so the
-                # budget is never under-counted, instead of relying on the tool. No history
-                # entry: the payment is unprovable / possibly still pending, so it is not
-                # audited as a settled "success" — but the funds-safety ledger is kept
-                # accurate. amount_paid is attached so the tool can surface it (do-not-retry).
-                e.amount_paid = challenge.amount_sats
-                self._commit_spend_and_arm_cooldown(reservation_id, challenge.amount_sats)
-                raise
-            except asyncio.CancelledError:
-                # CancelledError is a BaseException, so the `except Exception` below never
-                # sees it — a cancelled/timed-out payment would otherwise strand the
-                # reservation. Release it (same call as the Exception branch), then re-raise
-                # so the cancellation propagates untouched.
-                self._release_reservation(reservation_id)
-                raise
-            except Exception:
-                # Hard failure — the wallet raised without provably moving funds. Release the
-                # reservation so the attempt doesn't strand budget, then re-raise unchanged.
-                self._release_reservation(reservation_id)
-                raise
-
-            # SINGLE SOURCE OF TRUTH — the invoice is paid (preimage in hand). Commit the
-            # reservation as spend + payment history + cooldown here, EXACTLY ONCE, BEFORE the
-            # retry, so the recording is identical whether the retry returns
-            # 2xx / 3xx-redirect / 4xx / 5xx. The consuming tools (access_l402_resource,
-            # settle_agent_service) are passive and MUST NOT record any of this again.
-            self._record_settled_payment(reservation_id, challenge.amount_sats, url)
-
-            # Create token
-            if isinstance(challenge, MppChallenge) and challenge.is_modern:
-                # Modern draft-00: single-use credential echoing the challenge
-                # byte-exact. Never cached or replayed — each fetch mints a fresh one.
-                token: "L402Token | MppToken | MppModernToken" = MppModernToken(
-                    credential=challenge.build_modern_credential(preimage)
-                )
-            elif isinstance(challenge, MppChallenge):
-                token = MppToken(preimage=preimage)
-            else:
-                token = L402Token(macaroon=challenge.macaroon, preimage=preimage)
-
-            # Raw credential (macaroon:preimage for L402, preimage for legacy MPP, the
-            # single-use credential for modern MPP) — parity with the .NET L402Token
-            # field — surfaced on both the redirect and the error retry paths so the
-            # agent can authenticate a retry against the target instead of re-paying.
-            if isinstance(token, MppModernToken):
-                raw_token = token.credential
-            elif isinstance(token, MppToken):
-                raw_token = token.preimage
-            else:
-                raw_token = f"{token.macaroon}:{token.preimage}"
-
-            # Retry with authorization
-            auth_headers = {**headers, "Authorization": token.to_header()}
-            response = await self._http_client.request(
-                method=method, url=url, headers=auth_headers, content=content
+            return await self._pay_and_retry(
+                challenge, response.text, url, method, headers, content, max_sats, progress
             )
-
-            # A 3xx on the paid retry is likewise not followed. The payment already
-            # settled (and was recorded above, once), so surface the redirect AND the
-            # settled amount + paid token so the agent can re-call the target WITH the token
-            # instead of paying again. Same-host targets are also NOT auto-followed here (see
-            # L402RedirectError) — re-issuing could re-trigger a 402.
-            retry_redirect = resolve_redirect_location(url, response)
-            if retry_redirect is not None:
-                err = L402RedirectError(retry_redirect, response.status_code)
-                err.amount_paid = challenge.amount_sats
-                err.l402_token = raw_token
-                raise err
-
-            # The paid exchange produced a response body (2xx or an error page): keep its
-            # request/response SHA-256 for a later attestation. Redirects have no body worth
-            # attesting and are skipped (parity with .NET).
-            self._record_exchange_digest(preimage, method, url, content, response)
-
-            if response.status_code >= 400:
-                # The invoice was already paid (preimage obtained, recorded once above) but
-                # the authorized retry failed. This is NOT a failed payment — surface the
-                # settled amount AND the paid token so the tool can tell the agent it ALREADY
-                # PAID and hand back the credential to reuse, never inviting a second payment.
-                err = L402Error(
-                    f"Request failed after payment: {response.status_code} {response.text[:200]}"
-                )
-                err.amount_paid = challenge.amount_sats
-                err.l402_token = raw_token
-                raise err
-
-            # Payment-Receipt (draft-00): parsed tolerantly — a missing or malformed
-            # receipt must never fail the successful payment. Safe to surface: it
-            # carries only the payment hash, never the preimage.
-            payment_receipt = parse_payment_receipt(response.headers.get("Payment-Receipt"))
-
-            return response.text, challenge.amount_sats, payment_receipt
 
         # Handle other error responses
         if response.status_code >= 400:
-            raise L402Error(f"Request failed: {response.status_code} {response.text[:200]}")
+            unpaid = L402Error(
+                f"Request failed: {response.status_code} {describe_response_body(response.text)}"
+            )
+            # Nothing was paid: ``amount_paid`` stays unset.
+            unpaid.unpaid_status_code = response.status_code  # type: ignore[attr-defined]
+            # The whole body, so a caller that applies a stricter scrub does it BEFORE the cut.
+            unpaid.response_body = response.text  # type: ignore[attr-defined]
+            raise unpaid
 
-        return response.text, None, None
+        return FetchResult(response.text, None, None, status_code=response.status_code)
+
+    async def _pay_and_retry(
+        self,
+        challenge: "L402Challenge | MppChallenge",
+        challenge_text: "str | None",
+        url: str,
+        method: str,
+        headers: dict[str, str],
+        content: "bytes | None",
+        max_sats: int,
+        progress: "PaymentProgress | None",
+    ) -> tuple[str, int | None, dict | None]:
+        """Check, pay and retry one selected challenge (the 402 leg of :meth:`fetch`)."""
+        # Modern draft-00 sanity check: an expired challenge must never be paid.
+        if isinstance(challenge, MppChallenge) and challenge.is_modern and challenge.is_expired():
+            raise L402Error(
+                f"Payment challenge expired at {challenge.expires} — refusing to pay. "
+                "Request a fresh challenge from the endpoint."
+            )
+
+        # Reject no-amount invoices (security: could bypass budget checks)
+        if challenge.amount_sats is None or challenge.amount_sats <= 0:
+            raise L402Error(
+                "Invoice has no amount specified. For security, only invoices with explicit amounts are supported."
+            )
+
+        # Check budget
+        if challenge.amount_sats > max_sats:
+            raise L402BudgetExceededError(
+                f"Invoice amount {challenge.amount_sats} sats exceeds maximum {max_sats} sats"
+            )
+
+        # Modern draft-00 sanity check: the declared amount must agree with the
+        # invoice. A mismatch means the challenge is inconsistent — refuse before
+        # any payment.
+        if (
+            isinstance(challenge, MppChallenge)
+            and challenge.is_modern
+            and challenge.amount is not None
+            and challenge.amount.isdigit()
+            and int(challenge.amount) != challenge.amount_sats
+        ):
+            raise L402Error(
+                f"Payment challenge declares {int(challenge.amount)} sats but the invoice is for "
+                f"{challenge.amount_sats} sats — refusing to pay an inconsistent challenge."
+            )
+
+        if progress is not None:
+            # A recorded payment needs a macaroon to resume with: only L402 is paid here.
+            if not isinstance(challenge, L402Challenge):
+                raise L402Error(
+                    "The server offered no L402 challenge, so nothing was paid; this request "
+                    "is paid only over L402."
+                )
+            await progress.on_challenge(challenge, challenge_text)
+
+        # Atomically reserve against the session cap BEFORE paying — closes the
+        # check-then-pay race so two concurrent fetches can't both pass against the same
+        # balance. Raises L402BudgetExceededError (denied) before any wallet call.
+        reservation_id = await self._reserve(challenge.amount_sats)
+
+        # Pay invoice
+        protocol = "MPP" if isinstance(challenge, MppChallenge) else "L402"
+        logger.info(f"Paying {protocol} invoice for {challenge.amount_sats} sats")
+        if progress is not None:
+            try:
+                await progress.on_paying(challenge)  # type: ignore[arg-type]
+            except BaseException:
+                self._release_reservation(reservation_id)
+                raise
+        try:
+            preimage = await self.wallet.pay_invoice(challenge.invoice)
+        except PaymentProofUnavailableError as e:
+            # The wallet has no preimage for us (it never returns them, or the
+            # payment hasn't settled), so L402 cannot be completed — but the
+            # funds have left (or are leaving) the wallet. SINGLE SOURCE OF TRUTH:
+            # commit the reservation as spend + arm the cooldown here (once) so the
+            # budget is never under-counted, instead of relying on the tool. No history
+            # entry: the payment is unprovable / possibly still pending, so it is not
+            # audited as a settled "success" — but the funds-safety ledger is kept
+            # accurate. amount_paid is attached so the tool can surface it (do-not-retry).
+            e.amount_paid = challenge.amount_sats
+            self._commit_spend_and_arm_cooldown(reservation_id, challenge.amount_sats)
+            raise
+        except asyncio.CancelledError:
+            # CancelledError is a BaseException, so the `except Exception` below never
+            # sees it — a cancelled/timed-out payment would otherwise strand the
+            # reservation. Release it (same call as the Exception branch), then re-raise
+            # so the cancellation propagates untouched.
+            self._release_reservation(reservation_id)
+            raise
+        except Exception:
+            # Hard failure — the wallet raised without provably moving funds. Release the
+            # reservation so the attempt doesn't strand budget, then re-raise unchanged.
+            self._release_reservation(reservation_id)
+            raise
+
+        # SINGLE SOURCE OF TRUTH — the invoice is paid (preimage in hand). Commit the
+        # reservation as spend + payment history + cooldown here, EXACTLY ONCE, BEFORE the
+        # retry, so the recording is identical whether the retry returns
+        # 2xx / 3xx-redirect / 4xx / 5xx. The consuming tools (access_l402_resource,
+        # settle_agent_service) are passive and MUST NOT record any of this again.
+        self._record_settled_payment(reservation_id, challenge.amount_sats, url)
+
+        if progress is not None:
+            try:
+                await progress.on_paid(challenge, preimage)  # type: ignore[arg-type]
+            except Exception as hook_error:  # noqa: BLE001 — never raised past a payment
+                logger.warning(
+                    "The payment's progress could not be recorded: %s", type(hook_error).__name__
+                )
+
+        # Create token
+        if isinstance(challenge, MppChallenge) and challenge.is_modern:
+            # Modern draft-00: single-use credential echoing the challenge
+            # byte-exact. Never cached or replayed — each fetch mints a fresh one.
+            token: "L402Token | MppToken | MppModernToken" = MppModernToken(
+                credential=challenge.build_modern_credential(preimage)
+            )
+        elif isinstance(challenge, MppChallenge):
+            token = MppToken(preimage=preimage)
+        else:
+            token = L402Token(macaroon=challenge.macaroon, preimage=preimage)
+
+        # Raw credential (macaroon:preimage for L402, preimage for legacy MPP, the
+        # single-use credential for modern MPP) — parity with the .NET L402Token
+        # field — surfaced on both the redirect and the error retry paths so the
+        # agent can authenticate a retry against the target instead of re-paying.
+        if isinstance(token, MppModernToken):
+            raw_token = token.credential
+        elif isinstance(token, MppToken):
+            raw_token = token.preimage
+        else:
+            raw_token = f"{token.macaroon}:{token.preimage}"
+
+        # Retry with authorization
+        auth_headers = {**headers, "Authorization": token.to_header()}
+        response = await self._http_client.request(
+            method=method, url=url, headers=auth_headers, content=content
+        )
+
+        # A 3xx on the paid retry is likewise not followed. The payment already
+        # settled (and was recorded above, once), so surface the redirect AND the
+        # settled amount + paid token so the agent can re-call the target WITH the token
+        # instead of paying again. Same-host targets are also NOT auto-followed here (see
+        # L402RedirectError) — re-issuing could re-trigger a 402.
+        retry_redirect = resolve_redirect_location(url, response)
+        if retry_redirect is not None:
+            err = L402RedirectError(retry_redirect, response.status_code)
+            err.amount_paid = challenge.amount_sats
+            err.l402_token = raw_token
+            raise err
+
+        # The paid exchange produced a response body (2xx or an error page): keep its
+        # request/response SHA-256 for a later attestation. Redirects have no body worth
+        # attesting and are skipped (parity with .NET).
+        _note_paid_hash(preimage)
+        self._record_exchange_digest(preimage, method, url, content, response)
+
+        if response.status_code >= 400:
+            # The invoice was already paid (preimage obtained, recorded once above) but
+            # the authorized retry failed. This is NOT a failed payment — surface the
+            # settled amount AND the paid token so the tool can tell the agent it ALREADY
+            # PAID and hand back the credential to reuse, never inviting a second payment.
+            # The body is parsed, its sensitive members registered and dropped, and the
+            # rest scrubbed BEFORE the cut (credential boundary, redaction rule 5).
+            err = L402Error(
+                f"Request failed after payment: {response.status_code} "
+                f"{describe_response_body(response.text)}"
+            )
+            err.amount_paid = challenge.amount_sats
+            err.l402_token = raw_token
+            err.status_code = response.status_code
+            err.error_code = _response_error_code(response.text)
+            err.error_detail = _response_error_detail(response.text)
+            err.response_body = response.text
+            raise err
+
+        # Payment-Receipt (draft-00): parsed tolerantly — a missing or malformed
+        # receipt must never fail the successful payment. Safe to surface: it
+        # carries only the payment hash, never the preimage.
+        payment_receipt = parse_payment_receipt(response.headers.get("Payment-Receipt"))
+
+        return FetchResult(
+            response.text, challenge.amount_sats, payment_receipt,
+            status_code=response.status_code,
+        )
+
+
+    async def send_with_authorization(
+        self,
+        url: str,
+        method: str,
+        headers: "dict[str, str] | None",
+        body: "str | None",
+        authorization: str,
+        *,
+        first_party_write: bool = False,
+    ) -> "tuple[int, str, dict | None]":
+        """Send one request with an already-paid credential, paying nothing (``signupState``
+        phase ``paid``). Same method gate as :meth:`fetch`; a redirect is not followed
+        (:class:`L402RedirectError`). Returns ``(status, body text, Payment-Receipt)``."""
+        method = enforce_paid_http_method(method, first_party_write=first_party_write)
+        response = await self._http_client.request(
+            method=method,
+            url=url,
+            headers={**(headers or {}), "Authorization": authorization},
+            content=body.encode() if body else None,
+        )
+        redirect = resolve_redirect_location(url, response)
+        if redirect is not None:
+            raise L402RedirectError(redirect, response.status_code)
+        return (
+            response.status_code,
+            response.text,
+            parse_payment_receipt(response.headers.get("Payment-Receipt")),
+        )
 
     def _wallet_cannot_return_preimage(self) -> bool:
         """True when the configured wallet is known never to return a payment preimage
@@ -1227,7 +1407,8 @@ class L402Client:
 
         if response.status_code >= 400:
             raise self._x402_paid_error(
-                f"Request failed after payment: {response.status_code} {response.text[:200]}",
+                f"Request failed after payment: {response.status_code} "
+                f"{describe_response_body(response.text)}",
                 amount_sats, signature, details,
             )
 

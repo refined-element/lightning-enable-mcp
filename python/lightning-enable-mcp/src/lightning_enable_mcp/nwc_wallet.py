@@ -11,7 +11,7 @@ import logging
 import os
 import secrets
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -159,7 +159,7 @@ class NWCConfig:
 
     wallet_pubkey: str
     relay_url: str
-    secret: str
+    secret: str = field(repr=False)
     encryption: str = NWC_ENCRYPTION_DEFAULT
 
     @classmethod

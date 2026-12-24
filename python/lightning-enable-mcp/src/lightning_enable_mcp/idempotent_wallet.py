@@ -52,7 +52,14 @@ class IdempotentWallet:
     async def pay_invoice(self, bolt11: str, *args, **kwargs) -> str:
         operation_id = _derive_operation_id(bolt11)
 
-        existing = self._ledger.lookup(operation_id)
+        # From disk, not only this process's view: another server process sharing the file
+        # may have paid it. ``operationLedger.read``: an unreadable ledger is not "never
+        # submitted", so ``LedgerReadError`` propagates and the wallet is not asked.
+        lookup_durable = getattr(self._ledger, "lookup_durable", None)
+        existing = (
+            lookup_durable(operation_id) if lookup_durable is not None
+            else self._ledger.lookup(operation_id)
+        )
         if existing is not None and existing.state in MONEY_MOVING_STATES:
             raise DuplicateSubmissionError(
                 "This invoice was already submitted in a prior attempt (state: "

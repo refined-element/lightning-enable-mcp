@@ -1,3 +1,4 @@
+using LightningEnable.Mcp.Models;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -97,6 +98,8 @@ public record AgentCapability
 /// </summary>
 public record AgentPublishResult
 {
+    public override string ToString() => SafeRecordText.Of(this); // never prints a secret member
+
     public bool Success { get; init; }
     public string? EventId { get; init; }
     public string? L402Endpoint { get; init; }
@@ -213,7 +216,8 @@ public class AgentService : IAgentService
         _httpClient.DefaultRequestHeaders.Add("User-Agent", UserAgent.Value);
 
         // Read API key: env var -> config file
-        _apiKey = Environment.GetEnvironmentVariable("LIGHTNING_ENABLE_API_KEY");
+        // (Read through CredentialEnvironment so tests can isolate it from the machine's own.)
+        _apiKey = CredentialEnvironment.Get(CredentialEnvironment.ApiKey);
         if (string.IsNullOrEmpty(_apiKey) || _apiKey.StartsWith("${"))
             _apiKey = configService.Configuration?.LightningEnableApiKey;
 

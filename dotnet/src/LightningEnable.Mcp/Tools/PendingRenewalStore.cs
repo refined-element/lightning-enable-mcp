@@ -1,3 +1,4 @@
+using LightningEnable.Mcp.Models;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -10,7 +11,10 @@ namespace LightningEnable.Mcp.Tools;
 /// <summary>A paid renewal credential the server has not credited yet, and the file it lives in.</summary>
 internal sealed record PendingRenewal(
     string FilePath, string RenewUrl, string Macaroon, string Preimage, string PaymentHash, long PaidSats,
-    DateTimeOffset SavedAt, DateTimeOffset ExpiresAt);
+    DateTimeOffset SavedAt, DateTimeOffset ExpiresAt)
+{
+    public override string ToString() => SafeRecordText.Of(this); // never prints a secret member
+}
 
 internal enum PendingLoadState { Absent, Unusable, Found }
 
@@ -92,7 +96,7 @@ internal static class PendingRenewalStore
     internal static readonly AsyncLocal<PendingRenewalSeams?> Seams = new();
 
     public static string DefaultDirectory() => Seams.Value?.DefaultDirectory ?? Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".lightning-enable", "renewal");
+        HomePaths.LightningEnableDirectory(), "renewal");
 
     private static string Stem(string apiKey, string renewUrl)
     {

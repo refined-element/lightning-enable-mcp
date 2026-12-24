@@ -7,7 +7,7 @@ payment infrastructure.
 """
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .wallet_errors import (
@@ -39,7 +39,7 @@ class OpenNodePaymentError(OpenNodeError):
 class OpenNodeConfig:
     """OpenNode configuration."""
 
-    api_key: str
+    api_key: str = field(repr=False)
     environment: str = "production"  # "production" or "dev"
 
     @property

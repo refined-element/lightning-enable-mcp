@@ -34,6 +34,7 @@ namespace LightningEnable.Mcp.Tests.Tools;
 ///
 /// <para>Mirrors <c>python/lightning-enable-mcp/tests/test_producer_setup.py</c>.</para>
 /// </summary>
+[Collection(ProcessEnvironmentCollection.Name)] // sets LIGHTNING_ENABLE_API_KEY/_URL process-wide
 public class ProducerSetupToolsTests
 {
     private const string ApiBase = "https://api.example.test";
@@ -222,6 +223,23 @@ public class ProducerSetupToolsTests
     }
 
     [Fact]
+    public async Task B8_ConfigureReceive_ScrubsTheSecretValueOnItsOwn_InAnyCase()
+    {
+        // The API (or a proxy in front of it) echoes only the secret parameter's value,
+        // upper-cased: neither the whole string nor its JSON spelling is in the text.
+        var (service, _) = MakeService(Routes(
+            (("PUT", "/api/merchant/nwc-connection"),
+                (HttpStatusCode.BadRequest,
+                    $"{{\"error\":\"bad key {FixtureSecret.ToUpperInvariant()} / {FixtureSecret}\"}}"))));
+
+        var raw = await ProducerSetupTools.ConfigureReceiveAsync(
+            FixtureNwc, service, new StubOnboarding(), CancellationToken.None);
+
+        raw.Should().NotContainEquivalentOf(FixtureSecret);
+        Parse(raw).GetProperty("success").GetBoolean().Should().BeFalse();
+    }
+
+    [Fact]
     public async Task ConfigureReceive_DoesNotSwitchProviderWhenTheSaveFails()
     {
         var (service, stub) = MakeService(Routes(
@@ -296,7 +314,24 @@ public class ProducerSetupToolsTests
             null, service, WalletIs(provider), CancellationToken.None));
 
         result.GetProperty("success").GetBoolean().Should().BeFalse();
-        Str(result, "error").Should().Contain(provider).And.Contain("nwcConnectionString");
+        Str(result, "error").Should().Contain(provider).And.Contain("dashboard").And.Contain("Lightning Address");
+        Str(result, "error").Should().NotContain("Pass nwcConnectionString");
+        stub.Requests.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task ConfigureReceive_NoWalletAnywhere_PointsAtTheSecretFreeRoutes()
+    {
+        var (service, stub) = MakeService(Routes());
+
+        var result = Parse(await ProducerSetupTools.ConfigureReceiveAsync(
+            null, service, new StubOnboarding(), CancellationToken.None));
+
+        result.GetProperty("success").GetBoolean().Should().BeFalse();
+        var error = Str(result, "error");
+        error.Should().Contain("setup_wallet(action=\"connect\")").And.Contain("dashboard").And.Contain("Lightning Address")
+            .And.Contain("sell_url");
+        error.Should().NotContain("Pass nwcConnectionString").And.NotContain("copy it from your wallet app");
         stub.Requests.Should().BeEmpty();
     }
 

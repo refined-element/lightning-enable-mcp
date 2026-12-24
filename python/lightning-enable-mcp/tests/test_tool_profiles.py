@@ -476,7 +476,11 @@ class TestWalletGuardParity:
     """The no-wallet policy is unchanged — just expressed per action now."""
 
     @pytest.mark.asyncio
-    async def test_durable_receipts_read_needs_no_wallet(self):
+    async def test_durable_receipts_read_needs_no_wallet(self, monkeypatch, tmp_path):
+        # The durable receipt log defaults to the home directory: never the real one.
+        import pathlib
+
+        monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: cls(tmp_path)))
         server = LightningEnableServer()
         server.l402_client = MagicMock()
         with patch.object(server, "_initialize_services", new=AsyncMock()):

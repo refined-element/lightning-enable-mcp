@@ -166,8 +166,7 @@ public sealed class ReceiptService : IReceiptService
     public ReceiptService(IBudgetConfigurationService? configService = null)
     {
         var dir = TryGetConfigDir(configService)
-            ?? System.IO.Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".lightning-enable");
+            ?? HomePaths.LightningEnableDirectory();
         _path = System.IO.Path.Combine(dir, "receipts.jsonl");
         _maxBytes = DefaultMaxBytes;
     }

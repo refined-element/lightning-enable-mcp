@@ -124,20 +124,20 @@ class WalletSettings:
     Note: This dataclass is frozen (immutable) - AI cannot modify at runtime.
     """
 
-    nwc_connection_string: Optional[str] = None
+    nwc_connection_string: Optional[str] = field(default=None, repr=False)
     """
     NWC (Nostr Wallet Connect) connection string.
     Format: nostr+walletconnect://pubkey?relay=...&secret=...
     Recommended for L402 - always returns preimage.
     """
 
-    strike_api_key: Optional[str] = None
+    strike_api_key: Optional[str] = field(default=None, repr=False)
     """
     Strike API key from https://dashboard.strike.me/
     Strike returns preimage via lightning.preImage - L402 supported.
     """
 
-    opennode_api_key: Optional[str] = None
+    opennode_api_key: Optional[str] = field(default=None, repr=False)
     """
     OpenNode API key.
     WARNING: OpenNode does NOT return preimage - L402 will not work.
@@ -155,7 +155,7 @@ class WalletSettings:
     Recommended for L402 - always returns preimage.
     """
 
-    lnd_macaroon_hex: Optional[str] = None
+    lnd_macaroon_hex: Optional[str] = field(default=None, repr=False)
     """
     LND macaroon in hex format (admin.macaroon).
     Required for LND wallet to make payments.
@@ -442,7 +442,7 @@ class ConfirmationSettings:
     webhook_url: str | None = None
     """Operator URL the "webhook" channel POSTs to. Required for that channel."""
 
-    webhook_secret: str | None = None
+    webhook_secret: str | None = field(default=None, repr=False)
     """
     Shared secret for the X-LightningEnable-Signature HMAC. Required for the "webhook"
     channel — an unsigned approval POST is spoofable.
@@ -614,16 +614,33 @@ class ConfigurationService:
         return self._config_file_exists
 
     def reload(self) -> None:
-        """Reloads configuration from disk."""
-        self._configuration = self._load_configuration()
+        """Reloads configuration from disk.
 
-    def _load_configuration(self) -> UserBudgetConfiguration:
-        """Load configuration from file or create default."""
+        A file that has become unreadable, unparseable or missing since the last good load
+        keeps the configuration loaded then: a reload never loosens a limit, switches a
+        setting back to a default, or drops an approval requirement. One warning names the
+        file, never its contents."""
+        self._configuration = self._load_configuration(keep=self._configuration)
+
+    def _load_configuration(
+        self, keep: "UserBudgetConfiguration | None" = None
+    ) -> UserBudgetConfiguration:
+        """Load configuration from file or create default (``keep``: see :meth:`reload`)."""
         try:
+            if keep is not None and not self._config_file_path.exists():
+                print(
+                    f"[Lightning Enable] Warning: {self._config_file_path} is missing; keeping "
+                    "the configuration loaded earlier.",
+                    file=sys.stderr,
+                )
+                return keep
             if self._config_file_path.exists():
                 self._config_file_exists = True
-                with open(self._config_file_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
+                # A leading UTF-8 byte-order mark is accepted; empty content is {}
+                # (shared/credential-boundary.json "config").
+                from .credential_store import parse_config_text, read_config_text
+
+                data = parse_config_text(read_config_text(self._config_file_path))
 
                 config = self._apply_sats_limit_env_overrides(
                     UserBudgetConfiguration.from_dict(data)
@@ -635,6 +652,14 @@ class ConfigurationService:
                 self._config_file_exists = False
                 self._create_default_config_file()
         except Exception as e:
+            if keep is not None:
+                print(
+                    f"[Lightning Enable] Warning: Could not reload config from "
+                    f"{self._config_file_path} ({type(e).__name__}); keeping the configuration "
+                    "loaded earlier.",
+                    file=sys.stderr,
+                )
+                return keep
             print(
                 f"[Lightning Enable] Warning: Could not load config from {self._config_file_path}: {e}",
                 file=sys.stderr,
@@ -679,21 +704,21 @@ class ConfigurationService:
         """Create default configuration file with helpful comments."""
         try:
             # Create directory if it doesn't exist
-            self._config_directory.mkdir(parents=True, exist_ok=True)
+            from .credential_store import ensure_private_directory
+
+            ensure_private_directory(self._config_directory)
 
             default_config = self._create_default_configuration()
             json_data = json.dumps(default_config.to_dict(), indent=2)
 
-            with open(self._config_file_path, "w", encoding="utf-8") as f:
-                f.write(json_data)
+            # F-12 + credential boundary: the config can hold wallet credentials in
+            # plaintext, so it is written like every other credential file (owner-only
+            # before any content, atomic, read back), under the config lock, and only
+            # when no other process created it in the meantime.
+            from .credential_store import create_config_if_missing
 
-            # F-12: lock down permissions on the config file. It can hold
-            # wallet credentials in plaintext (NWC connection strings, LND
-            # macaroon, Strike API key) — default 0644 leaves them
-            # world-readable on shared machines / CI runners. The helper
-            # handles both POSIX (chmod 0600) and Windows (icacls
-            # inheritance:r + grant current user full) paths internally.
-            _restrict_file_permissions(self._config_file_path)
+            if not create_config_if_missing(self._config_file_path, json_data):
+                return
 
             # Print first-run setup message
             print("", file=sys.stderr)

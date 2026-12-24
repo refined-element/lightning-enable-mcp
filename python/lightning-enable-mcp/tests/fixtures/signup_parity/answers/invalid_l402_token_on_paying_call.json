@@ -1,0 +1,21 @@
+{
+  "success": false,
+  "error": "invalid_l402_token",
+  "stage": "signup_retry",
+  "httpStatus": 401,
+  "paid": true,
+  "paidThisCall": true,
+  "retryable": false,
+  "detail": "invalid_l402_token",
+  "receipt_written": false,
+  "activation": {
+    "paid": true,
+    "amountSats": 100
+  },
+  "recovery": {
+    "method": "support",
+    "paymentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "instructions": "Write to support@lightningenable.com with the payment hash aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa and this email (never the saved state file\u0027s contents). The activation is already paid: do not pay again, and do not start the signup over for this email."
+  },
+  "message": "The activation fee was paid, but the server no longer accepts the paid token, so this tool cannot finish the signup. Do not pay again. Recover as described in recovery.instructions."
+}

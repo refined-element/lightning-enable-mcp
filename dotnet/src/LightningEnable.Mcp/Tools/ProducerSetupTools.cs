@@ -43,6 +43,19 @@ public static class ProducerSetupTools
 
     internal const string UnsetMarker = "<unset>";
 
+    /// <summary>
+    /// configure_receive's routes that never put a wallet secret in the chat. The
+    /// nwcConnectionString argument stays for direct configuration; the agent never asks for it.
+    /// </summary>
+    internal const string SecretFreeReceiveRoutes =
+        "Routes that keep the wallet secret out of this chat: connect this MCP server's own NWC wallet "
+        + "with setup_wallet(action=\"connect\") and approve it in the wallet, then call "
+        + "l402_producer(action=\"configure_receive\") again with no nwcConnectionString to reuse it; "
+        + "or have the person set the receiving wallet in the Lightning Enable dashboard under Settings; "
+        + "or receive to a Lightning Address with l402_producer(action=\"sell_url\"). The "
+        + "nwcConnectionString argument is for direct configuration only: do not ask anyone to paste a "
+        + "connection string into chat.";
+
     /// <summary>Accepted <c>status</c> filters on <c>GET /api/l402/challenges</c>.</summary>
     internal static readonly string[] ChallengeStatuses = { "paid", "unpaid", "expired" };
 
@@ -92,9 +105,7 @@ public static class ProducerSetupTools
             {
                 return Fail(
                     "No NWC connection string was given, and wallet onboarding is not "
-                    + "available in this server instance to fall back to. Pass "
-                    + "nwcConnectionString=... (copy it from your wallet app — it starts with "
-                    + "nostr+walletconnect://).");
+                    + "available in this server instance to fall back to. " + SecretFreeReceiveRoutes);
             }
 
             WalletSetupState state;
@@ -113,14 +124,11 @@ public static class ProducerSetupTools
             {
                 return Fail(!state.Configured
                     ? "No NWC connection string was given, and no wallet is configured on this "
-                      + "MCP server to fall back to. Pass nwcConnectionString=... (copy it from "
-                      + "your wallet app — it starts with nostr+walletconnect://), or call "
-                      + "setup_wallet first."
+                      + "MCP server to fall back to. " + SecretFreeReceiveRoutes
                     : $"No NWC connection string was given, and this MCP server's wallet is "
                       + $"{state.Provider}, which cannot be handed to Lightning Enable as a "
-                      + "receiving wallet — only a Nostr Wallet Connect string can. Pass "
-                      + "nwcConnectionString=... from a wallet app that supports NWC "
-                      + "(CoinOS, Alby Hub, CLINK).");
+                      + "receiving wallet — only a Nostr Wallet Connect wallet can. "
+                      + SecretFreeReceiveRoutes);
             }
 
             nwcConnectionString = resolved;
@@ -146,10 +154,13 @@ public static class ProducerSetupTools
         // Both spellings are checked, because the serializer's default encoder escapes the
         // `+` and `&` an NWC string always contains (`nostr+walletconnect://…&secret=`),
         // so a literal match against the raw string alone would sail straight past it.
+        // The secret= value is scrubbed on its own too, in any letter case (SecretRedactor).
         var escaped = JsonSerializer.Serialize(connection).Trim('"');
-        string Scrub(string text) => text
+        var secretRedactor = new SecretRedactor();
+        secretRedactor.AddNwcConnectionString(connection);
+        string Scrub(string text) => secretRedactor.Redact(text
             .Replace(connection, SetMarker, StringComparison.Ordinal)
-            .Replace(escaped, SetMarker, StringComparison.Ordinal);
+            .Replace(escaped, SetMarker, StringComparison.Ordinal));
 
         try
         {

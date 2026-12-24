@@ -10,6 +10,7 @@ Mirrors ``dotnet/tests/LightningEnable.Mcp.Tests/Tools/SetupWalletToolTests.cs``
 
 import json
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -259,14 +260,28 @@ class TestSaveNwcConnectionString:
     def test_restricts_permissions(self, tmp_path, monkeypatch):
         calls = []
         monkeypatch.setattr(
-            "lightning_enable_mcp.config._restrict_file_permissions",
-            lambda p: calls.append(p),
+            "lightning_enable_mcp.credential_store.restrict_permissions",
+            lambda p: calls.append((Path(p), Path(p).stat().st_size)),
         )
         path = tmp_path / "config.json"
 
         save_nwc_connection_string(path, VALID_NWC)
 
-        assert calls == [path], "the file now holds a live wallet credential in plaintext"
+        # The one credential writer: a temp file beside the config, restricted while still
+        # empty, then renamed over it. The file holds a live wallet credential in plaintext.
+        assert len(calls) == 1
+        restricted, size = calls[0]
+        assert restricted.parent == path.parent and restricted != path
+        assert size == 0
+
+    def test_non_object_config_refuses_rather_than_replacing(self, tmp_path):
+        path = tmp_path / "config.json"
+        path.write_text("[1, 2, 3]", encoding="utf-8")
+
+        with pytest.raises(ValueError, match="not a JSON object"):
+            save_nwc_connection_string(path, VALID_NWC)
+
+        assert path.read_text(encoding="utf-8") == "[1, 2, 3]"
 
 
 # ── setup_wallet ──────────────────────────────────────────────────────────────

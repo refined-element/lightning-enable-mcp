@@ -55,20 +55,22 @@ public class BudgetConfigurationService : IBudgetConfigurationService
     private readonly string _configFilePath;
     private UserBudgetConfiguration _configuration;
     private bool _configFileExists;
+    private readonly Action<string> _warn = Console.Error.WriteLine;
+    private UserBudgetConfiguration? _lastGood;
 
     public BudgetConfigurationService()
     {
         // Determine config directory based on platform
-        var homeDir = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        _configDirectory = Path.Combine(homeDir, ".lightning-enable");
+        _configDirectory = HomePaths.LightningEnableDirectory();
         _configFilePath = Path.Combine(_configDirectory, "config.json");
 
         _configuration = LoadConfiguration();
     }
 
     // Test-only: an explicit config path, so a test never reads or writes the real home dir.
-    internal BudgetConfigurationService(string configFilePath)
+    internal BudgetConfigurationService(string configFilePath, Action<string>? warn = null)
     {
+        _warn = warn ?? Console.Error.WriteLine;
         _configFilePath = configFilePath;
         _configDirectory = Path.GetDirectoryName(configFilePath) ?? string.Empty;
 
@@ -81,7 +83,69 @@ public class BudgetConfigurationService : IBudgetConfigurationService
 
     public void Reload()
     {
-        _configuration = LoadConfiguration();
+        // Round 5: a reload that cannot produce a configuration keeps the LAST GOOD one whole
+        // (limits in sats and USD, tiers, first-payment approval, confirmation settings, the
+        // wallet section and the API key). The defaults would drop a sats budget (and with no
+        // price feed refuse every payment) or loosen a limit the operator set, so they apply
+        // only when nothing was ever loaded.
+        if (_lastGood is null)
+        {
+            _configuration = LoadConfiguration();
+            return;
+        }
+
+        // One read: what was parsed is what is used (no second read that could fail).
+        if (TryReadConfiguration(out var config, out var problem))
+        {
+            _configFileExists = true;
+            _configuration = Accept(config!);
+            return;
+        }
+
+        _warn($"[Lightning Enable] Warning: could not reload {_configFilePath} ({problem}); "
+              + "keeping the limits and settings loaded before. Fix the file; nothing was loosened.");
+    }
+
+    /// <summary>
+    /// Reads and validates the file without any fallback. <paramref name="problem"/> names
+    /// what went wrong (an exception type or "file not found"), never the file's contents.
+    /// </summary>
+    private bool TryReadConfiguration(out UserBudgetConfiguration? config, out string problem)
+    {
+        config = null;
+        problem = "";
+        try
+        {
+            if (!File.Exists(_configFilePath))
+            {
+                problem = "file not found";
+                return false;
+            }
+
+            config = JsonSerializer.Deserialize<UserBudgetConfiguration>(File.ReadAllText(_configFilePath), JsonOptions);
+            if (config is null)
+            {
+                problem = "the file holds no configuration object";
+                return false;
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            config = null;
+            problem = ex is JsonException ? "not valid JSON" : ex.GetType().Name;
+            return false;
+        }
+    }
+
+    private UserBudgetConfiguration Accept(UserBudgetConfiguration config)
+    {
+        ApplySatsLimitEnvOverrides(config);
+        ValidateConfiguration(config);
+        LogConfigLoaded(config);
+        _lastGood = config;
+        return config;
     }
 
     private UserBudgetConfiguration LoadConfiguration()
@@ -91,16 +155,13 @@ public class BudgetConfigurationService : IBudgetConfigurationService
             if (File.Exists(_configFilePath))
             {
                 _configFileExists = true;
-                var json = File.ReadAllText(_configFilePath);
-                var config = JsonSerializer.Deserialize<UserBudgetConfiguration>(json, JsonOptions);
-
-                if (config != null)
+                if (TryReadConfiguration(out var config, out var problem))
                 {
-                    ApplySatsLimitEnvOverrides(config);
-                    ValidateConfiguration(config);
-                    LogConfigLoaded(config);
-                    return config;
+                    return Accept(config!);
                 }
+
+                _warn($"[Lightning Enable] Warning: Could not load config from {_configFilePath} ({problem}).");
+                _warn("[Lightning Enable] Using default configuration.");
             }
             else
             {
@@ -110,8 +171,9 @@ public class BudgetConfigurationService : IBudgetConfigurationService
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"[Lightning Enable] Warning: Could not load config from {_configFilePath}: {ex.Message}");
-            Console.Error.WriteLine("[Lightning Enable] Using default configuration.");
+            // Never the exception message: a JSON error can quote the file's text.
+            _warn($"[Lightning Enable] Warning: Could not load config from {_configFilePath} ({ex.GetType().Name}).");
+            _warn("[Lightning Enable] Using default configuration.");
         }
 
         var fallback = CreateDefaultConfiguration();
@@ -184,14 +246,15 @@ public class BudgetConfigurationService : IBudgetConfigurationService
 
             var defaultConfig = CreateDefaultConfiguration();
             var json = JsonSerializer.Serialize(defaultConfig, JsonOptions);
-            File.WriteAllText(_configFilePath, json);
 
-            // F-12: lock down config-file permissions. The file may hold
-            // wallet credentials in plaintext (NWC connection strings, LND
-            // macaroon, Strike API key) — default OS perms (0644 on Unix,
-            // ACL inheritance on Windows) leave them readable by other
-            // accounts on shared machines / CI runners.
-            RestrictFilePermissions(_configFilePath);
+            // F-12: the file may hold wallet credentials in plaintext (NWC connection strings,
+            // LND macaroon, Strike API key), so it goes through the one credential writer:
+            // owner-only before any content, atomic, under the config lock, and never over a
+            // file another process created in the meantime.
+            if (!ConfigFile.CreateIfMissing(_configFilePath, json))
+            {
+                return;
+            }
 
             Console.Error.WriteLine();
             Console.Error.WriteLine("╔══════════════════════════════════════════════════════════════════╗");
@@ -326,6 +389,72 @@ public class BudgetConfigurationService : IBudgetConfigurationService
     /// logged but non-fatal — the file is already on disk and we don't want
     /// permission-tightening failure to hard-block first-run setup.
     /// </summary>
+    /// <summary>
+    /// Strict variant for the credential writer: restricts <paramref name="path"/> to the current
+    /// user and reports whether that actually happened. POSIX: mode 0600, then verified. Windows:
+    /// <c>icacls /inheritance:r /grant:r *&lt;current user SID&gt;:F</c>, which must exit 0.
+    /// Never logs; the caller decides what a failure means (for a credential file, not written).
+    /// </summary>
+    internal static bool TryRestrictFilePermissions(string path, out string? error)
+    {
+        error = null;
+        try
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                var mode = File.GetUnixFileMode(path);
+                if ((mode & ~(UnixFileMode.UserRead | UnixFileMode.UserWrite)) != 0)
+                {
+                    error = $"mode is {mode} after restricting";
+                    return false;
+                }
+                return true;
+            }
+
+            var sid = System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value;
+            if (string.IsNullOrEmpty(sid))
+            {
+                error = "the current user's SID is unknown";
+                return false;
+            }
+            var psi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "icacls",
+                ArgumentList = { path, "/inheritance:r", "/grant:r", $"*{sid}:F" },
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            using var p = System.Diagnostics.Process.Start(psi);
+            if (p == null)
+            {
+                error = "icacls did not start";
+                return false;
+            }
+            var stderr = p.StandardError.ReadToEndAsync();
+            _ = p.StandardOutput.ReadToEndAsync();
+            if (!p.WaitForExit(10_000))
+            {
+                try { p.Kill(entireProcessTree: true); } catch { /* already gone */ }
+                error = "icacls timed out";
+                return false;
+            }
+            if (p.ExitCode != 0)
+            {
+                error = $"icacls exit code {p.ExitCode}: {stderr.GetAwaiter().GetResult().Trim()}";
+                return false;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return false;
+        }
+    }
+
     internal static void RestrictFilePermissions(string path)
     {
         try

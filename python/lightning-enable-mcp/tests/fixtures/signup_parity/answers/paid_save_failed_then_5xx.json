@@ -1,0 +1,23 @@
+{
+  "success": false,
+  "error": "payment_state_unknown",
+  "stage": "signup_retry",
+  "message": "The activation fee was paid, but the server\u0027s answer did not finish the signup and the proof of payment could not be saved, so this tool cannot retry it. Do NOT pay again. Contact support@lightningenable.com with the payment hash in recovery.paymentHash.",
+  "retryable": false,
+  "paid": true,
+  "paidThisCall": true,
+  "receipt_written": false,
+  "activation": {
+    "paid": true,
+    "amountSats": 100
+  },
+  "recovery": {
+    "method": "support",
+    "paymentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "instructions": "Write to support@lightningenable.com with the payment hash aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa and this email (never the saved state file\u0027s contents). The activation is already paid: do not pay again, and do not start the signup over for this email."
+  },
+  "stateNote": "The wallet\u0027s proof of payment could not be saved to the signup state file (fixture-string disk full), so this call sent the paid token from memory. A later call finds this signup at the payment step: it finishes only if the wallet can confirm the payment (an LND node can), and otherwise answers payment_state_unknown. It does not submit the saved invoice again while the operation ledger holds this payment\u0027s record, and a settled invoice cannot be paid twice.",
+  "warning": "Do NOT pay again. Calling create_lightning_enable_account again for agent@example.test answers from the saved signup. It never requests or pays a new invoice for this signup. It submits the saved invoice again only when the operation ledger shows that invoice never reached the wallet and it has not expired (a settled invoice cannot be paid twice), and it finishes the signup only if the payment can be confirmed. If the payment cannot be confirmed, contact support@lightningenable.com with the payment hash in recovery.paymentHash.",
+  "httpStatus": 503,
+  "detail": "unavailable"
+}

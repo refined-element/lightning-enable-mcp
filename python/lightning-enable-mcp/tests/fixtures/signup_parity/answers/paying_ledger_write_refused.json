@@ -1,0 +1,16 @@
+{
+  "success": false,
+  "error": "payment_refused",
+  "stage": "payment",
+  "message": "Payment failed: Not sent to the wallet (the payment record could not be saved): The operation ledger C:\\fixture-dir\\operations.jsonl could not be written (IOException).",
+  "statusCode": 402,
+  "paid": false,
+  "paidThisCall": false,
+  "retryable": true,
+  "activation": {
+    "paid": false,
+    "amountSats": 0
+  },
+  "ledgerFile": "C:\\fixture-dir\\operations.jsonl",
+  "hint": "The record that guards against a double payment could not be saved, so the wallet was not asked and nothing was paid. Fix that file\u0027s permissions (or free disk space) on the machine running the MCP server, then call create_lightning_enable_account again with the same email: it pays the same saved invoice while it is valid and never requests a new one. If that invoice expires first, the tool does not start over on its own."
+}

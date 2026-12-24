@@ -76,7 +76,7 @@ public sealed class AttestationKeyStore
         {
             // fall through to the default
         }
-        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".lightning-enable");
+        return HomePaths.LightningEnableDirectory();
     }
 
     private (ECPrivKey Key, ReviewerIdentity Identity) Load()

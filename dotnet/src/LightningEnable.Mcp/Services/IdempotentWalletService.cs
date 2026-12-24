@@ -23,10 +23,28 @@ namespace LightningEnable.Mcp.Services;
 /// The operation id is <c>SHA256(normalized bolt11)</c> — a stable, non-secret key. The raw
 /// invoice, preimage, macaroon, and connection string are never persisted.
 /// </summary>
-public sealed class IdempotentWalletService : IWalletService
+public sealed class IdempotentWalletService : IWalletService, IPaymentLookup
 {
     private readonly IWalletService _inner;
     private readonly IOperationLedger _ledger;
+
+    /// <summary>Contract operationLedger.write: the 'submitted' record could not be written, so the
+    /// wallet was not asked. No funds moved.</summary>
+    public const string LedgerWriteFailedCode = "LEDGER_WRITE_FAILED";
+
+    /// <summary>Contract operationLedger.read: the ledger could not be read, so whether this payment
+    /// was already submitted is unknown. The wallet was not asked.</summary>
+    public const string LedgerUnreadableCode = "LEDGER_UNREADABLE";
+
+    /// <summary>Every refusal that never reached the wallet because of the ledger starts with this.</summary>
+    public const string NotSentPrefix = "Not sent to the wallet";
+
+    /// <summary>The start of a <see cref="LedgerWriteFailedCode"/> message: nothing was paid.</summary>
+    public const string LedgerWriteRefusalPrefix = NotSentPrefix + " (the payment record could not be saved): ";
+
+    /// <summary>The start of a <see cref="LedgerUnreadableCode"/> message: whether an earlier
+    /// submission exists is unknown.</summary>
+    public const string LedgerUnreadableRefusalPrefix = NotSentPrefix + " (the payment records could not be read): ";
 
     public IdempotentWalletService(IWalletService inner, IOperationLedger ledger)
     {
@@ -42,7 +60,19 @@ public sealed class IdempotentWalletService : IWalletService
         var operationId = DeriveOperationId(bolt11);
 
         // Idempotency gate: refuse to re-submit an invoice already in a money-moving state.
-        var existing = _ledger.Lookup(operationId);
+        OperationRecord? existing;
+        try
+        {
+            existing = _ledger.LookupDurable(operationId); // from disk: another process may have paid it
+        }
+        catch (OperationLedgerUnreadableException ex)
+        {
+            // Contract operationLedger.read: an unreadable ledger is not "never submitted".
+            return NwcPaymentResult.Failed(LedgerUnreadableCode, LedgerUnreadableRefusalPrefix + ex.Message +
+                " Whether this invoice was already submitted cannot be told, so it was not paid. " +
+                "Fix the file's access (another program may hold it open) and try again; check the " +
+                "wallet's payment history for this invoice first.");
+        }
         if (existing is not null && IsMoneyMoving(existing.State))
         {
             return NwcPaymentResult.Failed(
@@ -55,7 +85,15 @@ public sealed class IdempotentWalletService : IWalletService
 
         // Durably record submission BEFORE the wallet call so a crash immediately after
         // submission still leaves a record that blocks a blind re-pay on restart.
-        _ledger.RecordSubmitted(operationId, Bolt11Parser.ExtractAmountSats(bolt11) ?? 0, SafeProviderName());
+        // Contract operationLedger.write: if that record cannot be written, the wallet is NOT asked.
+        try
+        {
+            _ledger.RecordSubmitted(operationId, Bolt11Parser.ExtractAmountSats(bolt11) ?? 0, SafeProviderName());
+        }
+        catch (OperationLedgerWriteException ex)
+        {
+            return NwcPaymentResult.Failed(LedgerWriteFailedCode, LedgerWriteRefusal(ex));
+        }
 
         NwcPaymentResult result;
         try
@@ -94,7 +132,28 @@ public sealed class IdempotentWalletService : IWalletService
         // gate). Atomic check-and-record: two concurrent sends for the same operation can never both
         // reach the wallet. Submitted is durably recorded BEFORE the wallet call, so a crash
         // mid-send still blocks a blind re-send after restart.
-        if (!_ledger.TryBeginSubmission(operationId, amountSats, SafeProviderName(), out var existing))
+        bool begun;
+        OperationRecord? existing;
+        try
+        {
+            begun = _ledger.TryBeginSubmission(operationId, amountSats, SafeProviderName(), out existing);
+        }
+        catch (Exception ex) when (ex is OperationLedgerWriteException or OperationLedgerUnreadableException)
+        {
+            // Contract operationLedger.read/write: nothing is sent without a readable ledger and a
+            // durable 'submitted' record.
+            var unreadable = ex is OperationLedgerUnreadableException;
+            return new OnChainPaymentResult
+            {
+                Success = false, Submitted = false, State = "FAILED", AmountSats = amountSats,
+                ErrorCode = unreadable ? LedgerUnreadableCode : LedgerWriteFailedCode,
+                ErrorMessage = unreadable
+                    ? LedgerUnreadableRefusalPrefix + ex.Message + " Whether this send was already submitted cannot be told, so it " +
+                      "was not sent. Fix the file's access and check the provider's history before trying again."
+                    : LedgerWriteRefusal((OperationLedgerWriteException)ex),
+            };
+        }
+        if (!begun)
         {
             return await DescribeExistingOnChainAsync(_ledger, _inner, SafeProviderName(), operationId, existing, amountSats, cancellationToken);
         }
@@ -297,6 +356,10 @@ public sealed class IdempotentWalletService : IWalletService
         return "ln:" + Convert.ToHexString(hash).ToLowerInvariant();
     }
 
+    private static string LedgerWriteRefusal(OperationLedgerWriteException ex) =>
+        LedgerWriteRefusalPrefix + ex.Message + " The record that guards against a double payment could not be saved, so " +
+        "the wallet was not asked and nothing was paid. Fix that file's permissions or free disk space, then try again.";
+
     private string SafeProviderName()
     {
         try { return _inner.ProviderName; }
@@ -313,4 +376,10 @@ public sealed class IdempotentWalletService : IWalletService
         }
         catch { return null; }
     }
+
+    /// <summary>Forwards a payment lookup to the wrapped wallet; Unsupported when it has none.</summary>
+    public Task<PaymentLookupResult> LookupOutgoingPaymentAsync(string paymentHashHex, CancellationToken cancellationToken = default)
+        => _inner is IPaymentLookup lookup
+            ? lookup.LookupOutgoingPaymentAsync(paymentHashHex, cancellationToken)
+            : Task.FromResult(PaymentLookupResult.Unsupported);
 }

@@ -33,7 +33,7 @@ Give your AI agent a Lightning wallet and it can:
 - **Track spending** — Budget limits, a durable receipt log, and balance checks
 - **Create invoices** — Generate invoices to receive payments
 - **Run wallet operations** — BTC price, currency exchange, and on-chain sends (Strike; on-chain also LND)
-- **Self-bootstrap a Lightning Enable account** — `create_lightning_enable_account` pays a ~100-sat activation fee over L402 and returns a merchant API key: the free→paid signup form that *is* the protocol, unlocking the producer + ASA tools with no browser or checkout page.
+- **Self-bootstrap a Lightning Enable account** — `create_lightning_enable_account` pays a ~100-sat activation fee over L402 and stores a new merchant API key on the MCP server's machine (never in the chat): the free→paid signup form that *is* the protocol, unlocking the producer + ASA tools with no browser or checkout page.
 - **Sell services (L402 Producer)** — Set up the seller account, put an API behind L402, price its routes, list it publicly, mint payment challenges and verify payer tokens — all from one tool, so an agent can go from an API key to a paid endpoint without touching REST
 - **Agent commerce (ASA)** — Discover, request, settle, and review agent-to-agent services on Nostr
 
@@ -79,13 +79,7 @@ Run setup_wallet with action="status" and waitSeconds=60
 
 The server finds your wallet's signed approval on the Nostr relays, proves the connection answers, and writes it to `~/.lightning-enable/config.json` with the file's permissions restricted to your user. **The wallet secret never appears in the chat, the transcript, or any tool result.** The link expires after 15 minutes; `action="cancel"` discards it. `setup_wallet` tells you whether a restart is needed: when the server started with no wallet (or with an NWC wallet from the config file) the new wallet is used on the next tool call.
 
-**Fallback — paste a connection string.** For a wallet without connect links (CoinOS, CLINK, any NIP-47 wallet), create a Nostr Wallet Connect connection in the wallet app, copy the `nostr+walletconnect://` string, and give it to the agent:
-
-```
-Run setup_wallet with this connection string: nostr+walletconnect://...
-```
-
-`setup_wallet` validates the string, connects to the wallet to prove it answers, then saves it the same way. Note that a pasted string, including its secret, passes through the chat — prefer one-click connect when your wallet supports it.
+**Fallback — set the connection string yourself.** For a wallet without connect links (CoinOS, CLINK, any NIP-47 wallet), create a Nostr Wallet Connect connection in the wallet app and put the `nostr+walletconnect://` string in your MCP client's configuration as `NWC_CONNECTION_STRING` (see the environment variables below), then restart the server. Do this yourself, outside the chat: the string carries the wallet secret, so do not paste it into the conversation or have the agent pass it to a tool. (`setup_wallet` still accepts an `nwc_connection_string` argument for integrations that configure it directly, without a conversation.)
 
 **Or set an environment variable** (in the [Claude Desktop config](#claude-desktop-config) below, say). L402 — the whole point of this server — needs a wallet that returns the payment **preimage**:
 
@@ -350,7 +344,7 @@ Some of these are *action* tools: pass `action` (or `source` for `receipts`) to 
 
 | Tool | Access | What it does |
 |------|--------|--------------|
-| `setup_wallet` | Free | Report the configured wallet, or connect one: a one-click approval link (Alby Hub or any NWA wallet), or a pasted NWC connection string as the fallback |
+| `setup_wallet` | Free | Report the configured wallet, or connect one with a one-click approval link (Alby Hub or any NWA wallet); the secret never enters the chat |
 | `pay_invoice` | Free | Pay a BOLT11 Lightning invoice directly, get the preimage |
 | `pay_l402_challenge` | Free | Pay an L402 challenge (invoice + macaroon), get the token |
 | `access_l402_resource` | Free | Fetch a URL, auto-paying any L402, MPP, or x402 (Lightning) challenge |
@@ -364,7 +358,7 @@ Some of these are *action* tools: pass `action` (or `source` for `receipts`) to 
 | `receipts` | Free | `source`: `durable` (the append-only receipt log) or `session` (this session's payments) |
 | `wallet_ops` | Free | `action`: `price`, `exchange`, or `send_onchain` (Strike; `send_onchain` also LND). `send_onchain` takes `address`, `amountSats`, `confirmationNonce`, and an optional `intentId` (supply a new one only to pay the same address the same amount again; a repeat is reported as status, never re-sent) |
 | `verify_confirmation_code` | Free | Verify an out-of-band payment confirmation code (verification only — never pays) |
-| `create_lightning_enable_account` | Free | Self-bootstrap signup: pay ~100 sats, get a merchant API key |
+| `create_lightning_enable_account` | Free | Self-bootstrap signup: pay ~100 sats for a merchant API key, saved on the MCP server's machine and never shown in the chat |
 | `l402_producer` | Agentic Commerce | `action`: `sell_url` (no key needed: pays a one-time claim), `configure_receive`, `status`, `create_proxy`, `add_endpoint`, `publish`, `list_challenges`, `create`, `verify` (a payment, or with `proxy_id` ownership of your API), `verification_token` — the whole seller side, including getting listed |
 | `agent_services` | Agentic Commerce | `action`: `discover`, `request`, `settle`, `publish`, `unpublish`, `attest`, `reputation`, `review`, `reviews`, `reviewer_key` (the last three need no API key: see [Signed provider reviews](#signed-provider-reviews)) |
 | `renew_lightning_enable_subscription` | Agentic Commerce | Pay the server-priced L402 invoice that buys or extends 30 days of Agentic Commerce for the configured API key (`maxSats` defaults to 50,000) |
@@ -480,7 +474,7 @@ and none of them can spend your wallet.
 | Action | Arguments | What it does |
 |--------|-----------|--------------|
 | `sell_url` | `target_url`, `lightning_address`, `default_price_sats` (per-call price buyers pay), `name`, `description`, `recovery_email` or `recovery_nostr_pubkey`, `list_publicly`, `accept_terms`, `confirmation_nonce` | Charge for your API in one call: a URL and a Lightning Address become a paid endpoint and a new account *(pays the claim)* |
-| `configure_receive` | `nwc_connection_string` *(optional)* | Point L402 payouts at a wallet you control |
+| `configure_receive` | `nwc_connection_string` *(optional; direct configuration only, never asked for in chat)* | Point L402 payouts at a wallet you control: with no argument, reuses this server's own NWC wallet |
 | `status` | `limit` | Plan, receiving wallet, onboarding checklist, recent mints *(read-only)* |
 | `create_proxy` | `name`, `target_base_url`, `description`, `default_price_sats` | Put an existing API behind L402 |
 | `add_endpoint` | `proxy_id`, `endpoint_id`, `path`, `http_method`, `summary`, `price_sats` | Price one route |
@@ -506,10 +500,21 @@ For an operator with no account who wants to charge for an API they already run:
    `confirmation_nonce` with the same arguments), and redeems the paid token. It returns the
    proxy URL, the manifest URL, paid-through date, renewal endpoint, recovery binding, listing
    status and warnings.
-3. **The API key, once.** The new account's key is returned in that one result and stored in
-   your `config.json` as `lightningEnableApiKey`, or, when another account's key is already
-   configured, in `claim-<proxyId>.key` beside it (owner-only). The result says which. If a
-   replay rotates the key, the new key replaces this claim's old one where it was stored.
+3. **Where the API key goes.** The new account's key is never returned in a tool result. The
+   tool saves it on the MCP server's machine: in your `config.json` as `lightningEnableApiKey`
+   when that slot is free, otherwise in its own owner-only `claim-<proxyId>.key` beside it (a
+   key file that holds a different key is never replaced; the new one gets a random suffix).
+   `apiKeyStorage` in the result says where and whether the server will use it after a
+   restart. If `config.json` cannot be updated (unparseable, read-only, or its lock held too
+   long), the key goes to the key file and the note says why. If a replay rotates the key, the
+   new key replaces this claim's old one where it was stored (the config slot, or this claim's
+   own key file), but only while that place still holds a key of this claim (the last one
+   stored, or one a stopped run was writing; a claim started by the other port counts too);
+   `replacedRotatedKey` is then true. A key a stopped run was writing is recognised in the config
+   slot or in the default `claim-<proxyId>.key` only, not in a suffixed key file. A claim state
+   with no record of its earlier key (written by 2.6.1 or earlier) replaces nothing: the rotated
+   key goes to the claim's key file. Another account's key is never replaced. A person who needs
+   the key itself opens that file on the server's machine.
 
 `name` defaults to the target's hostname, and `default_price_sats` (the per-call price buyers
 pay) defaults to the server's. The claim body is written once and sent twice; the payment is
@@ -521,27 +526,82 @@ The tool keeps one state file per claim in a `claim/` folder beside your `config
 (owner-only), written before paying. Calling `sell_url` again with the same arguments is
 always safe:
 
-- **Paid but not yet redeemed:** it redeems the saved token without paying again.
+- **Paid but not yet redeemed:** it redeems the saved token without paying again. If the
+  directory beside `config.json` cannot be written, it answers `storage_not_writable` (paid,
+  retryable) and does not send the token, because the new key could not be stored; fix the
+  directory and call again with the same arguments.
 - **Already claimed:** it answers from a marker with the proxy URL and where the key is
   stored. It does not mint or pay a second claim.
-- **Payment outcome unknown** (the wallet may have paid but gave no answer): it reports
-  `payment_state_unknown` with the payment hash and never pays that claim again. Check the
-  wallet's payment history and contact support.
+- **Payment outcome unknown** (the wallet may have paid but gave no answer): an LND wallet is
+  asked about the payment hash first, and a settled payment is redeemed without paying. Otherwise
+  it pays THE SAME saved invoice only when the operation ledger, re-read from disk, shows it was
+  never submitted and it has not expired; storage is checked only then. Otherwise it reports
+  `payment_state_unknown` (not retryable) with the payment hash and a fixed `detail` sentence
+  naming the cause, and requests no new invoice for that claim. A ledger that cannot be read
+  counts as "may have been submitted", never as "never submitted". Check the wallet's payment history and contact support. If the ledger's `submitted`
+  record cannot be written, the wallet is not asked and the answer is `payment_refused`
+  (`retryable: true`). On a call that moved the claim from `challenge` to `paying`, any refusal
+  before the wallet (a failed append, an unreadable ledger, the budget) puts it back to
+  `challenge` and answers `payment_refused` (`retryable: true`). Each ledger line is appended in
+  one write at the end of the file by the system and flushed to disk before the wallet is asked,
+  so server processes of either port can share the file without losing a line; rotating it to
+  `.1` is serialized by `operations.jsonl.lock`. Deleting the ledger file removes this protection: the same saved invoice
+  would then be submitted once more, which cannot cost a second fee because a settled invoice
+  cannot be paid twice.
 
-Until a claim is redeemed, its state file holds the paid token, which can rotate the account's
-key, so treat it like the key file. A refusal before payment costs nothing.
+`retryable` is true exactly when calling again with the same arguments can make progress, and
+the result's `recovery` matches it: a retry block (with `retryDeadlineNote`) when it is true, a
+final block (`method`, `paymentHash`, `instructions`) when it is false.
+
+Until a claim is redeemed, its state file lets the tool finish the paid claim, which can
+rotate the account's key, so treat it like the key file: do not open, edit or share it. A
+refusal before payment costs nothing. Two calls for the same claim, even from two MCP server
+processes sharing one config directory, never run at the same time: the second waits up to 10
+seconds, then answers `claim_busy` without requesting or paying anything. The running call
+refreshes its lock while it works; a lock left by a stopped process expires after ten
+minutes. If the lock file cannot be created at all (a directory in its place included,
+answered at once), the answer follows the saved claim: an
+already-claimed claim answers as such, a claim with no saved state is refused like any other
+unwritable directory (`storage_not_writable`), and any other claim answers `claim_lock_failed`
+with `paid` from the saved state.
+
+If the tool stores the key but cannot mark the claim finished, the result is still a success
+with a `stateNote`: do not call `sell_url` again for that claim unless the stored key is lost,
+because a replay may rotate the key. If the server answers without a key and this claim's key
+was recorded as stored and is still on disk (no key write left unfinished), the result reports
+that stored key. If it answers without a key and none
+was stored, the result is `api_key_not_returned` (paid, not retryable) with a recovery route.
 
 ### From an API key to a paid endpoint
 
 No dashboard, no REST client, no human in the loop. Each step is one tool call:
 
 1. **Get an API key.** `create_lightning_enable_account` — pays a ~100-sat activation fee
-   from your wallet and writes the key to `~/.lightning-enable/config.json`. Restart the
-   server so the gated tools unlock. *(Skip if you already have a key.)*
+   from your wallet and saves the key on the MCP server's machine (in
+   `~/.lightning-enable/config.json`, or in its own `account-<merchantId>.key` file when
+   another key is already configured). The key is never shown in the chat; the result says
+   where it is. Restart the server so the gated tools unlock. *(Skip if you already have a key.)*
+   The tool keeps an owner-only record of the payment in progress
+   (`signup/signup-<hash>.json` beside the config, one per API URL and email), so calling it
+   again after a crash or a lost answer requests no new invoice while a payment may be in flight:
+   a paid signup is retried with the saved payment, an unconfirmed one pays only the same saved
+   invoice and only when the operation ledger shows it was never submitted (a settled invoice
+   cannot be paid twice), and a finished one answers `already_activated` without sending anything. Two
+   calls for the same email at once: one answers `signup_busy`. A paid signup that can be retried
+   says until when in `recovery.retryDeadlineNote`; the .NET and Python servers give the same
+   error codes and fields for every signup outcome. The fee goes through the same budget,
+   confirmation and receipt path as `pay_l402_challenge`. Only a `409 merchant_exists` finishes
+   a signup; a request that never reached the server says that nothing was requested or paid;
+   a paid signup is not redeemed into a directory that cannot be written
+   (`storage_not_writable`), so the paid record stays and a later call finishes it.
+   `paidThisCall` says whether this call paid (`true`), may have paid (`"unknown"`) or did not
+   (`false`).
 2. **Point payouts at your own wallet.**
    `l402_producer(action="configure_receive")` — with no argument it reuses the NWC wallet
-   this server already pays with; pass `nwc_connection_string` to use a different one. The
-   string is never echoed back, only `<set>`.
+   this server already pays with (connect one first with `setup_wallet(action="connect")`),
+   so no wallet secret enters the chat. The string is never echoed back, only `<set>`. No
+   NWC wallet? Use `sell_url` with a Lightning Address, or set the receiving wallet in the
+   Lightning Enable dashboard.
 3. **Check where you stand.** `l402_producer(action="status")` — plan, receiving wallet, and
    the onboarding checklist, so the agent can see what is still missing.
 4. **Put your API behind L402.**

@@ -208,8 +208,9 @@ public class L402ProducerSurfaceTests
             L402ProducerAction.configure_receive, apiService: new ConfiguredStub());
 
         // No connection string and no onboarding service: the fallback branch, not a crash.
-        JsonDocument.Parse(result).RootElement.GetProperty("error").GetString()
-            .Should().Contain("nwcConnectionString");
+        var error = JsonDocument.Parse(result).RootElement.GetProperty("error").GetString();
+        error.Should().Contain("setup_wallet(action=\"connect\")").And.Contain("dashboard");
+        error.Should().NotContain("Pass nwcConnectionString", "the agent must not steer a wallet secret into chat");
     }
 
     /// <summary>An API service that passes the key gate and never gets called.</summary>

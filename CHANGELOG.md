@@ -5,6 +5,433 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
 
 ## [Unreleased]
 
+### Changed (breaking for anything that read `apiKey`)
+
+- **The new merchant API key is no longer returned in any tool result.** `create_lightning_enable_account`
+  and `l402_producer(action="sell_url")` save the key on the machine running the MCP server and report
+  where it went. The key is not returned in tool results, and the Python server redacts it from its own
+  log records on these paths (the .NET port writes no log records on these paths). This is transcript
+  hygiene, not a sandbox: an agent that can read files on the server's machine can still open the key
+  file. The `apiKey` field is removed from every result on every path (success, replay,
+  already-claimed, key-not-saved).
+  - **New field `apiKeyStorage`:** `{ written, location, path, active, host, error }`. `location` is
+    `config` (the `lightningEnableApiKey` slot in `~/.lightning-enable/config.json`), `key_file` or
+    `none`; `path` is absolute on the MCP server's machine (`host: "mcp_server"`), or `null` when nothing
+    was written; `written` is true only after the file was written owner-only and read back; `active`
+    says whether the server will use the key after a restart. `sell_url` adds `replacedRotatedKey`.
+    Signup keeps `config { written, path, key }` (`key` is the field name, never the value).
+  - **Where the key goes:** the config slot when it is empty or already holds the same key; otherwise
+    its own owner-only file beside the config, `account-<merchantId>.key` (signup) or
+    `claim-<proxyId>.key` (sell_url). The id is lowercased, every character outside `a-z0-9-` becomes
+    `-`, and it is cut to 64 characters; with no id the name is `account-unknown-<random>.key` or
+    `claim-unknown-<random>.key`. A key file that already holds a different key is never replaced: the
+    new key goes to the same name with a random suffix (`claim-<proxyId>-<random>.key`). A
+    `LIGHTNING_ENABLE_API_KEY` in the environment counts as another account's key. A different key is
+    never overwritten. **Signup used to overwrite the config's key; it no longer does.** When the
+    config slot is free (or holds the same key) but `config.json` cannot be updated (unparseable,
+    read-only, or its lock not acquired in time), the key goes to the key file and the note says the
+    config could not be updated and why, and the signup `message` says the same ("This server keeps
+    using the API key it already has" only when the slot really holds a different key);
+    "Another API key is already configured" is said only when the slot really holds a different key. A rotated `sell_url` key replaces this claim's own earlier key
+    where it was stored, in the config slot or in this claim's own key file, only while that place
+    still holds the old key (recognised by its fingerprint); `replacedRotatedKey` is then true.
+  - **`active`, the same rule in both ports:** true when the server will use the stored key after a
+    restart. With `LIGHTNING_ENABLE_API_KEY` set, only when it equals the stored key (in the config slot
+    or a key file). Without it, only for the config slot while it still holds that key. For a claim
+    stored before fingerprints were recorded, a config-slot key is active unless a different
+    environment key is set.
+  - **Migration:** a script or agent that used `result.apiKey` gets no key from the result any more.
+    `apiKeyStorage.path` and `apiKeyStorage.active` say where the key was saved and whether the server
+    will use it; a person who needs the key itself opens that file on the MCP server's machine, and
+    `apiKeyNote` does not tell the agent to read it. The `sell_url` `verification.token` is unchanged.
+- **Storage preflight before paying (both tools).** Before any invoice is minted or paid, the tools refuse
+  with `storage_not_durable` when `LIGHTNING_ENABLE_CONTAINER=1` or `LIGHTNING_ENABLE_HOSTED=1` is set
+  without `LIGHTNING_ENABLE_PERSISTENT_STORAGE=1`, and with `storage_not_writable` when a probe file
+  cannot be created in the config directory. Both carry `stage: "preflight"`, `paid: false`,
+  `retryable: true` and a `message`. The `sell_url` quote and an already-claimed claim are never
+  refused. **A saved paid state (a paid `sell_url` claim or a paid signup) is never refused for
+  `storage_not_durable`: it finishes. It is refused, and its token is not sent, when the config
+  directory (or the claim or signup state directory) cannot be written:** `storage_not_writable` with
+  `paid: true`, `paidThisCall: false`, `retryable: true` and the retryable recovery block, because
+  the key the server would issue could not be stored. The state stays paid, so calling again with
+  the same arguments once the directory is writable finishes it without paying again (both ports). **The Docker image now sets `LIGHTNING_ENABLE_CONTAINER=1`**:
+  `docker-compose.yml` sets `LIGHTNING_ENABLE_PERSISTENT_STORAGE=1` with its named volume, and a
+  `docker run` needs `-v lightning-enable-config:/home/mcpuser/.lightning-enable -e
+  LIGHTNING_ENABLE_PERSISTENT_STORAGE=1` to create an account.
+- **Key not saved after payment.** `sell_url`: `success: false`, `error: "api_key_not_saved"`,
+  `stage: "key_storage"`, `paid: true`, `accountCreated: true`, `retryable: true`, `keyRecovery`; the claim
+  stays paid, and calling again with the same arguments replays it without paying and stores the rotated
+  key. **That retry works only for a limited time:** until the token deadline the server states with
+  the challenge, so fix the location and call again promptly. When the 402 carries `tokenExpiresAt`,
+  the claim state saves it (new optional field `tokenExpiresAt`, same name in both ports) and
+  `keyRecovery.tokenExpiresAt`, `keyRecovery.retryDeadlineNote` and every retry promise name that time.
+  From a server that does not send it, `keyRecovery.tokenExpiresAt` is `null` (it used to carry the
+  invoice's expiry, which is never the token's deadline) and the wording is "only for a limited time
+  after the challenge (about an hour on current servers)", with no timestamp. Signup (which tries the
+  fallback file first): the same fields with `retryable: false` and
+  `recovery { method: "dashboard", dashboardUrl, instructions }` (sign in with the signup email,
+  Settings, regenerate the key). Do not pay again.
+- **Paid `sell_url` claims: no open-ended retry, and a route once the token is gone.** Every retry
+  block of a paid claim (`api_key_not_saved`, `sell_url_failed` and other retryable phase-2 failures
+  with `paid: true`) carries the same `retryDeadlineNote`
+  (the server's `tokenExpiresAt` when the 402 stated it, else the limited-time wording; it names the
+  time the challenge arrived, which the claim state now records as `challengedAt`, when known). The claim stays `paid` after that refusal:
+  each later call replays once and gets the same answer. A claim in phase `paid` whose replay the server refuses
+  with `invalid_l402_token` no longer answers "a new claim is a new payment": it keeps `paid: true`,
+  `retryable: false` and the server's `error`, says the paid token is no longer accepted so the key
+  cannot be re-issued through this tool, and adds `recovery { method, dashboardUrl?, paymentHash,
+  instructions }`: `dashboard` (sign in with the claim's recovery email, Settings, regenerate the API
+  key) when the claim had `recovery_email`, else `support` (write to support@lightningenable.com with the
+  payment hash). Do not pay again and do not start a new claim for the same URL. An
+  `invalid_l402_token` before payment is unchanged.
+- **Parity details (both ports):** `apiKeyStorage.active` is true when `LIGHTNING_ENABLE_API_KEY`
+  equals the stored key (only a different value makes it false); `config.json.lock` is removed on
+  release only while it still holds this process's own token; a signup answer without a merchant id
+  stores its key in `account-unknown-<random>.key`; the `sell_url` redeemed marker keeps the key's
+  SHA-256 so an already-claimed answer can report `active`; both preflight refusals carry `directory`
+  and `host: "mcp_server"`.
+- **One claim at a time, across processes (`sell_url`).** The whole resume, pay, redeem and store
+  sequence of one claim runs under a lock file beside its state file, `claim/sell-<hash>.json.lock`
+  (same protocol as `config.json.lock`; 10 s to acquire, taken over after 600 s stale). The holder
+  refreshes the lock file every 60 seconds while it works, so a long payment is never taken over; a
+  lock left by a stopped process expires after ten minutes. Two MCP server processes sharing one
+  config directory no longer both replay a paid claim (each replay rotated the key, which could leave a
+  dead key stored). A call that cannot get the lock in time answers `claim_busy` (`stage:
+  "claim_lock"`, `retryable: true`, `paid: "unknown"`, `paidThisCall: false`, `message`; no lock file
+  path) and requests and pays nothing. A lock file that cannot be created at all (a directory in its
+  place included, answered at once: it never expires) answers by the saved
+  claim: an already-claimed claim answers as such, no saved state answers `storage_not_writable`, and
+  anything else answers `claim_lock_failed` (`stage: "claim_lock"`, `retryable: true`, `paidThisCall:
+  false`, `paid` true, false or `"unknown"` from the saved state, and the paid-claim recovery block
+  when paid).
+- **A key the server returned is never discarded (`sell_url`).** The key is written before anything
+  else that can fail after the 200. If the claim state cannot be marked finished afterwards, the result
+  is still a success that reports where the key was stored, with a `stateNote` saying not to call
+  `sell_url` again for that claim unless the stored key is lost (a replay may rotate the key).
+- **One claim-state format for both ports (`sell_url`).** In the claim state file, `keyLocation`,
+  `keyPath` and `keySha256` describe only the last key actually written for the claim, never a plan or
+  a failed write. `pendingKeySha256` is written before each key write and cleared once the write is
+  recorded, so a run that stops between the write and the state save leaves a key the claim still
+  recognises: on a replay, a key matching `keySha256` or `pendingKeySha256` (in the config slot or the
+  claim's own key file) is this claim's own and is replaced by the rotated key, never any other key.
+  The claim's own key file is the one `keyLocation`/`keyPath` record, or, for a key a stopped run was
+  writing, the default `claim-<proxyId>.key` only (a suffixed file holding a pending key is not
+  recognised; the rotated key then gets a new file and nothing is replaced). A state with neither
+  `keySha256` nor `pendingKeySha256` (written by 2.6.1 or earlier, whose `keyLocation` was a plan)
+  authorizes replacing nothing: a rotated key goes to the claim's key file, with a note saying the
+  earlier key could not be recognised. (Before this, such a state let a rotated key overwrite whatever
+  key the config slot held by then, another account's included.) No other key-tracking fields are
+  written, and a save keeps all four. A claim started by one port can be resumed by the other.
+- **A replay without a key after this claim's key was stored (`sell_url`)** is a success that reports
+  the stored key (`written: true`, its location, path and `active`) when the state has `keySha256`,
+  it matches what is on disk and no `pendingKeySha256` is recorded, with a note that it was stored
+  earlier. Otherwise the answer is `api_key_not_returned`.
+- **`api_key_not_returned` (both tools).** `sell_url`: a 200 for a claim sent without an API key that
+  carries no `apiKey`, when no key was stored for the claim before, is no longer a success: `success:
+  false`, `error: "api_key_not_returned"`, `stage: "key_storage"`, `paid: true`, `accountCreated: true`,
+  `retryable: false`, `phase: "paid"`, and `recovery { method, dashboardUrl?, paymentHash, instructions }`
+  (dashboard with the claim's recovery email, else support); no top-level `paymentHash`. The claim stays
+  `paid` with its token. It no longer says the claim was made with an existing account's key, which this
+  tool never sends. Signup: a paid activation answered 2xx without a key is the same error with `paid:
+  true`, `retryable: false`, `phase: "paid"`, `apiKeyStorage` (`written: false`, `location: "none"`), a
+  dashboard `recovery` with the paid invoice's payment hash, and a `warning` not to run the tool
+  again.
+- **Paid phase-2 failures no longer say "Nothing was invoiced".** After payment, a transient failure
+  says the payment was made, not to pay again, and to call again promptly. Recovery text no longer
+  says what the saved claim state holds: it says the saved state lets the tool finish the paid claim,
+  and not to open, edit or share it.
+- **`recoveryWarning`** on the `sell_url` quote and success when the claim has neither
+  `recovery_email` nor `recovery_nostr_pubkey`: the stored file is then the account's only copy of its
+  credential. `recoveryEmailWarning` is unchanged.
+- **Wallet guidance no longer asks a person to paste an NWC connection string in chat.** The preferred
+  route is `setup_wallet(action="connect")`; the manual route is the person setting
+  `NWC_CONNECTION_STRING` in the server's configuration themselves. The `nwc_connection_string`
+  arguments of `setup_wallet` and `configure_receive` still work, described as direct configuration that
+  an agent never asks a person for. `configure_receive` refusals now point at secret-free routes
+  (reuse the server's own NWC wallet, `sell_url` with a Lightning Address, or the dashboard).
+
+- **`create_lightning_enable_account` pays through the standard L402 challenge path (both ports).**
+  The activation invoice goes through the same budget check, auto-approve threshold, out-of-band
+  confirmation (`requiresConfirmation`, then the same arguments plus `confirmation_nonce` /
+  `confirmationNonce`), spend reservation and payment receipts as `pay_l402_challenge`.
+- **`paidThisCall` on every signup answer (both ports).** `true` only when this call's wallet payment
+  succeeded; `"unknown"` when this call asked the wallet and the outcome is not proven; `false`
+  otherwise (nothing paid, or the payment was made by an earlier call). `paid` says whether the fee
+  for this email is paid at all.
+- **`create_lightning_enable_account` keeps a pending-payment record (`signupState`).** A crash or a
+  lost response after the activation invoice was paid used to make the natural re-run pay a second fee
+  and get 409 `merchant_exists`. The signup now keeps one owner-only file per API URL and email,
+  `signup/signup-<hash>.json` beside the config (hash: first 16 hex of SHA-256 over the API base URL,
+  no trailing slash, scheme and host lower-cased, `|`, the trimmed lower-cased email), written through
+  the one credential writer and never returned. Its phase only moves forward: `challenge` (invoice and
+  macaroon saved before any payment; a later call reuses an unexpired invoice), `paying` (written just
+  before the wallet is asked), `paid` (preimage saved before the retry request), `done` (key stored, or
+  the server answered that the account exists; invoice, macaroon and preimage removed). A later call
+  for `paid` retries with the saved token and pays nothing; for `paying` see "Never paid twice" below;
+  for `done` it answers `already_activated` with `apiKeyStorage` for the stored
+  key and sends nothing. The paid retry answers (stage `signup_retry`): 2xx with a key stores it
+  (phase `done`); 2xx without a key is `api_key_not_returned` (phase stays `paid`); a 2xx that is not
+  JSON is `invalid_response` (`retryable: true`); only a 409 whose error code is `merchant_exists`
+  finishes a signup: `success: false`, `paid: true`, `retryable: false`, dashboard recovery, phase
+  `done` (a 409 with any other code is `signup_refused` and the phase stays `paid`); 401 is `invalid_l402_token`
+  (`retryable: false`; recovery `support` with the payment hash on the call that paid, `dashboard` on
+  a resumed paid state, phase stays `paid`); a 429 or 5xx is `signup_incomplete` and a transport
+  failure is `network_error` (`retryable: true`, call again with the same email promptly, phase stays
+  `paid`); a 3xx is `unexpected_redirect` and any other refusal is `signup_refused` (support recovery,
+  the server's own text in `detail`). Every retryable paid answer carries the claim's recovery block
+  `recovery {paymentSpent, paymentHash, stateFile, tokenExpiresAt, retryDeadlineNote, instructions}`;
+  final ones carry `recovery {method, dashboardUrl (dashboard only), paymentHash, instructions}`. The
+  wallet reporting the payment pending or returning no preimage is `payment_unproven` (`paid: true`,
+  `paidThisCall: "unknown"`); a wallet failure after the `paying` phase is written is
+  `payment_state_unknown` with `paidThisCall: "unknown"` (a resumed `paying` state answers it with
+  `paidThisCall: false`). Key storage follows the claim's rules (`pendingKeySha256` before the write,
+  `key*` only for a key actually written). One call per API URL and email at a time, across processes
+  too: `signup/signup-<hash>.json.lock`, the claim lock's protocol and timings; not acquired in 10
+  seconds answers `signup_busy` (`stage: "signup_lock"`, `retryable: true`, `paid: "unknown"`,
+  `paidThisCall: false`); a lock that cannot be created is answered from the saved state (`done`:
+  `already_activated`; none: the preflight refusal or `storage_not_writable`, stage `preflight`;
+  otherwise `signup_lock_failed` with `paid` from the state, `"unknown"` when it cannot be read). An
+  unreadable state answers `signup_state_unreadable` (stage `signup_state`, with `stateFile`). A paid
+  state is finished even in a container without persistent storage (the key is written and named);
+  a directory where nothing can be written still refuses it (`storage_not_writable`, see the storage
+  preflight above), so the token stays redeemable once the storage is fixed. A signup whose first
+  request never reached the server (`network_error`, stage `signup_request`) says that nothing was
+  requested or paid, and gives no advice about a wallet payment that might still settle. Starting over on purpose means a person removes the state file; the tool never
+  suggests it for a paid signup. Retry promises in signup results follow the same rule as
+  `sell_url`: when the signup 402 carries `tokenExpiresAt`, the state saves it (optional field
+  `tokenExpiresAt`, stored as `yyyy-MM-ddTHH:mm:ssZ`; every ISO 8601 UTC form is read) and
+  `retryDeadlineNote` names that time; from a server that does not send it, the wording is "only for
+  a limited time after the challenge (about an hour on current servers)", with no timestamp. The
+  invoice's `expiresAt` is never given as the deadline. Both ports answer every signup scenario in
+  the shared reference set with the same error code, stage, member names and value types (`signupState.resultParity`); every answer
+  carries `paidThisCall`. Python: the server passes the wallet's operation ledger to the tool.
+- **Signup result codes callers will see change (from 2.6.1).** In both ports the `error` member of a
+  failed signup used to carry free text (.NET put free text in `error` on every signup failure, with
+  `statusCode`); it is now a stable name with the text in `message`, the same in both ports. The
+  member renames after payment below name the Python port's 2.6.1 members. Before payment, the `error`
+  member used to carry free text; it is now a stable name, with the text in `message`, plus `stage`,
+  `statusCode`, `paid: false`, `paidThisCall: false` and `activation {paid: false, amountSats: 0}`:
+  no answer to the first request is `network_error` (stage `signup_request`), an HTTP error is
+  `signup_rejected` (stage `signup_request`), a 2xx without a key is `signup_no_key` (stage
+  `signup_request`), and a wallet or budget refusal before paying is `payment_refused` (stage
+  `payment`). After payment: a redirect is `unexpected_redirect` (was free text), a non-JSON 2xx is
+  `invalid_response` (was free text), another refusal is `signup_refused` (was the server's code or
+  `http_<status>`), the paid-answer stage is `signup_retry` (was `signup`), the HTTP status member is
+  `httpStatus` (was `status`), and `retryDeadlineNote` moved from the top level into `recovery`.
+  `api_key_not_saved` no longer repeats `planTier`, `subscriptionStatus`, `trialEndsAt` and
+  `dashboardUrl` (its `recovery` gained `paymentHash`); the successful `already_activated` no longer
+  carries `retryable` (the failing one, with no stored key, carries `retryable: false`).
+- **Timestamps are not secrets (both ports, both tools).** A server member whose name matches the sensitive
+  pattern but whose value is an ISO 8601 timestamp (`tokenExpiresAt`) is neither registered for
+  literal redaction nor dropped from a copied body, so a deadline printed later in the same call is
+  no longer turned into the redaction marker. Any other string under such a name is still registered.
+- **Server error text gets a glued-key pass (both ports, these two tools only).** Every string that
+  `create_lightning_enable_account` or `sell_url` copies from a server ERROR body into a result
+  (`detail`, `message`, every member of a copied problem object whatever its name, and the
+  server's own `error` code when `sell_url` copies it; a known code is unchanged) is also
+  scrubbed for the key shape (43 base64 characters and `=`) with no boundary on either side, and for
+  the credential prefixes (`Bearer`, `sk_live_`, `sk_test_`, `shpat_`, `le_live_`, `le_test_`), so
+  both ports print the same value. The whole body is scrubbed first and only then cut to length. Success
+  bodies, other tools' error text, the verification block, file paths, ids and hashes do not get
+  this pass.
+- **No new invoice for a signup or claim whose payment may be in flight (both ports).** A signup or
+  claim in phase `paying` is never deleted, replaced, treated as expired or stepped back, and no new
+  invoice is requested for it. In order, a later call: (1) asks the wallet about the payment hash
+  when the wallet can answer (LND only, in both ports, through its payment-tracking route with the
+  hash as padded base64url, connecting included in a 10-second bound): a settled payment whose
+  preimage hashes to the payment hash moves the state to `paid`; a failed payment, one the node
+  never sent, or a wallet that cannot answer (Strike, OpenNode, NWC, an LND node without the route)
+  falls back to (2); anything else is `payment_state_unknown`; (2) re-reads the operation ledger
+  from disk (the file first; this process's own record only when the file has none) and submits THE SAME saved invoice again only when that read
+  succeeds, finds no record of it, and the invoice has not expired. A missing ledger file, or a torn
+  last line (no newline after it: the `submitted` line is written before the wallet is called, so a
+  torn line means the wallet was never asked), is no record; a complete line that names this
+  payment but cannot be read as a record, or any other read failure (another process holding the
+  file without sharing, permissions), is `payment_state_unknown`; a complete unreadable line naming
+  another payment is skipped; (3) only when
+  it is about to pay or to redeem, checks storage (a settled payment about to be redeemed needs a
+  writable directory, not persistent storage). A call that will neither pay nor redeem never
+  answers a storage refusal. Python: with no wallet configured, a `paying` state answers
+  `payment_state_unknown`, not "no wallet" (.NET answers "no wallet" when the ledger would allow
+  paying the saved invoice). A resumed `paying` state refused by the budget before the
+  wallet is asked answers `payment_refused` (`paid: false`, `retryable: true`; the next call pays
+  the same saved invoice). A client that cannot be told to pay the saved invoice never pays for a
+  `paying` state. `payment_state_unknown` and `payment_unproven` are final answers
+  (`retryable: false`) whose recovery is `{method: "support", paymentHash, instructions}`: check the
+  wallet's payment history for the hash and contact support; calling again requests no new invoice,
+  and finishes only if the payment can be confirmed. They carry no retry block or
+  `retryDeadlineNote` (with no preimage saved, a retry cannot redeem). The limit: deleting the
+  operation ledger file removes this protection, and a `paying` state would then submit its same
+  saved invoice once more. A settled invoice cannot be paid twice (the receiving node refuses it),
+  so this cannot cost a second fee.
+- **The operation ledger fails closed (both ports).** Reading: before an invoice or on-chain send
+  is handed to the wallet, the ledger is read from disk (another server process may have paid it),
+  and a ledger that cannot be read (by the rule above) stops the payment: the wallet is not asked.
+  Writing: the `submitted` record is appended and flushed to disk before the wallet is asked; when
+  that append fails the wallet is not called. In `create_lightning_enable_account` and `sell_url`,
+  a refusal before the wallet on a call that moved the signup or claim from `challenge` to
+  `paying` (a failed append, an unreadable ledger, the budget) puts it back to `challenge` and
+  answers `payment_refused` (`paid: false`, `paidThisCall: false`, `retryable: true`, and
+  `ledgerFile` for a ledger failure; the claim's `payment_refused` is retryable like the
+  signup's), with a hint that the saved invoice is reused while it is valid and replaced after
+  it expires (the wallet never saw it); the ledger is not consulted for that answer. A call that resumed a `paying` state
+  keeps it `paying`: a failed append or a budget refusal is `payment_refused`, and an unreadable
+  ledger is `payment_state_unknown`. `pay_invoice`, `pay_l402_challenge` and `send_onchain` answer an error
+  with `errorCode: "LEDGER_WRITE_FAILED"` or `"LEDGER_UNREADABLE"` (Python also sends `reason`,
+  `paidThisCall: false`, `retryable: true` and `ledgerFile`) and release the budget reservation;
+  tools that pay through the L402 client (`access_l402_resource`, the renewal) answer their unpaid
+  failure with a message saying nothing was paid. Appends are atomic across processes of either
+  port: each line is one write at the end of the file by the system (Windows: a handle with append
+  access only; POSIX: `O_APPEND`), flushed to disk. Rotation is serialized across processes by
+  `operations.jsonl.lock` (waited for up to 2 seconds; a busy lock skips rotation this time and the append goes ahead; the
+  size is checked again under the lock), moves the file over the previous generation in one step
+  and never deletes it first; a failed rotation keeps both generations. Readers read the live file
+  first, then `.1`, and read again when a rotation moved the live file during the read (at most 5
+  reads; still changing is unreadable); a reader does not block a rotation. A complete line
+  naming the payment whose state is unknown, empty or not a string is unreadable, never "no
+  record".
+- **Stale-lock takeover guard (both ports).** A lock file (`config.json.lock`, the signup and
+  claim locks, `operations.jsonl.lock`) judged stale is taken over only by the process that
+  creates `{lock}.takeover` exclusively. Under that guard it judges again (still stale by its
+  modification time, still the exact bytes it read), then renames the lock away, compares the
+  renamed bytes and deletes it. Before, a delayed taker could rename a fresh lock another taker
+  had just created, and a third waiter could get in, so two holders were inside. The guard is
+  released only while it holds the taker's own bytes; a guard older than 10 seconds is removed
+  the same way (renamed, compared, put back if it changed), and that attempt does not take the
+  lock.
+- **`payment_state_unknown` at the payment step says why, in fixed words (both ports, both
+  tools).** Its `detail` is one fixed sentence per cause, never text from the wallet, the server or
+  an exception: the wallet lookup was unclear; this call's payment had no clear outcome; the ledger
+  records the saved invoice as submitted; the ledger could not be read; no ledger is available; the
+  saved invoice has expired; or the call stopped unexpectedly at the payment step. The claim's
+  answer now carries `paidThisCall` like the signup's: `"unknown"` only on the call that handed the
+  invoice to the wallet, `false` on every other call (Python: `"unknown"` after an unexpected stop
+  in the signup, where it cannot tell). A paid claim refused with `invalid_l402_token` carries
+  `redeemAttempts` like the other phase-2 answers.
+- **`retryable` means a same-argument call can make progress (both tools).** It is true exactly when
+  calling again with the same arguments can move the signup or claim forward, and the recovery block
+  always matches it: the retry block (`paymentSpent`, `stateFile`, `retryDeadlineNote`, ...) with
+  `retryable: true`, the final block `{method, paymentHash, instructions}` (plus `dashboardUrl` for the
+  dashboard method only) with `retryable: false`. `sell_url_failed` after the preimage was saved is now
+  retryable; a paid `invalid_lightning_address` or `invalid_target_url` (which a retry re-checks) is
+  retryable; `merchant_exists` after payment carries the final support block.
+- **The signup finishes from what is on disk (both ports).** A paid state whose recorded key
+  (`keySha256`, or the `pendingKeySha256` of a write that may have finished) is found in the config
+  slot or the recorded key file is finished locally before any request: the state becomes `done` and
+  the answer is `already_activated` with that storage. A 409 `merchant_exists` with such a key on disk
+  answers the same. `already_activated` reports a stored key only when it is at the recorded path now.
+  A 2xx with a key that could not be stored still finishes the signup (`done`). A `done` state never
+  keeps `pendingKeySha256`.
+- **Proof of payment that could not be saved (both ports).** The retry is still sent with the token
+  held in memory. If the answer would have asked for a retry, it becomes `payment_state_unknown`
+  (final, support recovery) with a `stateNote`: a later call cannot resume from the file and pays
+  nothing.
+- **The signup state file name is ASCII-normalized (both ports).** Only space, tab, CR and LF are
+  trimmed and only A-Z is lowercased in the email and the API URL (trailing `/` removed, scheme and
+  host lowercased, path kept); `LIGHTNING_ENABLE_API_URL` is trimmed before the placeholder check. A
+  name with non-ASCII case or whitespace may hash differently than before.
+- **An expired token deadline is worded as expired.** A `tokenExpiresAt` already in the past is
+  given as "expired at X", never "until X", in `retryDeadlineNote` and the retry sentences. With no
+  stated deadline, the note says "about an hour on current servers, set by the server", and the
+  claim note puts the challenge time (whole seconds with `Z`) inside that same parenthesis.
+- **Smaller fixes.** The saved macaroon and preimage are redacted as literals as soon as a state is
+  loaded or saved (a server echoing them is redacted). A lock heartbeat that fails once is retried on
+  the next beat. A timestamp is exempt from secret registration only when it has exactly the
+  `YYYY-MM-DDTHH:MM:SS[.fraction](Z|±hh:mm)` shape with ASCII digits. Python: a signup state path
+  whose parent is a file is treated as no state on POSIX too. Python: the LND wallet can report on
+  an outgoing payment by its hash (used only by the `paying` rule above, in both tools).
+- **Wire details.** .NET: a signup's `merchantId` is the server's number, no longer a string. Python:
+  a successful signup's `activation.amountSats` is always a number (`0` where it used to be
+  `null`).
+- **A config file that becomes unreadable after startup no longer loosens anything (both ports).**
+  Reloading the configuration (after a wallet is saved) used to fall back to the defaults when
+  `config.json` had become unparseable, not an object, or missing, dropping the spending limits loaded
+  at startup. A reload now keeps the configuration loaded last (its spending limits, session limits
+  and confirmation settings) and logs one warning that names the file, never its contents.
+- **State and config objects no longer print secrets (both ports).** .NET: records holding a
+  secret no longer print it in their text form (`ToString()`). Python: the `repr()` and `str()` of
+  the signup and claim state, the wallet and confirmation settings, the LND, NWC, Strike and
+  OpenNode configs, the L402/MPP challenge and token objects and the x402 offer leave out the
+  macaroon, preimage, invoice, API key, NWC secret and webhook secret.
+- **Python: small parity fixes.** The signup email is trimmed of ASCII whitespace only before it is
+  validated and hashed (a trailing no-break space is an invalid email, as in .NET). A key file is
+  read with a leading byte order mark removed before its fingerprint is taken.
+- **Python 3.10: timestamps read the same as on newer Pythons.** Before 3.11,
+  `datetime.fromisoformat` takes only 3 or 6 fractional digits and no `Z`, so on 3.10 a
+  timestamp with another fractional length (the server and the .NET port can write 1 to 7) was
+  unreadable. A signup or claim then showed no `tokenExpiresAt` (and no "expired at" wording),
+  a saved claim invoice of unreadable age was treated as expired and not paid, and an MPP
+  challenge was treated as expired and refused. Every timestamp on these paths (the signup and
+  claim state, the token deadline, the invoice and MPP challenge expiry, the renewal's saved
+  credential) is now parsed by one strict pattern (`YYYY-MM-DDTHH:MM:SS`, any fractional length,
+  `Z` or an offset), the same on every supported Python. An MPP `expires` outside that pattern is
+  treated as expired (never paid) on every version; an MPP `expires` with no offset is read as UTC.
+- **An unconfirmed payment refused for storage no longer promises a free retry (both ports).** When
+  a signup or claim whose payment may have been made (no proof of payment saved) is refused by the
+  storage check, the answer is the ordinary `storage_not_writable` / `storage_not_durable` refusal
+  with `paid: "unknown"`, `paidThisCall: false`, `retryable: true` and no recovery block. Its message
+  says the next call asks the wallet (when the wallet can answer) or the operation ledger about the
+  payment, never pays it a second time, and finishes only if the payment can be confirmed.
+
+### Security
+
+- **.NET package: System.Text.Json pinned to 10.0.16 on net8.0 and net9.0** for GHSA-jhxf-6qff-p2jg
+  and GHSA-mr7c-36pq-2g89. The Python package is not affected.
+
+### Fixed
+
+- **`sell_url` never finalizes a paid claim before its API key is saved.** When the key could not be
+  written, the claim used to be marked redeemed anyway, dropping its token, so the result was the key's
+  only copy and the claim could not be replayed. The claim now stays `paid` and a retry replays it.
+- **One writer for credential files.** The config, the NWC connection, key files and claim state are
+  written through one helper: a temp file restricted to the owner while still empty, fsync, atomic
+  rename, read-back check. Writes to `config.json` take one cross-process lock (`config.json.lock`,
+  10 s to acquire, taken over after 30 s stale). A stale lock is taken over by an atomic rename, so
+  only one waiter takes it; every wait checks its deadline and sleeps a short, jittered interval; a
+  lock file that cannot be created ends in an error naming the directory instead of waiting forever
+  (Python spun forever on Windows). Python: the temporary file is created and restricted before
+  `config.json.lock` is taken, so the lock is held only for the read, write and rename (a writer that
+  wrote again at once kept other waiters out for seconds), and lock waits and permission changes run
+  off the event loop; a call cancelled while a received key is being stored waits for the store and
+  the state save to finish before it releases the claim lock. Python: the directories these files go in are created owner-only
+  (0700 on POSIX; on Windows a grant to the current user's SID, which file grants now use too instead
+  of the `USERNAME` text), and the storage preflight reads its probe file back before trusting the
+  directory.
+- **`config.json` with a UTF-8 byte-order mark** is read (it was refused or ignored), and is never
+  written with one.
+- **An unparseable or non-object `config.json` is never replaced.** Saving an NWC connection used to
+  overwrite a config that was not a JSON object; it now refuses and says why.
+- **No credential in results or logs:** real merchant keys are base64 of 32 bytes with no prefix, which
+  the old `le_live_` pattern never matched. On every result built after a payment may have been made,
+  both tools now register every string found under a sensitive member name (`apiKey`, `*secret*`,
+  `*token*`, `macaroon`, `preimage`, `password`, `credential`) for redaction (values of 12 characters or
+  more), drop those members from anything copied from a server error body, scrub every server-derived
+  string of anything shaped like a merchant key, and redact before truncating. The scope is the same
+  in both ports and has exactly three parts: the issued key and every registered value are removed
+  wherever they appear, raw, JSON-escaped (`\u002B`, `\u002F`, `\/`, `\u003D`) or URL-encoded; a
+  value with the shape of a merchant key (43 base64 characters and `=`) is removed on the decoded
+  text and in its JSON-escaped or URL-encoded form with its padding; sensitive members are dropped
+  from copied server error bodies. The shape is matched after any character that is not a base64
+  character (after `\` and `%` too, as in a Windows path), and after a JSON escape such as `\u0022`
+  in raw text. A registered value is also matched with `\uXXXX` escapes in either hex case for any
+  character (ASP.NET writes `\u003C`, `\u0026`, `\u00E9`), and the issued key is also matched
+  without its `=` padding. Known limit: a key-shaped value that is not the issued key and is not under
+  a sensitive member name is recognised only in those padded forms (not without its `=`), and glued
+  to other base64 characters only in server error text (see the glued-key pass). The reverse also holds: any value with exactly a key's shape (43 base64
+  characters and `=`), such as a base64 SHA-256 digest, is redacted; no field these tools return on a
+  normal path carries one. The verification block gets literal redaction only (the issued key is
+  removed from it wherever it appears; the shape pattern is never applied to it). A failed request after payment (the signup's paid retry
+  included) keeps its whole response body for this step: the body is parsed and the patterns run on
+  the decoded text, and only then is the text cut. Ownership-verification tokens, file paths, proxy
+  ids, URLs, payment hashes and invoices are never redacted, and nothing written to a file is passed
+  through redaction: the `sell_url` verification token is shown once and stored exactly as issued.
+  Python log records are rewritten only when their text carries one of these values.
+  `configure_receive` and `setup_wallet` scrub the wallet secret (any letter case, and any `secret=`
+  value) before truncating, and `configure_receive` no longer logs the exception's traceback.
+  Also: the signup error path no longer echoes `server`, the logged
+  exception is scrubbed, every literal key value is redacted from results and log records on these
+  paths, and `setup_wallet` no longer repeats a wallet probe error that quotes the connection string.
+
 ## [2.6.1] - 2026-12-17
 
 ### Fixed

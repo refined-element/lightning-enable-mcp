@@ -5,3 +5,5 @@ f33a18634f667278fd69d06e7b675dc62c1d675f:dotnet/tests/LightningEnable.Mcp.Tests/
 # ProducerSellUrlTests.cs / test_producer_sell_url.py: the sell_url fake API-key fixture as first committed. Not a credential.
 a8a4c5fc99085fc4f80b66e9fa4194c771fe9003:dotnet/tests/LightningEnable.Mcp.Tests/Tools/ProducerSellUrlTests.cs:generic-api-key:27
 a8a4c5fc99085fc4f80b66e9fa4194c771fe9003:python/lightning-enable-mcp/tests/test_producer_sell_url.py:generic-api-key:35
+# test_credential_boundary_round4.py: a synthetic NWC fixture (a repeated hex pattern, relay.example.com) as first committed; renamed since. Not a credential.
+9948cdd2b0c21a6af9ad97df60d25829efe52a61:python/lightning-enable-mcp/tests/test_credential_boundary_round4.py:generic-api-key:887

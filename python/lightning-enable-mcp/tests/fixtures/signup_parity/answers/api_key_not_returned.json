@@ -1,0 +1,32 @@
+{
+  "success": false,
+  "error": "api_key_not_returned",
+  "stage": "key_storage",
+  "paid": true,
+  "paidThisCall": true,
+  "accountCreated": true,
+  "retryable": false,
+  "phase": "paid",
+  "recovery": {
+    "method": "dashboard",
+    "dashboardUrl": "https://api.lightningenable.com/dashboard",
+    "paymentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "instructions": "Sign in at https://api.lightningenable.com/dashboard with agent@example.test (a sign-in link is emailed to that address), open Settings, and regenerate the API key. A person then sets the new key as LIGHTNING_ENABLE_API_KEY in the MCP server\u0027s environment (or lightningEnableApiKey in its config file) and restarts the server. The activation is already paid and the account exists: do not pay again, and do not call create_lightning_enable_account again for this email."
+  },
+  "receipt_written": false,
+  "email": "agent@example.test",
+  "activation": {
+    "paid": true,
+    "amountSats": 100
+  },
+  "apiKeyStorage": {
+    "written": false,
+    "location": "none",
+    "path": null,
+    "active": false,
+    "host": "mcp_server",
+    "error": "The server\u0027s answer carried no API key, so none was stored."
+  },
+  "message": "Paid, and the server reports the Lightning Enable account as created, but its answer carried no API key, so none could be stored. Recover the key from the dashboard as described in recovery.instructions. The activation is already paid and the account exists: do not pay again, and do not call create_lightning_enable_account again for this email.",
+  "warning": "Do NOT re-run this tool for this email: the activation fee was already paid."
+}

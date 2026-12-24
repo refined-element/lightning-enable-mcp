@@ -201,8 +201,8 @@ L402_PRODUCER_TOOL = Tool(
             "nwc_connection_string": {
                 "type": "string",
                 "description": (
-                    "configure_receive: nostr+walletconnect:// string; omit to reuse "
-                    "this server's own NWC wallet"
+                    "configure_receive: omit to reuse this server's own NWC wallet. "
+                    "Direct configuration only; never ask a person for it in chat"
                 ),
             },
             "name": {"type": "string", "description": "create_proxy/sell_url: service name"},

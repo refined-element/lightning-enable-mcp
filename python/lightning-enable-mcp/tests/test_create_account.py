@@ -3,7 +3,7 @@ Tests for create_lightning_enable_account tool (self-bootstrapping signup / MONE
 
 Covers email validation, missing-wallet, budget-deny, out-of-band confirmation
 (code never leaks), the paid signup path (POSTs the email, records spend, parses
-the returned apiKey), and the config-merge that unlocks the API-key-gated tools
+the returned apiKey and stores it, never returning it), and the config-merge that unlocks the API-key-gated tools
 without clobbering existing keys.
 """
 
@@ -25,7 +25,7 @@ TEST_EMAIL = "agent@example.com"
 # What the /api/signup/l402 endpoint returns after the L402 payment settles.
 _ACCOUNT_PAYLOAD = json.dumps({
     "status": "active",
-    "merchantId": "merch_123",
+    "merchantId": 123,  # a JSON number, as the server sends it
     "apiKey": "le_live_abc123",
     "email": TEST_EMAIL,
     "planTier": "individual",
@@ -60,6 +60,17 @@ def _budget_with(level, **kwargs):
     return budget
 
 
+@pytest.fixture(autouse=True)
+def _no_ambient_storage_settings(monkeypatch):
+    """A key in the environment counts as another account's key, and container/hosted
+    flags refuse signup before paying: neither may leak in from the machine running tests."""
+    for name in (
+        "LIGHTNING_ENABLE_API_KEY", "LIGHTNING_ENABLE_CONTAINER", "LIGHTNING_ENABLE_HOSTED",
+        "LIGHTNING_ENABLE_PERSISTENT_STORAGE", "NWC_CONNECTION_STRING",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
 def _paid_client(paid_sats: int = 100, body: str = _ACCOUNT_PAYLOAD):
     client = AsyncMock()
     client.fetch = AsyncMock(return_value=(body, paid_sats, None))
@@ -84,8 +95,12 @@ class TestCreateAccountValidation:
         client.fetch.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_missing_wallet_returns_error(self):
-        result = json.loads(await create_lightning_enable_account(email=TEST_EMAIL, l402_client=None))
+    async def test_missing_wallet_returns_error(self, tmp_path):
+        # The config path is always given: with none, the tool falls back to the real
+        # ~/.lightning-enable (testIsolation).
+        result = json.loads(await create_lightning_enable_account(
+            email=TEST_EMAIL, l402_client=None, config_path=str(tmp_path / "config.json")
+        ))
         assert result["success"] is False
         assert "No wallet configured" in result["error"]
 
@@ -136,7 +151,8 @@ class TestCreateAccountBudget:
         assert args[2] == "create_lightning_enable_account"
         assert args[3].endswith("/api/signup/l402")
         assert result["success"] is True
-        assert result["apiKey"] == "le_live_abc123"
+        assert "apiKey" not in result
+        assert result["apiKeyStorage"]["written"] is True
         client.fetch.assert_awaited_once()
         # PASSIVE: the client (l402_client.fetch) records spend + cooldown exactly
         # once inside the payment leg; the tool must NOT record again (the old
@@ -169,8 +185,11 @@ class TestCreateAccountSignupFlow:
             config_path=str(tmp_path / "config.json"),
         ))
         assert result["success"] is True
-        assert result["apiKey"] == "le_live_abc123"
-        assert result["merchantId"] == "merch_123"
+        # The key is stored, never returned (credential boundary).
+        assert "apiKey" not in result
+        assert "le_live_abc123" not in json.dumps(result)
+        assert result["apiKeyStorage"]["location"] == "config"
+        assert result["merchantId"] == 123
         assert result["planTier"] == "individual"
         assert result["subscriptionStatus"] == "trialing"
         assert result["activation"]["paid"] is True
@@ -214,7 +233,9 @@ class TestCreateAccountSignupFlow:
             config_path=str(tmp_path / "config.json"),
         ))
         assert result["success"] is False
-        assert "no apiKey" in result["error"]
+        # Paid and answered 2xx without a key: ``keyNotReturned`` in the shared contract.
+        assert result["error"] == "api_key_not_returned"
+        assert result["paid"] is True and result["retryable"] is False
 
     @pytest.mark.asyncio
     async def test_non_json_response_is_an_error(self, tmp_path):
@@ -224,7 +245,9 @@ class TestCreateAccountSignupFlow:
             config_path=str(tmp_path / "config.json"),
         ))
         assert result["success"] is False
-        assert "not valid JSON" in result["error"]
+        # Stable name since 5b; the text is in ``message`` (``signupState.resultParity``).
+        assert result["error"] == "invalid_response" and result["paid"] is True
+        assert "not valid JSON" in result["message"]
 
     @pytest.mark.asyncio
     async def test_fetch_exception_is_handled(self, tmp_path):
@@ -235,7 +258,9 @@ class TestCreateAccountSignupFlow:
             config_path=str(tmp_path / "config.json"),
         ))
         assert result["success"] is False
-        assert "wallet down" in result["error"]
+        assert result["error"] == "signup_rejected" and result["paid"] is False
+        assert result["statusCode"] == 0
+        assert "wallet down" in result["message"]
 
 
 class TestCreateAccountPaidButRetryFailed:
@@ -283,7 +308,9 @@ class TestCreateAccountPaidButRetryFailed:
         ))
 
         assert result["success"] is False
-        assert "activation" not in result  # nothing settled
+        # Nothing settled (the .NET port's unpaid shape, ``signupState.resultParity``).
+        assert result["paid"] is False
+        assert result["activation"] == {"paid": False, "amountSats": 0}
         budget.record_spend.assert_not_called()
 
     @pytest.mark.asyncio
@@ -414,10 +441,12 @@ class TestConfigClobberProtection:
         result = json.loads(await create_lightning_enable_account(
             email=TEST_EMAIL, l402_client=client, config_path=str(path),
         ))
-        # Signup still succeeds and the key is still returned to the caller...
+        # Signup still succeeds: the key goes to its own file, never into the result...
         assert result["success"] is True
-        assert result["apiKey"] == "le_live_abc123"
-        # ...but the malformed file was NOT overwritten.
+        assert "apiKey" not in result
+        assert result["apiKeyStorage"]["location"] == "key_file"
+        assert (tmp_path / "account-123.key").read_text(encoding="utf-8").strip() == "le_live_abc123"
+        # ...and the malformed file was NOT overwritten.
         assert result["config"]["written"] is False
         assert "error" in result["config"]
         assert path.read_text(encoding="utf-8") == original
@@ -434,7 +463,8 @@ class TestMergeApiKeyHelper:
     def test_overwrites_only_the_api_key(self, tmp_path):
         path = tmp_path / "config.json"
         path.write_text(json.dumps({"lightningEnableApiKey": "old", "currency": "USD"}), encoding="utf-8")
-        _merge_api_key_into_config("new_key", str(path))
+        # Replacing a different key needs an explicit may_replace (the default denies).
+        _merge_api_key_into_config("new_key", str(path), may_replace=lambda current: True)
         saved = json.loads(path.read_text(encoding="utf-8"))
         assert saved["lightningEnableApiKey"] == "new_key"
         assert saved["currency"] == "USD"

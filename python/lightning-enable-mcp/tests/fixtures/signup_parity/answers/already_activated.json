@@ -1,0 +1,19 @@
+{
+  "success": true,
+  "stage": "already_activated",
+  "alreadyActivated": true,
+  "paid": true,
+  "paidThisCall": false,
+  "email": "agent@example.test",
+  "paymentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "completedAt": "2026-12-22T04:30:00.0000000Z",
+  "apiKeyStorage": {
+    "written": true,
+    "location": "config",
+    "path": "C:\\fixture-dir\\config.json",
+    "active": true,
+    "host": "mcp_server",
+    "error": null
+  },
+  "message": "The signup for this email was already completed at 2026-12-22T04:30:00.0000000Z. Nothing was paid again. The API key was stored in C:\\fixture-dir\\config.json on the machine running the MCP server; it is not shown in this conversation."
+}

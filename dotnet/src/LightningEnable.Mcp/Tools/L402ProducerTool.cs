@@ -100,7 +100,7 @@ public static class L402ProducerTool
         [Description("create: invoice text; create_proxy/sell_url: what the API does")] string? description = null,
         [Description("verify: base64 macaroon")] string? macaroon = null,
         [Description("verify: hex preimage")] string? preimage = null,
-        [Description("configure_receive: nostr+walletconnect:// string; omit to reuse this server's own NWC wallet")]
+        [Description("configure_receive: omit to reuse this server's NWC wallet; for direct configuration, never ask in chat")]
         string? nwcConnectionString = null,
         [Description("create_proxy/sell_url: service name")] string? name = null,
         [Description("create_proxy: https:// base URL to monetize")] string? targetBaseUrl = null,

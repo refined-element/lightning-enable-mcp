@@ -870,8 +870,101 @@ public class WalletConnectTests
         var options = r.GetProperty("options").EnumerateArray().ToList();
         options[0].GetProperty("how").GetString().Should().Contain("action=\"connect\"");
         options[1].GetProperty("wallet").GetString().Should().Contain("fallback");
-        options[1].GetProperty("then").GetString().Should().Contain("passes through this chat");
         r.GetProperty("nextStep").GetString().Should().Contain("action=\"connect\"");
+    }
+
+    [Fact]
+    public async Task Tool_Report_ManualRoute_IsThePersonSettingTheVariable_NeverPastingIntoChat()
+    {
+        var rig = NewRig();
+        var r = JsonDocument.Parse(await SetupWalletTool.SetupWallet(
+            onboarding: rig.Onboarding, walletConnect: rig.Service)).RootElement;
+
+        var manual = r.GetProperty("options").EnumerateArray().ToList()[1];
+        var text = manual.GetProperty("how").GetString() + " " + manual.GetProperty("then").GetString();
+        text.Should().Contain("NWC_CONNECTION_STRING");
+        text.Should().NotContain("setup_wallet with nwcConnectionString", "the agent must not steer a secret into chat");
+        text.ToLowerInvariant().Should().Contain("not paste").And.Contain("chat");
+        text.ToLowerInvariant().Should().Contain("restart");
+    }
+
+    [Fact]
+    public async Task Tool_ConnectUnavailable_PointsAtTheVariable_NotAtPastingTheString()
+    {
+        var rig = NewRig();
+        var r = JsonDocument.Parse(await SetupWalletTool.SetupWallet(
+            action: "connect", onboarding: rig.Onboarding, walletConnect: null)).RootElement;
+
+        var hint = r.GetProperty("hint").GetString()!;
+        hint.Should().NotContain("Pass nwcConnectionString instead");
+        hint.Should().Contain("NWC_CONNECTION_STRING");
+    }
+
+    [Fact]
+    public async Task Tool_CombinedArguments_HintNeverSuggestsPastingTheString()
+    {
+        var rig = NewRig();
+        var r = JsonDocument.Parse(await SetupWalletTool.SetupWallet(
+            action: "connect", nwcConnectionString: "nostr+walletconnect://test-input",
+            onboarding: rig.Onboarding, walletConnect: rig.Service)).RootElement;
+
+        r.GetProperty("hint").GetString().Should().NotContain("pass only nwcConnectionString");
+    }
+
+    [Fact]
+    public async Task Tool_ProbeAndSaveErrors_NeverEchoTheConnectionStringOrItsSecret()
+    {
+        var secret = "ab" + new string('7', 62);
+        var connection = "nostr+walletconnect://" + new string('c', 64) + "?relay=wss%3A%2F%2Frelay.example.com&secret=" + secret;
+
+        var rig = NewRig();
+        rig.Onboarding.Probes.Enqueue(NwcProbeResult.Failed("relay refused " + connection + " (secret " + secret + ")"));
+        var probe = await SetupWalletTool.SetupWallet(
+            nwcConnectionString: connection, onboarding: rig.Onboarding, walletConnect: rig.Service);
+        probe.Should().NotContain(connection).And.NotContain(secret);
+
+        var throwing = new ThrowingSaveOnboarding("could not write " + connection + " secret=" + secret);
+        var save = await SetupWalletTool.SetupWallet(
+            nwcConnectionString: connection, onboarding: throwing, walletConnect: null);
+        JsonDocument.Parse(save).RootElement.GetProperty("saved").GetBoolean().Should().BeFalse();
+        save.Should().NotContain(connection).And.NotContain(secret);
+    }
+
+    [Fact]
+    public async Task B8_Tool_ProbeError_EchoingTheSecretInAnotherCase_IsScrubbed()
+    {
+        var secret = "ab" + new string('e', 62);
+        var connection = "nostr+walletconnect://" + new string('c', 64) + "?relay=wss%3A%2F%2Frelay.example.com&secret=" + secret;
+
+        var rig = NewRig();
+        rig.Onboarding.Probes.Enqueue(NwcProbeResult.Failed("relay refused key " + secret.ToUpperInvariant()));
+        var probe = await SetupWalletTool.SetupWallet(
+            nwcConnectionString: connection, onboarding: rig.Onboarding, walletConnect: rig.Service);
+
+        probe.Should().NotContainEquivalentOf(secret);
+    }
+
+    private sealed class ThrowingSaveOnboarding(string message) : IWalletOnboardingService
+    {
+        public WalletSetupState Describe() => new(false, null, null, false, Array.Empty<string>(), "/tmp/config.json");
+        public string? ResolveOwnNwcConnectionString() => null;
+        public Task<NwcProbeResult> ProbeNwcAsync(string connectionString, CancellationToken ct = default) =>
+            Task.FromResult(new NwcProbeResult(true, null, new[] { "pay_invoice" }, 1, "test hub"));
+        public void SaveNwcConnectionString(string connectionString) => throw new IOException(message);
+    }
+
+    [Fact]
+    public async Task AdvertisedConnectionStringArguments_SayDirectConfigurationOnly_AndNeverAskInChat()
+    {
+        await using var host = await McpToolHost.StartAsync(ToolProfile.Standard);
+        var tools = await host.AdvertisedToolsAsync();
+        foreach (var name in new[] { "setup_wallet", "l402_producer" })
+        {
+            var description = tools.Single(t => t.Name == name).JsonSchema
+                .GetProperty("properties").GetProperty("nwcConnectionString").GetProperty("description").GetString()!;
+            description.Should().Contain("direct configuration", name);
+            description.Should().Contain("never ask", name);
+        }
     }
 
     [Fact]
@@ -898,6 +991,7 @@ public class WalletConnectTests
 /// <c>Program</c> makes) over a real config file, save a connection string through the real
 /// onboarding service, and resolve the wallet again the way the next tool call does.
 /// </summary>
+[Collection(ProcessEnvironmentCollection.Name)] // reads NWC_CONNECTION_STRING process-wide
 public class WalletConnectRestartTests : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "le-mcp-connect-" + Guid.NewGuid().ToString("N"));

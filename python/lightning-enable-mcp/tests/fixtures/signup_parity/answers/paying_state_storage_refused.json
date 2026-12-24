@@ -1,0 +1,11 @@
+{
+  "success": false,
+  "stage": "preflight",
+  "error": "storage_not_writable",
+  "message": "The MCP server cannot create an owner-only file in C:\\fixture-dir, so a new API key could not be saved. This call paid nothing and sent nothing, but this signup was already at the payment step, so its saved invoice may have reached the wallet. Do not pay again. A person can fix that directory\u0027s permissions on the machine running the MCP server; then call create_lightning_enable_account again with the same email. The next call asks the wallet (when the wallet can answer) or the operation ledger about this payment. It never requests or pays a new invoice for this signup. It submits the saved invoice again only when the operation ledger shows that invoice never reached the wallet and it has not expired (a settled invoice cannot be paid twice), and it finishes the signup only if the payment can be confirmed.",
+  "paid": "unknown",
+  "retryable": true,
+  "directory": "C:\\fixture-dir",
+  "host": "mcp_server",
+  "paidThisCall": false
+}

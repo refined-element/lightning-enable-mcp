@@ -27,7 +27,12 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from . import sanitize_error
-from .setup_wallet import _env, describe_wallet_state, parse_nwc_connection_string
+from .setup_wallet import (
+    _env,
+    describe_wallet_state,
+    parse_nwc_connection_string,
+    scrub_wallet_secret,
+)
 
 if TYPE_CHECKING:
     from ..config import ConfigurationService
@@ -91,6 +96,17 @@ def _public_url(api_client: "LightningEnableApiClient", path: str) -> str:
     return f"{api_client.base_url}{path}"
 
 
+#: The routes to a receiving wallet that put no wallet secret in the conversation.
+RECEIVE_WITHOUT_SECRET_IN_CHAT = (
+    "Routes that keep the wallet secret out of this conversation: (1) connect an NWC wallet "
+    'to this server with setup_wallet(action="connect") and its approval link, restart the '
+    "server, then call configure_receive again with no arguments to reuse it; (2) sell a URL "
+    'with l402_producer(action="sell_url"), which pays out to a Lightning Address (public, '
+    "fine to share); or (3) set the receiving wallet in the Lightning Enable dashboard "
+    "(Settings). Do not ask a person to paste a connection string in chat."
+)
+
+
 def resolve_mcp_nwc_connection(
     config_service: "ConfigurationService | None" = None,
 ) -> tuple[str | None, dict]:
@@ -148,19 +164,17 @@ async def configure_receive(
         resolved, state = resolve_mcp_nwc_connection(config_service)
         if not resolved:
             if not state.get("configured"):
-                return _fail(
-                    "No NWC connection string was given, and no wallet is configured on this "
-                    "MCP server to fall back to. Pass nwc_connection_string=... (copy it from "
-                    "your wallet app — it starts with nostr+walletconnect://), or run "
-                    "setup_wallet first."
+                lead = (
+                    "No wallet is configured on this MCP server, so there is no NWC wallet "
+                    "to point payouts at."
                 )
-            return _fail(
-                f"No NWC connection string was given, and this MCP server's wallet is "
-                f"{state.get('provider')}, which cannot be handed to Lightning Enable as a "
-                "receiving wallet — only a Nostr Wallet Connect string can. Pass "
-                "nwc_connection_string=... from a wallet app that supports NWC "
-                "(CoinOS, Alby Hub, CLINK)."
-            )
+            else:
+                lead = (
+                    f"This MCP server's wallet is {state.get('provider')}, which cannot be "
+                    "handed to Lightning Enable as a receiving wallet: only a Nostr Wallet "
+                    "Connect wallet can."
+                )
+            return _fail(lead + " " + RECEIVE_WITHOUT_SECRET_IN_CHAT)
         nwc_connection_string = resolved
         used_mcp_wallet = True
         source = f"this MCP server's own NWC wallet, from {state.get('source')}"
@@ -169,7 +183,7 @@ async def configure_receive(
     # credential is never put on the wire. The parse error names the bad field and never
     # quotes the value.
     try:
-        parse_nwc_connection_string(nwc_connection_string)
+        parsed = parse_nwc_connection_string(nwc_connection_string)
     except ValueError as e:
         return _fail(str(e))
 
@@ -177,7 +191,9 @@ async def configure_receive(
 
     def scrub(text: str) -> str:
         """Last line of defence: the credential never leaves, whoever put it in the text."""
-        return text.replace(connection, SET_MARKER)
+        return scrub_wallet_secret(
+            text.replace(connection, SET_MARKER), connection, parsed.secret
+        )
 
     try:
         saved = await api_client.save_nwc_connection(connection)
@@ -225,8 +241,10 @@ async def configure_receive(
             )
         )
     except Exception as e:  # noqa: BLE001 — a tool must never raise at the agent
-        logger.exception("Error configuring the receiving wallet")
-        return _fail(scrub(sanitize_error(str(e))))
+        # The type only: the exception text (and its traceback) can quote the credential.
+        logger.warning("Error configuring the receiving wallet: %s", type(e).__name__)
+        # Scrub BEFORE sanitize_error truncates, so a cut never leaves part of it behind.
+        return _fail(sanitize_error(scrub(str(e))))
 
 
 def _derive_provider(account: dict[str, Any]) -> str | None:

@@ -170,7 +170,7 @@ public class L402HttpClient : IL402HttpClient
                 return L402FetchResult.Succeeded(url, content, (int)response.StatusCode, contentType);
             }
 
-            return L402FetchResult.Failed(url, $"HTTP {(int)response.StatusCode}: {content}", (int)response.StatusCode);
+            return L402FetchResult.Failed(url, $"HTTP {(int)response.StatusCode}: {content}", (int)response.StatusCode, failureBody: content);
         }
         catch (HttpRequestException ex)
         {
@@ -185,6 +185,12 @@ public class L402HttpClient : IL402HttpClient
             return L402FetchResult.Failed(url, $"Unexpected error: {ex.Message}");
         }
     }
+
+    /// <inheritdoc />
+    public Task<PaymentLookupResult> LookupOutgoingPaymentAsync(string paymentHashHex, CancellationToken cancellationToken = default)
+        => _walletService is IPaymentLookup lookup
+            ? lookup.LookupOutgoingPaymentAsync(paymentHashHex, cancellationToken)
+            : Task.FromResult(PaymentLookupResult.Unsupported);
 
     public async Task<string> PayChallengeAsync(
         string? macaroonBase64,
@@ -604,7 +610,7 @@ public class L402HttpClient : IL402HttpClient
             return L402FetchResult.Succeeded(url, content, (int)retryResponse.StatusCode, contentType, amountSats.Value, authToken, protocol, paymentReceipt);
         }
 
-        return L402FetchResult.Failed(url, $"Request failed after payment: HTTP {(int)retryResponse.StatusCode}: {content}", (int)retryResponse.StatusCode, amountSats.Value, authToken, protocol);
+        return L402FetchResult.Failed(url, $"Request failed after payment: HTTP {(int)retryResponse.StatusCode}: {content}", (int)retryResponse.StatusCode, amountSats.Value, authToken, protocol, failureBody: content);
     }
 
     /// <summary>
@@ -810,7 +816,7 @@ public class L402HttpClient : IL402HttpClient
             }
 
             return L402FetchResult.Failed(url, $"Request failed after payment: HTTP {(int)retryResponse.StatusCode}: {content}",
-                (int)retryResponse.StatusCode, amountSats, signature, protocol) with { X402 = details };
+                (int)retryResponse.StatusCode, amountSats, signature, protocol, failureBody: content) with { X402 = details };
         }
         catch (Exception ex)
         {

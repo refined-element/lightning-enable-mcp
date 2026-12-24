@@ -123,10 +123,7 @@ public sealed class WalletOnboardingService : IWalletOnboardingService
         _configFilePath = configFilePath;
     }
 
-    private static string DefaultConfigFilePath() => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-        ".lightning-enable",
-        "config.json");
+    private static string DefaultConfigFilePath() => HomePaths.ConfigFilePath();
 
     /// <inheritdoc />
     public WalletSetupState Describe()
@@ -294,44 +291,30 @@ public sealed class WalletOnboardingService : IWalletOnboardingService
     /// <inheritdoc />
     public void SaveNwcConnectionString(string connectionString)
     {
-        var directory = Path.GetDirectoryName(_configFilePath);
-        if (!string.IsNullOrEmpty(directory))
-        {
-            Directory.CreateDirectory(directory);
-        }
-
         // Merge into the EXISTING document rather than serializing a fresh
         // UserBudgetConfiguration: the file is the operator's, and it may carry limits,
         // tiers, or keys this build does not know about. Only wallets.nwcConnectionString
-        // is touched.
-        JsonObject root;
+        // is touched. ConfigFile holds the cross-process config lock for the whole
+        // read-modify-write, refuses to replace a file that is not a JSON object (a
+        // hand-edited file must not silently lose the operator's limits), and writes through
+        // the credential writer: owner-only before the secret goes in, atomic, read back.
         try
         {
-            root = File.Exists(_configFilePath)
-                ? JsonNode.Parse(File.ReadAllText(_configFilePath)) as JsonObject ?? new JsonObject()
-                : new JsonObject();
+            ConfigFile.Update(_configFilePath, root =>
+            {
+                if (root["wallets"] is not JsonObject wallets)
+                {
+                    wallets = new JsonObject();
+                    root["wallets"] = wallets;
+                }
+                wallets["nwcConnectionString"] = connectionString;
+                return (true, 0);
+            });
         }
-        catch (JsonException)
+        catch (ConfigNotUpdatableException ex)
         {
-            // A hand-edited file that no longer parses must not silently lose the
-            // operator's limits: refuse rather than overwrite.
-            throw new InvalidOperationException(
-                $"{_configFilePath} is not valid JSON, so it cannot be updated safely. "
-                + "Fix or remove the file and run setup_wallet again.");
+            throw new InvalidOperationException(ex.Message + " Then run setup_wallet again.", ex);
         }
-
-        if (root["wallets"] is not JsonObject wallets)
-        {
-            wallets = new JsonObject();
-            root["wallets"] = wallets;
-        }
-        wallets["nwcConnectionString"] = connectionString;
-
-        File.WriteAllText(_configFilePath, root.ToJsonString(WriteOptions));
-
-        // Same hardening as first-run config creation (F-12): the file now holds a live
-        // wallet credential in plaintext.
-        BudgetConfigurationService.RestrictFilePermissions(_configFilePath);
 
         _configService?.Reload();
     }

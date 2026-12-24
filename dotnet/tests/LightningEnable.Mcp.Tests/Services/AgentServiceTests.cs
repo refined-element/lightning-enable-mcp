@@ -49,7 +49,13 @@ public class AgentServiceTests
         }
 
         var httpClient = new HttpClient(handlerMock.Object);
-        var service = new AgentService(httpClient, _configServiceMock.Object);
+        // An empty environment: a LIGHTNING_ENABLE_API_KEY on the test machine must not count
+        // as "configured" for the not-configured tests.
+        AgentService service;
+        using (CredentialEnvironment.Use(new Dictionary<string, string?>()))
+        {
+            service = new AgentService(httpClient, _configServiceMock.Object);
+        }
 
         return (service, handlerMock);
     }

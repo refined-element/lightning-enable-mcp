@@ -14,9 +14,10 @@ namespace LightningEnable.Mcp.Tools;
 /// <c>action="connect"</c> starts a one-click connection (<see cref="IWalletConnectService"/>):
 /// the NWC key is generated locally and only an approval link with the PUBLIC key is
 /// returned; <c>action="status"</c> (the default) then finishes it once the wallet approves,
-/// and <c>action="cancel"</c> discards it. The fallback, an NWC connection string pasted in
-/// <c>nwcConnectionString</c>, is validated, proven against the live wallet, and only then
-/// written to <c>~/.lightning-enable/config.json</c>.</para>
+/// and <c>action="cancel"</c> discards it. The manual route is the person setting
+/// <c>NWC_CONNECTION_STRING</c> themselves; the agent never asks for the string in chat.
+/// <c>nwcConnectionString</c> still works for direct configuration: it is validated, proven
+/// against the live wallet, and only then written to <c>~/.lightning-enable/config.json</c>.</para>
 ///
 /// <para>Two rules shape everything here:</para>
 /// <list type="number">
@@ -63,7 +64,7 @@ public static class SetupWalletTool
         int? dailyBudgetSats = null,
         [Description("status: wait 0-120 s.")]
         int? waitSeconds = null,
-        [Description("Fallback; puts the secret in chat.")]
+        [Description("For direct configuration; never ask for it in chat. Prefer action=connect.")]
         string? nwcConnectionString = null,
         IWalletOnboardingService? onboarding = null,
         IWalletConnectService? walletConnect = null,
@@ -95,8 +96,7 @@ public static class SetupWalletTool
             {
                 success = false,
                 error = $"nwcConnectionString cannot be combined with action=\"{verb}\". Nothing was done.",
-                hint = "Use action=\"connect\" on its own (recommended: the secret never enters the chat), "
-                    + "or pass only nwcConnectionString.",
+                hint = "Use action=\"connect\" on its own: the wallet secret never enters the chat.",
             });
         }
 
@@ -129,7 +129,7 @@ public static class SetupWalletTool
                 {
                     success = false,
                     error = "One-click wallet connection is not available in this server instance.",
-                    hint = "Pass nwcConnectionString instead.",
+                    hint = ManualNwcRoute,
                 });
             }
             try
@@ -144,7 +144,12 @@ public static class SetupWalletTool
 
         if (pasted)
         {
-            return await ConnectNwcAsync(nwcConnectionString!, state, onboarding, walletConnect, cancellationToken);
+            // Whatever a parser, relay or file system echoes back, the connection string and its
+            // secret never reach the result.
+            var redactor = new SecretRedactor();
+            redactor.AddNwcConnectionString(nwcConnectionString);
+            return redactor.Redact(
+                await ConnectNwcAsync(nwcConnectionString, state, onboarding, walletConnect, cancellationToken));
         }
 
         if (walletConnect != null)
@@ -181,7 +186,14 @@ public static class SetupWalletTool
     /// <summary>Added to every paste-path answer: the string travelled through the chat.</summary>
     internal const string PasteSecurityNote =
         "Pasting a connection string puts the wallet secret in this conversation. Prefer "
-        + "setup_wallet(action=\"connect\"), which never exposes it.";
+        + "setup_wallet(action=\"connect\"), which never exposes it, or have the person set "
+        + "NWC_CONNECTION_STRING in the server's environment themselves. Never ask for the string in chat.";
+
+    /// <summary>The manual route: the person configures the secret; the agent never sees it.</summary>
+    internal const string ManualNwcRoute =
+        "Ask the person to create a Nostr Wallet Connect connection in their wallet app and set the "
+        + "nostr+walletconnect:// string as NWC_CONNECTION_STRING in this MCP server's environment "
+        + "themselves, then restart the server. Do not ask them to paste the string into chat.";
 
     /// <summary>The no-arguments answer: what is configured, or how to configure something.</summary>
     private static string Report(WalletSetupState state)
@@ -225,11 +237,12 @@ public static class SetupWalletTool
                 {
                     wallet = "NWC connection string (fallback for wallets without connect links - CoinOS, "
                         + "CLINK, or any NIP-47 wallet)",
-                    how = "In the wallet app, create a Nostr Wallet Connect connection and copy the "
-                        + "nostr+walletconnect:// string it gives you.",
-                    then = "setup_wallet with nwcConnectionString set to that string. This tool "
-                        + "validates it, checks it against the live wallet, and saves it. The string, "
-                        + "including its secret, passes through this chat.",
+                    how = "The person creates a Nostr Wallet Connect connection in the wallet app and "
+                        + "sets the nostr+walletconnect:// string it gives as NWC_CONNECTION_STRING in "
+                        + "this MCP server's environment themselves (or under wallets.nwcConnectionString "
+                        + "in the config file, shape below).",
+                    then = "The person restarts the server; then setup_wallet shows the wallet. Do not "
+                        + "paste the string into chat: the agent never needs to see it.",
                     l402 = "Returns a preimage, so L402 works.",
                 },
                 new
@@ -284,8 +297,8 @@ public static class SetupWalletTool
                 error = $"That is not a valid NWC connection string: {ex.Message}",
                 expectedShape = "nostr+walletconnect://<64-hex wallet pubkey>?relay=wss://<relay>"
                     + "&secret=<64-hex client secret>",
-                hint = "Copy the string again from your wallet app - it must be complete, including "
-                    + "the relay and secret parameters.",
+                hint = "The string must be complete, including the relay and secret parameters. Prefer "
+                    + "setup_wallet(action=\"connect\"); do not ask a person to paste the string in chat.",
                 security = PasteSecurityNote,
             });
         }
@@ -350,7 +363,8 @@ public static class SetupWalletTool
                 error = $"The wallet answered, but the connection string could not be saved: {ex.Message}",
                 configFile = state.ConfigFilePath,
                 configFileShape = ConfigShape,
-                hint = "Add the connection string to the config file by hand using the shape above.",
+                hint = "A person can add the connection string to the config file using the shape above, "
+                    + "or set NWC_CONNECTION_STRING in the server's environment.",
                 security = PasteSecurityNote,
             });
         }

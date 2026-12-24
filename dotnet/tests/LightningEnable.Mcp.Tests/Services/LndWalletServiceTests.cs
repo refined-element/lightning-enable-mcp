@@ -728,4 +728,270 @@ public class LndWalletServiceTests
             .WithMessage("*LND_TLS_CERT_PATH*")
             .WithMessage($"*{missing}*");
     }
+
+    // ── Payment lookup by hash (contract signupState.phases.paying) ───────────────
+
+    private static readonly string LookupPreimage = string.Concat(Enumerable.Repeat("c3", 32));
+    private static readonly string LookupHash = Convert.ToHexString(
+        System.Security.Cryptography.SHA256.HashData(Convert.FromHexString(LookupPreimage))).ToLowerInvariant();
+
+    private static async Task<(PaymentLookupResult Result, RoutingHandler Handler)> Lookup(
+        Func<HttpResponseMessage> respond)
+    {
+        var originalHost = Environment.GetEnvironmentVariable("LND_REST_HOST");
+        var originalMacaroon = Environment.GetEnvironmentVariable("LND_MACAROON_HEX");
+        try
+        {
+            Environment.SetEnvironmentVariable("LND_REST_HOST", "localhost:8080");
+            Environment.SetEnvironmentVariable("LND_MACAROON_HEX", "abc123");
+            // Contract lndLookup: the hash goes in the path as PADDED base64url. Like a node that
+            // cannot decode it, the fake answers any other form with 400, so the form is tested.
+            var handler = new RoutingHandler(req =>
+                PathHashOf(req) == PaddedPathHash(LookupHash)
+                    ? respond()
+                    : new HttpResponseMessage(HttpStatusCode.BadRequest)
+                    {
+                        Content = new StringContent("""{"code":3,"message":"invalid payment hash encoding"}"""),
+                    });
+            using var httpClient = new HttpClient(handler);
+            using var service = new LndWalletService(httpClient);
+            var result = await service.LookupOutgoingPaymentAsync(LookupHash);
+            return (result, handler);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LND_REST_HOST", originalHost);
+            Environment.SetEnvironmentVariable("LND_MACAROON_HEX", originalMacaroon);
+        }
+    }
+
+    private static HttpResponseMessage Frames(params string[] lines) => new(HttpStatusCode.OK)
+    {
+        Content = new StringContent(string.Join("\n", lines)),
+    };
+
+    [Fact]
+    public async Task Lookup_Succeeded_IsSettled_WithThePreimage_ViaTrackPaymentV2()
+    {
+        var (result, handler) = await Lookup(() => Frames(
+            $$$"""{"result":{"status":"SUCCEEDED","payment_hash":"{{{LookupHash}}}","payment_preimage":"{{{LookupPreimage}}}"}}"""));
+
+        result.Status.Should().Be(PaymentLookupStatus.Settled);
+        result.Preimage.Should().Be(LookupPreimage);
+        handler.Requests.Should().ContainSingle();
+        handler.Requests[0].Method.Should().Be("GET");
+        Uri.UnescapeDataString(handler.Requests[0].Path)
+            .Should().Be(LndWalletService.RouterTrackPath + PaddedPathHash(LookupHash));
+    }
+
+    /// <summary>Padded base64url of a 32-byte hash: 44 characters ending in '='.</summary>
+    private static string PaddedPathHash(string hex) =>
+        Convert.ToBase64String(Convert.FromHexString(hex)).Replace('+', '-').Replace('/', '_');
+
+    /// <summary>The hash segment of a router/track request, percent-decoded (either '=' or %3D is fine).</summary>
+    private static string? PathHashOf(HttpRequestMessage req)
+    {
+        var path = req.RequestUri!.AbsolutePath;
+        return path.StartsWith(LndWalletService.RouterTrackPath, StringComparison.Ordinal)
+            ? Uri.UnescapeDataString(path[LndWalletService.RouterTrackPath.Length..])
+            : null;
+    }
+
+    [Fact]
+    public void R7_M1_PaddedPathHash_Is44Characters()
+    {
+        var form = PaddedPathHash(LookupHash);
+        form.Should().HaveLength(44).And.EndWith("=");
+        form.Should().NotContain("+").And.NotContain("/");
+    }
+
+    [Fact]
+    public async Task R7_M1_TheUnpaddedForm_IsRefusedByTheFake_SoTheFormIsTested()
+    {
+        // The fake must reject an unpadded hash: drive it directly with that form.
+        var handler = new RoutingHandler(req =>
+            PathHashOf(req) == PaddedPathHash(LookupHash)
+                ? Frames("{}")
+                : new HttpResponseMessage(HttpStatusCode.BadRequest));
+        using var client = new HttpClient(handler);
+        var unpadded = PaddedPathHash(LookupHash).TrimEnd('=');
+        var response = await client.GetAsync("https://localhost:8080" + LndWalletService.RouterTrackPath + unpadded);
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+    }
+
+    [Fact]
+    public async Task R7_M1_SucceededWithAPreimageThatIsNotTheHashs_IsUnknown()
+    {
+        var other = string.Concat(Enumerable.Repeat("d4", 32));
+        var (result, _) = await Lookup(() => Frames(
+            $$$"""{"result":{"status":"SUCCEEDED","payment_preimage":"{{{other}}}"}}"""));
+        result.Status.Should().Be(PaymentLookupStatus.Unknown);
+    }
+
+    [Fact]
+    public async Task R7_M1_NotInitiatedMessage_OnANon404HttpError_IsUnknown()
+    {
+        var (result, _) = await Lookup(() => new HttpResponseMessage(HttpStatusCode.InternalServerError)
+        {
+            Content = new StringContent("""{"code":2,"message":"payment isn't initiated"}"""),
+        });
+        result.Status.Should().Be(PaymentLookupStatus.Unknown);
+    }
+
+    [Fact]
+    public async Task R7_M1_StreamErrorFrame_NotInitiated_ButNotNotFound_IsUnknown()
+    {
+        var (result, _) = await Lookup(() => Frames("""{"error":{"code":2,"message":"payment isn't initiated"}}"""));
+        result.Status.Should().Be(PaymentLookupStatus.Unknown);
+    }
+
+    [Fact]
+    public async Task R7_M1_StreamErrorFrame_RouteLevelNotFound_IsUnsupported()
+    {
+        var (result, _) = await Lookup(() => Frames("""{"error":{"code":5,"message":"Not Found"}}"""));
+        result.Status.Should().Be(PaymentLookupStatus.Unsupported);
+    }
+
+    [Fact]
+    public async Task R7_M1_PlainText404_IsUnsupported()
+    {
+        var (result, _) = await Lookup(() => new HttpResponseMessage(HttpStatusCode.NotFound)
+        {
+            Content = new StringContent("404 page not found"),
+        });
+        result.Status.Should().Be(PaymentLookupStatus.Unsupported);
+    }
+
+    [Fact]
+    public async Task R7_M1_Http400_IsUnknown()
+    {
+        var (result, _) = await Lookup(() => new HttpResponseMessage(HttpStatusCode.BadRequest)
+        {
+            Content = new StringContent("""{"code":3,"message":"fixture-string bad request"}"""),
+        });
+        result.Status.Should().Be(PaymentLookupStatus.Unknown);
+    }
+
+    /// <summary>Answers nothing until cancelled: a node that never accepts the connection.</summary>
+    private sealed class HangingHandler : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            await Task.Delay(Timeout.Infinite, ct);
+            throw new InvalidOperationException("unreachable");
+        }
+    }
+
+    [Fact]
+    public async Task R7_M1_ConnectIsInsideTheLookupBound_IsUnknown()
+    {
+        var originalHost = Environment.GetEnvironmentVariable("LND_REST_HOST");
+        var originalMacaroon = Environment.GetEnvironmentVariable("LND_MACAROON_HEX");
+        try
+        {
+            Environment.SetEnvironmentVariable("LND_REST_HOST", "localhost:8080");
+            Environment.SetEnvironmentVariable("LND_MACAROON_HEX", "abc123");
+            using var service = new LndWalletService(new HttpClient(new HangingHandler()))
+            {
+                LookupTimeout = TimeSpan.FromMilliseconds(200),
+            };
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            var result = await service.LookupOutgoingPaymentAsync(LookupHash);
+            watch.Stop();
+            result.Status.Should().Be(PaymentLookupStatus.Unknown);
+            watch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LND_REST_HOST", originalHost);
+            Environment.SetEnvironmentVariable("LND_MACAROON_HEX", originalMacaroon);
+        }
+    }
+
+    [Fact]
+    public async Task Lookup_Failed_IsFailed()
+    {
+        var (result, _) = await Lookup(() => Frames("""{"result":{"status":"FAILED","failure_reason":"FAILURE_REASON_NO_ROUTE"}}"""));
+        result.Status.Should().Be(PaymentLookupStatus.Failed);
+    }
+
+    [Fact]
+    public async Task Lookup_NotInitiated_InAStreamFrame_IsNotFound()
+    {
+        var (result, _) = await Lookup(() => Frames("""{"error":{"code":5,"message":"payment isn't initiated"}}"""));
+        result.Status.Should().Be(PaymentLookupStatus.NotFound);
+    }
+
+    [Fact]
+    public async Task Lookup_NotInitiated_AsAnHttpError_IsNotFound()
+    {
+        var (result, _) = await Lookup(() => new HttpResponseMessage(HttpStatusCode.NotFound)
+        {
+            Content = new StringContent("""{"code":5,"message":"payment isn't initiated"}"""),
+        });
+        result.Status.Should().Be(PaymentLookupStatus.NotFound);
+    }
+
+    [Fact]
+    public async Task Lookup_RouteAbsent_IsUnsupported()
+    {
+        var (result, _) = await Lookup(() => new HttpResponseMessage(HttpStatusCode.NotFound)
+        {
+            Content = new StringContent("""{"code":5,"message":"Not Found"}"""),
+        });
+        result.Status.Should().Be(PaymentLookupStatus.Unsupported);
+    }
+
+    [Fact]
+    public async Task Lookup_InFlightOrOtherError_IsUnknown()
+    {
+        (await Lookup(() => Frames("""{"result":{"status":"IN_FLIGHT"}}"""))).Result.Status
+            .Should().Be(PaymentLookupStatus.Unknown);
+        (await Lookup(() => new HttpResponseMessage(HttpStatusCode.InternalServerError)
+            {
+                Content = new StringContent("""{"code":2,"message":"fixture-string node error"}"""),
+            })).Result.Status.Should().Be(PaymentLookupStatus.Unknown);
+        (await Lookup(() => throw new HttpRequestException("fixture-string connection refused"))).Result.Status
+            .Should().Be(PaymentLookupStatus.Unknown);
+    }
+
+    [Fact]
+    public async Task Lookup_NotConfigured_IsUnsupported_AndSendsNothing()
+    {
+        var originalHost = Environment.GetEnvironmentVariable("LND_REST_HOST");
+        try
+        {
+            Environment.SetEnvironmentVariable("LND_REST_HOST", null);
+            var handler = new RoutingHandler(_ => throw new InvalidOperationException("must not be called"));
+            using var service = new LndWalletService(new HttpClient(handler));
+            (await service.LookupOutgoingPaymentAsync(LookupHash)).Status.Should().Be(PaymentLookupStatus.Unsupported);
+            handler.Requests.Should().BeEmpty();
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LND_REST_HOST", originalHost);
+        }
+    }
+
+    [Fact]
+    public async Task Lookup_IsForwardedThroughTheWalletDecoratorsAndTheL402Client()
+    {
+        var inner = new Moq.Mock<IWalletService>();
+        inner.As<IPaymentLookup>()
+            .Setup(l => l.LookupOutgoingPaymentAsync(LookupHash, Moq.It.IsAny<CancellationToken>()))
+            .ReturnsAsync(PaymentLookupResult.Failed);
+        var receipts = new ReceiptService(Path.Combine(Path.GetTempPath(), $"le-mcp-test-{Guid.NewGuid():N}", "receipts.jsonl"));
+        var chain = new IdempotentWalletService(
+            new ReceiptRecordingWalletService(inner.Object, receipts),
+            new OperationLedger(Path.Combine(Path.GetTempPath(), $"le-mcp-test-{Guid.NewGuid():N}", "operations.jsonl")));
+
+        (await ((IPaymentLookup)chain).LookupOutgoingPaymentAsync(LookupHash)).Status
+            .Should().Be(PaymentLookupStatus.Failed);
+
+        var plain = new IdempotentWalletService(
+            new ReceiptRecordingWalletService(new Moq.Mock<IWalletService>().Object, receipts),
+            new OperationLedger(Path.Combine(Path.GetTempPath(), $"le-mcp-test-{Guid.NewGuid():N}", "operations.jsonl")));
+        (await ((IPaymentLookup)plain).LookupOutgoingPaymentAsync(LookupHash)).Status
+            .Should().Be(PaymentLookupStatus.Unsupported, "a wallet with no lookup by hash answers Unsupported");
+    }
 }

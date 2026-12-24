@@ -451,6 +451,7 @@ class LightningEnableServer:
                         l402_client=self.l402_client,
                         budget_service=self.budget_service,
                         payment_history_service=self.payment_history_service,
+                        operation_ledger=getattr(self, "operation_ledger", None),
                     )
 
                 elif name == "renew_lightning_enable_subscription":

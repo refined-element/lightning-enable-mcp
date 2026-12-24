@@ -1,0 +1,13 @@
+{
+  "success": false,
+  "error": "signup_no_key",
+  "stage": "signup_request",
+  "message": "The signup endpoint answered without an API key and without asking for the activation fee. Nothing was paid.",
+  "statusCode": 200,
+  "paid": false,
+  "paidThisCall": false,
+  "activation": {
+    "paid": false,
+    "amountSats": 0
+  }
+}

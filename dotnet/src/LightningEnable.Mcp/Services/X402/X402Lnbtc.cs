@@ -1,3 +1,4 @@
+using LightningEnable.Mcp.Models;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -42,6 +43,8 @@ public sealed record X402LnbtcOffer(
     string PayTo,
     string RequestHash)
 {
+    public override string ToString() => SafeRecordText.Of(this); // never prints a secret member
+
     /// <summary>Budget amount: whole sats rounded UP, so every budget check is at or above what the wallet pays.</summary>
     public long AmountSats => (AmountMsat + 999) / 1000;
 }

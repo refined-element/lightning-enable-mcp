@@ -5,6 +5,8 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
 
 ## [Unreleased]
 
+## [2.7.1] - 2026-12-24
+
 ### Fixed
 
 - **A confirmation demanded by the first-payment rule now says so (both ports, #154).** With the

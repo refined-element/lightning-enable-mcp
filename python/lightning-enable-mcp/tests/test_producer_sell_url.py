@@ -514,7 +514,68 @@ class TestHappyPath:
         assert "only the first answer" not in result["apiKeyNote"]
 
 
-# ── Errors ───────────────────────────────────────────────────────────────────────────
+# ── Key not saved: the claim stays open until the key is on disk ─────────────────────
+
+ROTATED_KEY = "test-rotated-key-not-a-credential-0002"  # gitleaks:allow
+
+
+class TestKeyNotSaved:
+    async def test_unwritable_key_location_keeps_the_paid_token_and_a_retry_replays_and_finalizes(
+        self, env
+    ):
+        # Both places the key can go are unwritable: config.json is malformed (never
+        # overwritten) and the per-claim key file path is occupied by a directory.
+        env["config"].write_text("fixture-string-not-json {", encoding="utf-8")
+        blocker = env["dir"] / "claim-claimed-weather-api.key"
+        blocker.mkdir()
+        queue_quote_and_challenge(env)
+        env["stub"].posts.append((200, claimed_json(), None))
+
+        result, raw = await call(env)
+
+        expected = FIXTURE["keyNotSaved"]
+        state = only_state(env)
+        assert state["phase"] == expected["phase"], "never finalized before the key is on disk"
+        assert state["macaroon"] == MACAROON and state["preimage"] == PREIMAGE
+        assert result["success"] is False, raw
+        assert result["error"] == expected["error"]
+        assert result["stage"] == expected["stage"]
+        assert result["paid"] is True
+        assert result["accountCreated"] is True
+        assert result["retryable"] is True
+        assert result["apiKeyStorage"]["written"] is False
+        assert result["apiKey"] == FRESH_KEY, "the key is still shown in this change"
+        assert "not saved" in result["message"]
+        assert result["keyRecovery"]["stateFile"] == str(state_files(env)[0])
+        assert_no_secrets(raw)
+
+        # The location becomes writable; the same arguments replay without paying, and the
+        # server's rotated key is stored before the claim is finalized.
+        blocker.rmdir()
+        env["stub"].posts.append(
+            (200, claimed_json(replayed=True, key_rotated=True, api_key=ROTATED_KEY), None)
+        )
+
+        result2, raw2 = await call(env)
+
+        assert result2["success"] is True, raw2
+        assert result2["apiKey"] == ROTATED_KEY
+        assert result2["apiKeyStorage"]["written"] is True
+        assert blocker.read_text().strip() == ROTATED_KEY
+        env["wallet"].pay_invoice.assert_awaited_once()
+        posts = env["stub"].post_requests
+        assert len(posts) == 3
+        assert posts[2].headers["authorization"] == f"L402 {MACAROON}:{PREIMAGE}"
+        assert posts[2].content == posts[0].content
+        assert_no_secrets(raw2)
+
+        marker = only_state(env)
+        assert marker["phase"] == "redeemed"
+        assert marker["keyLocation"] == "key_file"
+        assert MACAROON not in json.dumps(marker) and PREIMAGE not in json.dumps(marker)
+
+
+# ── Errors───────────────────────────────────────────────────────────────────────────
 
 
 class TestErrors:

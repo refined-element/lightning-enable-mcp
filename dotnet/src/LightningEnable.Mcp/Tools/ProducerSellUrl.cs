@@ -128,7 +128,9 @@ internal sealed class SellUrlOptions
 /// <para><b>State.</b> One file per exact body, <c>&lt;config dir&gt;/claim/sell-&lt;hash&gt;.json</c>
 /// (0600), whose phase only moves forward: <c>challenge</c> (saved before paying) →
 /// <c>paying</c> (the wallet may be asked) → <c>paid</c> (preimage saved) → <c>redeemed</c>
-/// (a secret-free marker). The only step back is <c>paying</c> → <c>challenge</c>, and only
+/// (a secret-free marker, written only once the returned API key is stored; if storing it fails
+/// the claim stays <c>paid</c> with its token, and the next call replays it without paying and
+/// stores the rotated key). The only step back is <c>paying</c> → <c>challenge</c>, and only
 /// when the pay path refused before the wallet was asked and the operation ledger has no
 /// record of the invoice. Only a <c>challenge</c> file may expire. Calls for the same body are
 /// serialized by a per-file lock, and every save re-reads the file and refuses to move it
@@ -166,6 +168,13 @@ internal static class ProducerSellUrl
         "The server answered this replay without an API key. A replay normally rotates the key and returns the new "
         + "one; if the account's key is lost, recover it with the recovery binding, or contact support with the "
         + "payment hash.";
+
+    /// <summary>
+    /// A paid claim whose API key could not be stored (<c>shared/l402-producer-sell-url.json</c>
+    /// <c>keyNotSaved</c>): the claim stays <c>paid</c> and retryable, never <c>redeemed</c>.
+    /// </summary>
+    internal const string KeyNotSaved = "api_key_not_saved";
+    internal const string KeyNotSavedStage = "key_storage";
 
     private static readonly JsonSerializerOptions Indented = new() { WriteIndented = true };
 
@@ -675,7 +684,9 @@ internal static class ProducerSellUrl
             var only = recovery == "none" ? " With no recovery binding it is the account's only credential." : "";
             var lead = replayed || keyRotated ? ReplayRotatedNote : "This API key is shown once, here.";
             var where = !stored.Written
-                ? $" It could not be saved ({stored.Error}). Save it now."
+                ? $" It could not be saved ({stored.Error}). The claim stays open: make the location writable, then "
+                  + "call sell_url again with exactly the same arguments. That replays the paid claim without paying, "
+                  + "the server rotates the key (this one then stops working), and the new key is stored."
                 : stored.Location == "config"
                     ? replaceConfig
                         ? $" It replaced this claim's earlier key in {stored.Path} ({ConfigKey}); restart the MCP server so "
@@ -691,11 +702,29 @@ internal static class ProducerSellUrl
             result["paymentHash"] = state.PaymentHash;
         }
 
+        if (stored is { Written: false })
+        {
+            // The key is not on disk, so the claim is NOT finalized: the state stays 'paid' with the
+            // paid token, and the next call replays it (no second payment) and stores the rotated key.
+            result["success"] = false;
+            result["stage"] = KeyNotSavedStage;
+            result["error"] = KeyNotSaved;
+            result["paid"] = true;
+            result["accountCreated"] = true;
+            result["retryable"] = true;
+            result["keyRecovery"] = RecoveryBlock(state);
+            result["message"] = "Paid, and the account and endpoint were created, but the API key was not saved, so "
+                                + "the claim is not finished. Do not pay again and do not change the arguments. Make the "
+                                + "key location writable, then call sell_url again with exactly the same arguments: it "
+                                + "replays the paid claim without paying and stores the new key.";
+            return JsonSerializer.Serialize(result, Indented);
+        }
+
         // Replace the token with a secret-free marker, so a re-call answers "already claimed"
-        // instead of buying a second claim.
+        // instead of buying a second claim. Reached only once the key (if any) is stored.
         state.MarkRedeemed(proxyId, GetString(proxy?["url"]), GetString(proxy?["manifest"]),
-            stored is { Written: true } ? stored.Location : state.KeyLocation,
-            stored is { Written: true } ? stored.Path : state.KeyPath,
+            stored?.Location ?? state.KeyLocation,
+            stored?.Path ?? state.KeyPath,
             ctx.Options.UtcNow());
 
         result["message"] = "The URL is now a paid L402 endpoint. Share proxyUrl; buyers pay per call to the "

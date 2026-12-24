@@ -14,7 +14,9 @@ One call against the producer claim endpoint (``GET``/``POST {api}/api/producer/
 
 State: one file per exact body, ``<config dir>/claim/sell-<sha256(body)[:16]>.json`` (0600),
 whose phase only moves forward: ``challenge`` (saved before paying) -> ``paying`` (the wallet
-may be asked) -> ``paid`` (preimage saved) -> ``redeemed`` (a secret-free marker). The only
+may be asked) -> ``paid`` (preimage saved) -> ``redeemed`` (a secret-free marker, written only
+once the returned API key is stored; if storing it fails the claim stays ``paid`` with its
+token, and the next call replays it without paying and stores the rotated key). The only
 step back is ``paying`` -> ``challenge``, and only when the pay path refused before the wallet
 was asked and the operation ledger has no record of the invoice. Only a ``challenge`` file may
 expire. Calls for the same body are serialized by a per-file lock, and every save re-reads the
@@ -191,6 +193,11 @@ REPLAY_WITHOUT_KEY_NOTE = (
     "returns the new one; if the account's key is lost, recover it with the recovery binding, or "
     "contact support with the payment hash."
 )
+
+#: A paid claim whose API key could not be stored (``shared/l402-producer-sell-url.json``
+#: ``keyNotSaved``): the claim stays ``paid`` and retryable, never ``redeemed``.
+KEY_NOT_SAVED = "api_key_not_saved"
+KEY_NOT_SAVED_STAGE = "key_storage"
 
 _PROBLEM_CORE = frozenset(
     {
@@ -896,7 +903,12 @@ def _success_result(claimed: dict, state: ClaimState, config_path: str, now: dat
         )
         lead = REPLAY_ROTATED_NOTE if (replayed or key_rotated) else "This API key is shown once, here."
         if not stored["written"]:
-            where = f" It could not be saved ({stored['error']}). Save it now."
+            where = (
+                f" It could not be saved ({stored['error']}). The claim stays open: make the "
+                "location writable, then call sell_url again with exactly the same arguments. "
+                "That replays the paid claim without paying, the server rotates the key (this one "
+                "then stops working), and the new key is stored."
+            )
         elif stored["location"] == "config":
             where = (
                 f" It replaced this claim's earlier key in {stored['path']} ({_CONFIG_KEY}); "
@@ -916,14 +928,34 @@ def _success_result(claimed: dict, state: ClaimState, config_path: str, now: dat
         result["apiKeyNote"] = REPLAY_WITHOUT_KEY_NOTE
         result["paymentHash"] = state.payment_hash
 
+    if stored is not None and not stored["written"]:
+        # The key is not on disk, so the claim is NOT finalized: the state stays 'paid' with the
+        # paid token, and the next call replays it (no second payment) and stores the rotated key.
+        result.update(
+            success=False,
+            stage=KEY_NOT_SAVED_STAGE,
+            error=KEY_NOT_SAVED,
+            paid=True,
+            accountCreated=True,
+            retryable=True,
+            keyRecovery=_recovery_block(state),
+            message=(
+                "Paid, and the account and endpoint were created, but the API key was not saved, "
+                "so the claim is not finished. Do not pay again and do not change the arguments. "
+                "Make the key location writable, then call sell_url again with exactly the same "
+                "arguments: it replays the paid claim without paying and stores the new key."
+            ),
+        )
+        return _dumps(result)
+
     # Replace the token with a secret-free marker, so a re-call answers "already claimed"
-    # instead of buying a second claim.
+    # instead of buying a second claim. Reached only once the key (if any) is stored.
     state.mark_redeemed(
         proxy_id,
         proxy.get("url"),
         proxy.get("manifest"),
-        stored["location"] if stored and stored["written"] else state.key_location,
-        stored["path"] if stored and stored["written"] else state.key_path,
+        stored["location"] if stored else state.key_location,
+        stored["path"] if stored else state.key_path,
         now,
     )
     result["message"] = (

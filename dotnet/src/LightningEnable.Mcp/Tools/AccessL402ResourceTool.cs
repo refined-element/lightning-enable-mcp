@@ -183,7 +183,8 @@ public static class AccessL402ResourceTool
                             Description = urlDisplay,
                             Destination = url,
                             Title = "L402 PAYMENT CONFIRMATION REQUIRED",
-                            Summary = $"access_l402_resource — up to {approvalResult.AmountUsd:C} ({maxSats:N0} sats), {urlDisplay}"
+                            Summary = $"access_l402_resource — {ConfirmationText.UpToUsdText(approvalResult.AmountUsd)} ({maxSats:N0} sats), " +
+                                      $"{urlDisplay} — {ConfirmationText.ConsoleReason(ConfirmationText.Reason(approvalResult))}"
                         }, cancellationToken);
 
                         if (!dispatch.Delivered)
@@ -209,8 +210,10 @@ public static class AccessL402ResourceTool
                             success = false,
                             requiresConfirmation = true,
                             confirmationChannel = dispatch.ChannelName,
+                            confirmationReason = ConfirmationText.Reason(approvalResult),
                             error = "L402 payment requires human confirmation",
-                            message = $"This L402 request may cost up to {approvalResult.AmountUsd:C} ({maxSats:N0} sats), which exceeds the auto-approve threshold. " +
+                            message = $"This L402 request may cost {ConfirmationText.UpToUsdText(approvalResult.AmountUsd)} ({maxSats:N0} sats); " +
+                                      $"this {ConfirmationText.ReasonClause(ConfirmationText.Reason(approvalResult))}. " +
                                       $"A confirmation code was {dispatch.OperatorHint} — visible to the human operator, NOT to you. " +
                                       "Ask the human to read that code and give it to you.",
                             howToConfirm = "Ask the human operator for the confirmation code shown in the server console, then call " +

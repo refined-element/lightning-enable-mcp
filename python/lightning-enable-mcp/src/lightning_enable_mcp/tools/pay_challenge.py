@@ -219,6 +219,14 @@ async def pay_l402_challenge(
                     # OUT-OF-BAND CONFIRMATION: the code goes to the human on the CONFIGURED
                     # approval channel (stderr locally; webhook/file/refuse when hosted) and
                     # never into this result, so an injected agent can't self-approve.
+                    from ..confirmation_text import (
+                        confirmation_reason,
+                        console_reason,
+                        reason_clause,
+                        usd_text,
+                    )
+
+                    reason = confirmation_reason(approval)
                     dispatch = await budget_service.request_confirmation(
                         ConfirmationRequest(
                             amount_sats=amount_sats,
@@ -228,8 +236,8 @@ async def pay_l402_challenge(
                             destination=invoice,
                             title="L402 CHALLENGE PAYMENT CONFIRMATION REQUIRED",
                             summary=(
-                                f"pay_l402_challenge — ${approval.amount_usd:.2f} ({amount_sats:,} sats), "
-                                f"invoice {inv_prefix}"
+                                f"pay_l402_challenge — {usd_text(approval.amount_usd)} ({amount_sats:,} sats), "
+                                f"invoice {inv_prefix} — {console_reason(reason)}"
                             ),
                         )
                     )
@@ -250,10 +258,11 @@ async def pay_l402_challenge(
                         "success": False,
                         "requiresConfirmation": True,
                         "confirmationChannel": dispatch.channel_name,
+                        "confirmationReason": reason,
                         "error": "L402 challenge payment requires human confirmation",
                         "message": (
-                            f"This payment of ${approval.amount_usd:.2f} ({amount_sats:,} sats) exceeds the "
-                            f"auto-approve threshold. A confirmation code was {dispatch.operator_hint} "
+                            f"This payment of {usd_text(approval.amount_usd)} ({amount_sats:,} sats) "
+                            f"{reason_clause(reason)}. A confirmation code was {dispatch.operator_hint} "
                             "— visible to the human operator, NOT to you. Ask the human to read that code and "
                             "give it to you."
                         ),

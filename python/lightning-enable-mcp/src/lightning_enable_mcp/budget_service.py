@@ -491,8 +491,11 @@ class BudgetService:
                 )
 
             # Determine approval level based on tiers
+            from .confirmation_text import ABOVE_THRESHOLD, FIRST_PAYMENT, usd_text
+
             level: ApprovalLevel
             confirm_message: Optional[str] = None
+            reason: Optional[str] = ABOVE_THRESHOLD
 
             # First payment of session always requires at least form confirmation
             if self._is_first_payment and config.session.require_approval_for_first_payment:
@@ -501,14 +504,19 @@ class BudgetService:
                     if amount_usd > config.tiers.form_confirm
                     else ApprovalLevel.FORM_CONFIRM
                 )
-                confirm_message = f"First payment of session: ${amount_usd:.2f} ({amount_sats:,} sats)"
+                confirm_message = (
+                    f"First payment of session: {usd_text(amount_usd)} ({amount_sats:,} sats)"
+                )
+                reason = FIRST_PAYMENT
             elif amount_usd <= config.tiers.auto_approve:
                 level = ApprovalLevel.AUTO_APPROVE
             elif amount_usd <= config.tiers.log_and_approve:
                 level = ApprovalLevel.LOG_AND_APPROVE
             elif amount_usd <= config.tiers.form_confirm:
                 level = ApprovalLevel.FORM_CONFIRM
-                confirm_message = f"Approve payment of ${amount_usd:.2f} ({amount_sats:,} sats)?"
+                confirm_message = (
+                    f"Approve payment of {usd_text(amount_usd)} ({amount_sats:,} sats)?"
+                )
             elif amount_usd <= config.tiers.url_confirm:
                 level = ApprovalLevel.URL_CONFIRM
                 confirm_message = f"Large payment of ${amount_usd:.2f} requires browser confirmation."
@@ -523,6 +531,11 @@ class BudgetService:
                 amount_usd=amount_usd,
                 confirmation_message=confirm_message,
                 remaining_session_budget_usd=max(Decimal("0"), remaining_session_usd),
+                confirmation_reason=(
+                    reason
+                    if level in (ApprovalLevel.FORM_CONFIRM, ApprovalLevel.URL_CONFIRM)
+                    else None
+                ),
             )
 
     def _sats_config_denial(self, amount_sats: int) -> "str | None":
@@ -661,6 +674,9 @@ class BudgetService:
                 level=ApprovalLevel.FORM_CONFIRM,
                 amount_sats=amount_sats,
                 amount_usd=Decimal("0"),
+                confirmation_reason=(
+                    "first_payment" if first_payment_needs_approval else "above_threshold"
+                ),
                 confirmation_message=(
                     f"Approve {amount_sats:,} sats? The BTC price is unavailable, so this "
                     f"payment was checked against your satoshi limits only and {why}."

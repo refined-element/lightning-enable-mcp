@@ -186,7 +186,8 @@ public static class PayInvoiceTool
                                 Description = invoicePrefix,
                                 Destination = normalizedInvoice,
                                 Title = "PAYMENT CONFIRMATION REQUIRED",
-                                Summary = $"pay_invoice — {approvalResult.AmountUsd:C} ({amountSats.Value:N0} sats), invoice {invoicePrefix}"
+                                Summary = $"pay_invoice — {ConfirmationText.UsdText(approvalResult.AmountUsd)} ({amountSats.Value:N0} sats), " +
+                                          $"invoice {invoicePrefix} — {ConfirmationText.ConsoleReason(ConfirmationText.Reason(approvalResult))}"
                             }, cancellationToken);
 
                             if (!dispatch.Delivered)
@@ -212,8 +213,10 @@ public static class PayInvoiceTool
                                 success = false,
                                 requiresConfirmation = true,
                                 confirmationChannel = dispatch.ChannelName,
+                                confirmationReason = ConfirmationText.Reason(approvalResult),
                                 error = "Payment requires human confirmation",
-                                message = $"This payment of {approvalResult.AmountUsd:C} ({amountSats.Value:N0} sats) exceeds the auto-approve threshold. " +
+                                message = $"This payment of {ConfirmationText.UsdText(approvalResult.AmountUsd)} ({amountSats.Value:N0} sats) " +
+                                          $"{ConfirmationText.ReasonClause(ConfirmationText.Reason(approvalResult))}. " +
                                           $"A confirmation code was {dispatch.OperatorHint} — visible to the human operator, NOT to you. " +
                                           "Ask the human to read that code and give it to you.",
                                 howToConfirm = "Ask the human operator for the confirmation code shown in the server console, then call " +

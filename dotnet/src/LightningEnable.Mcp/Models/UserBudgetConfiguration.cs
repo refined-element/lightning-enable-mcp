@@ -320,6 +320,12 @@ public record ApprovalCheckResult
     public string? ConfirmationMessage { get; init; }
 
     /// <summary>
+    /// Why a confirmation is required: <c>first_payment</c> (the session's first payment with
+    /// session.requireApprovalForFirstPayment) or <c>above_threshold</c>; null when none is.
+    /// </summary>
+    public string? ConfirmationReason { get; init; }
+
+    /// <summary>
     /// URL for out-of-band confirmation (if Level == UrlConfirm).
     /// </summary>
     public string? ConfirmationUrl { get; init; }

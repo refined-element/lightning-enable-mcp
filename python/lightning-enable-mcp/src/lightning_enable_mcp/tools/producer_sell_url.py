@@ -1754,6 +1754,7 @@ async def _pay_then_redeem(state: ClaimState, ctx: "_Ctx") -> str:
                 "stage": "payment",
                 "requiresConfirmation": True,
                 "confirmationChannel": pay.get("confirmationChannel"),
+                "confirmationReason": pay.get("confirmationReason"),
                 "error": "The claim payment requires human confirmation",
                 "message": pay.get("message"),
                 "howToConfirm": (

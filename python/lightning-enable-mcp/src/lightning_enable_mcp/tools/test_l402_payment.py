@@ -184,6 +184,7 @@ def interpret(raw: str, endpoint: str) -> str:
         return json.dumps({
             "success": False,
             "test": "needs_confirmation",
+            "confirmationReason": data.get("confirmationReason"),
             "message": (
                 "Your budget config requires human confirmation for this payment. A confirmation code "
                 "was printed to the server console/logs (visible to the operator, not to the agent). "

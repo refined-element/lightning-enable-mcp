@@ -204,7 +204,7 @@ public static class RenewSubscriptionTool
                     ConfirmationTitle = "SUBSCRIPTION RENEWAL CONFIRMATION REQUIRED",
                     ConfirmationDescription = "Lightning Enable subscription renewal",
                     ConfirmationSummary = approval =>
-                        $"{ToolName} — up to {Usd(approval.AmountUsd)} ({Sats(maxSats)} sats)",
+                        $"{ToolName} — {ConfirmationText.UpToUsdText(approval.AmountUsd)} ({Sats(maxSats)} sats)",
                     HowToConfirm = "Ask the human operator for the confirmation code, then call " +
                                    $"{ToolName}(confirmationNonce=\"<code-from-human>\") with the same maxSats.",
                     ElicitationMessage = approval =>

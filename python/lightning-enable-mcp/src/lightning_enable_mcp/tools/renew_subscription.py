@@ -915,6 +915,14 @@ async def _budget_gate(
             # OUT-OF-BAND CONFIRMATION: the code goes to the human on the CONFIGURED
             # approval channel and never into this result, so an injected agent can't
             # approve itself.
+            from ..confirmation_text import (
+                confirmation_reason,
+                console_reason,
+                reason_clause,
+                up_to_usd_text,
+            )
+
+            reason = confirmation_reason(approval)
             dispatch = await budget_service.request_confirmation(
                 ConfirmationRequest(
                     amount_sats=max_sats,
@@ -923,7 +931,10 @@ async def _budget_gate(
                     description="Lightning Enable subscription renewal",
                     destination=renew_url,
                     title="SUBSCRIPTION RENEWAL CONFIRMATION REQUIRED",
-                    summary=f"{TOOL_NAME} — up to ${approval.amount_usd:.2f} ({max_sats:,} sats)",
+                    summary=(
+                        f"{TOOL_NAME} — {up_to_usd_text(approval.amount_usd)} ({max_sats:,} sats)"
+                        f" — {console_reason(reason)}"
+                    ),
                 )
             )
             if not dispatch.delivered:
@@ -943,10 +954,11 @@ async def _budget_gate(
                 "success": False,
                 "requiresConfirmation": True,
                 "confirmationChannel": dispatch.channel_name,
+                "confirmationReason": reason,
                 "error": "Subscription renewal requires human confirmation",
                 "message": (
-                    f"This renewal may cost up to ${approval.amount_usd:.2f} ({max_sats:,} sats), above "
-                    f"the auto-approve threshold. A confirmation code was {dispatch.operator_hint} — "
+                    f"This renewal may cost {up_to_usd_text(approval.amount_usd)} ({max_sats:,} sats); "
+                    f"this {reason_clause(reason)}. A confirmation code was {dispatch.operator_hint} — "
                     "visible to the human operator, NOT to you. Ask the human to read that code and "
                     "give it to you."
                 ),

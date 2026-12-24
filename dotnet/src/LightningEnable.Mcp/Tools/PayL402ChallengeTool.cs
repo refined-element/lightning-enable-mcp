@@ -218,7 +218,8 @@ public static class PayL402ChallengeTool
                                 Description = invoicePrefix,
                                 Destination = normalizedInvoice,
                                 Title = "L402 CHALLENGE PAYMENT CONFIRMATION REQUIRED",
-                                Summary = $"pay_l402_challenge — {approvalResult.AmountUsd:C} ({budgetCheckAmount:N0} sats), invoice {invoicePrefix}"
+                                Summary = $"pay_l402_challenge — {ConfirmationText.UsdText(approvalResult.AmountUsd)} ({budgetCheckAmount:N0} sats), " +
+                                          $"invoice {invoicePrefix} — {ConfirmationText.ConsoleReason(ConfirmationText.Reason(approvalResult))}"
                             }, cancellationToken);
 
                             if (!dispatch.Delivered)
@@ -244,8 +245,10 @@ public static class PayL402ChallengeTool
                                 success = false,
                                 requiresConfirmation = true,
                                 confirmationChannel = dispatch.ChannelName,
+                                confirmationReason = ConfirmationText.Reason(approvalResult),
                                 error = "L402 challenge payment requires human confirmation",
-                                message = $"This payment of {approvalResult.AmountUsd:C} ({budgetCheckAmount:N0} sats) exceeds the auto-approve threshold. " +
+                                message = $"This payment of {ConfirmationText.UsdText(approvalResult.AmountUsd)} ({budgetCheckAmount:N0} sats) " +
+                                          $"{ConfirmationText.ReasonClause(ConfirmationText.Reason(approvalResult))}. " +
                                           $"A confirmation code was {dispatch.OperatorHint} — visible to the human operator, NOT to you. " +
                                           "Ask the human to read that code and give it to you.",
                                 howToConfirm = "Ask the human operator for the confirmation code shown in the server console, then call " +

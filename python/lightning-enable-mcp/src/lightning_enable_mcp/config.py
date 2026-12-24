@@ -572,6 +572,10 @@ class ApprovalCheckResult:
     remaining_session_budget_usd: Decimal = Decimal("0")
     """Remaining session budget in USD."""
 
+    confirmation_reason: Optional[str] = None
+    """Why a confirmation is required: ``first_payment`` (the session's first payment with
+    ``session.requireApprovalForFirstPayment``) or ``above_threshold``; None when none is."""
+
     @property
     def can_proceed(self) -> bool:
         """Whether this payment can proceed (with or without confirmation)."""

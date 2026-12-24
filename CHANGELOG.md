@@ -5,6 +5,8 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
 
 ## [Unreleased]
 
+## [2.7.0] - 2026-12-24
+
 ### Changed (breaking for anything that read `apiKey`)
 
 - **The new merchant API key is no longer returned in any tool result.** `create_lightning_enable_account`

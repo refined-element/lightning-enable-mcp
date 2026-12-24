@@ -1009,7 +1009,7 @@ public static class CreateAccountTool
                 ConfirmationTitle = "ACCOUNT ACTIVATION CONFIRMATION REQUIRED",
                 ConfirmationDescription = $"activation for {email}",
                 ConfirmationSummary = approval =>
-                    $"{ToolName} — {approval.AmountUsd:C} ({maxSats:N0} sats), email {email}",
+                    $"{ToolName} — {ConfirmationText.UpToUsdText(approval.AmountUsd)} ({maxSats:N0} sats), email {email}",
                 HowToConfirm = "Ask the human operator for the confirmation code shown in the server console, then call " +
                                "create_lightning_enable_account(email=\"...\", confirmationNonce=\"<code-from-human>\").",
                 ElicitationMessage = approval =>

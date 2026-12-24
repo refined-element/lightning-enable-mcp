@@ -164,6 +164,14 @@ async def access_l402_resource(
                     # OUT-OF-BAND CONFIRMATION: the code goes to the human on the CONFIGURED
                     # approval channel (stderr locally; webhook/file/refuse when hosted) and
                     # never into this result, so an injected agent can't self-approve.
+                    from ..confirmation_text import (
+                        confirmation_reason,
+                        console_reason,
+                        reason_clause,
+                        up_to_usd_text,
+                    )
+
+                    reason = confirmation_reason(result)
                     dispatch = await budget_service.request_confirmation(
                         ConfirmationRequest(
                             amount_sats=max_sats,
@@ -173,8 +181,8 @@ async def access_l402_resource(
                             destination=url,
                             title="L402 PAYMENT CONFIRMATION REQUIRED",
                             summary=(
-                                f"access_l402_resource — up to ${result.amount_usd:.2f} "
-                                f"({max_sats:,} sats), {url_display}"
+                                f"access_l402_resource — {up_to_usd_text(result.amount_usd)} "
+                                f"({max_sats:,} sats), {url_display} — {console_reason(reason)}"
                             ),
                         )
                     )
@@ -196,10 +204,11 @@ async def access_l402_resource(
                         "requiresConfirmation": True,
                         "confirmationChannel": dispatch.channel_name,
                         "approvalLevel": result.level.value,
+                        "confirmationReason": reason,
                         "error": "L402 payment requires human confirmation",
                         "message": (
-                            f"This L402 request to {url_display} may cost up to ${result.amount_usd:.2f} "
-                            f"({max_sats:,} sats), above the auto-approve threshold. A confirmation code was "
+                            f"This L402 request to {url_display} may cost {up_to_usd_text(result.amount_usd)} "
+                            f"({max_sats:,} sats); this {reason_clause(reason)}. A confirmation code was "
                             f"{dispatch.operator_hint} — visible to the human operator, NOT to you. Ask the human to "
                             "read that code and give it to you."
                         ),

@@ -133,7 +133,8 @@ internal static class FirstPartyPaymentGate
                         Description = options.ConfirmationDescription,
                         Destination = options.Destination,
                         Title = options.ConfirmationTitle,
-                        Summary = options.ConfirmationSummary(approval)
+                        Summary = options.ConfirmationSummary(approval) +
+                                  $" — {ConfirmationText.ConsoleReason(ConfirmationText.Reason(approval))}"
                     }, cancellationToken);
 
                     if (!dispatch.Delivered)
@@ -159,9 +160,11 @@ internal static class FirstPartyPaymentGate
                         success = false,
                         requiresConfirmation = true,
                         confirmationChannel = dispatch.ChannelName,
+                        confirmationReason = ConfirmationText.Reason(approval),
                         error = $"{options.Label} requires human confirmation",
-                        message = $"This {options.Noun} may cost up to {approval.AmountUsd:C} ({maxSats:N0} sats), above the " +
-                                  $"auto-approve threshold. A confirmation code was {dispatch.OperatorHint} — " +
+                        message = $"This {options.Noun} may cost {ConfirmationText.UpToUsdText(approval.AmountUsd)} ({maxSats:N0} sats); " +
+                                  $"this {ConfirmationText.ReasonClause(ConfirmationText.Reason(approval))}. " +
+                                  $"A confirmation code was {dispatch.OperatorHint} — " +
                                   "visible to the human operator, NOT to you. Ask the human to read that code and give it to you.",
                         howToConfirm = options.HowToConfirm,
                         expiresInSeconds = dispatch.ExpiresInSeconds,

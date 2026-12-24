@@ -497,7 +497,9 @@ This MCP server handles steps 2-5 automatically when you use `access_l402_resour
   agent cannot read or generate its own confirmation code from a tool result. It is an operator
   confirmation aid on a trusted local host, not an independent approval boundary. Codes are bound
   to the exact amount, tool, and destination approved, so they can't be reused across a different
-  payment. At most 3 codes can be outstanding, 5 invalid attempts in a row revoke every pending
+  payment. The first payment of each server session always needs a code, whatever the amount,
+  unless `session.requireApprovalForFirstPayment` is `false`; the result's `confirmationReason`
+  (`first_payment` or `above_threshold`) says which rule applied. At most 3 codes can be outstanding, 5 invalid attempts in a row revoke every pending
   code, and codes live 120 seconds by default (`confirmation.ttlSeconds`, clamped to 30-900). Applies to
   `pay_invoice`, `access_l402_resource`, `pay_l402_challenge`, and `settle_agent_service`.
   `send_onchain` always requires confirmation because it is irreversible, and fails closed if

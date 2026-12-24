@@ -1496,6 +1496,14 @@ async def _gate_payment(
                 # OUT-OF-BAND CONFIRMATION: the code goes to the human on the CONFIGURED
                 # approval channel (stderr locally; webhook/file/refuse when hosted) and
                 # never into this result, so an injected agent can't self-approve.
+                from ..confirmation_text import (
+                    confirmation_reason,
+                    console_reason,
+                    reason_clause,
+                    up_to_usd_text,
+                )
+
+                reason = confirmation_reason(approval)
                 dispatch = await budget_service.request_confirmation(
                     ConfirmationRequest(
                         amount_sats=max_sats,
@@ -1505,8 +1513,8 @@ async def _gate_payment(
                         destination=signup_url,
                         title="ACCOUNT ACTIVATION CONFIRMATION REQUIRED",
                         summary=(
-                            f"create_lightning_enable_account — up to ${approval.amount_usd:.2f} "
-                            f"({max_sats:,} sats), email {email}"
+                            f"create_lightning_enable_account — {up_to_usd_text(approval.amount_usd)} "
+                            f"({max_sats:,} sats), email {email} — {console_reason(reason)}"
                         ),
                     )
                 )
@@ -1528,10 +1536,11 @@ async def _gate_payment(
                     "requiresConfirmation": True,
                     "confirmationChannel": dispatch.channel_name,
                     "approvalLevel": approval.level.value,
+                    "confirmationReason": reason,
                     "error": "Account activation requires human confirmation",
                     "message": (
-                        f"Activating this account may cost up to ${approval.amount_usd:.2f} ({max_sats:,} sats), "
-                        f"above the auto-approve threshold. A confirmation code was {dispatch.operator_hint} "
+                        f"Activating this account may cost {up_to_usd_text(approval.amount_usd)} ({max_sats:,} sats); "
+                        f"this {reason_clause(reason)}. A confirmation code was {dispatch.operator_hint} "
                         "— visible to the human operator, NOT to you. Ask the human to read that "
                         "code and give it to you."
                     ),

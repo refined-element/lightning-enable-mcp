@@ -141,6 +141,7 @@ public static class TestL402PaymentTool
             {
                 success = false,
                 test = "needs_confirmation",
+                confirmationReason = root.TryGetProperty("confirmationReason", out var cr) ? cr.GetString() : null,
                 message = "Your budget config requires human confirmation for this payment. A confirmation "
                     + "code was printed to the server console/logs (visible to the operator, not to the agent). "
                     + "Re-run test_l402_payment with confirmationNonce set to that code to finish the test.",

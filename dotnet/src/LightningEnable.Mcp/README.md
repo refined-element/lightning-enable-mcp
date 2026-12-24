@@ -521,7 +521,7 @@ Budget configured:
 ## Security Considerations
 
 1. **Protect your wallet credentials**: NWC strings, API keys, and macaroons grant access to your wallet
-2. **Set appropriate budget limits**: Start with low limits and increase as needed
+2. **Set appropriate budget limits**: Start with low limits and increase as needed. Above the auto-approve threshold a payment needs a confirmation code from the operator, and the first payment of each server session always needs one, whatever the amount, unless `session.requireApprovalForFirstPayment` is `false`; the result's `confirmationReason` (`first_payment` or `above_threshold`) says which rule applied
 3. **Review payment history**: Check what payments are being made
 4. **Use a dedicated wallet**: Never use your main wallet or business funds for AI agents
 

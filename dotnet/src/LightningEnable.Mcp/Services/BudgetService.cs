@@ -394,6 +394,7 @@ public class BudgetService : IBudgetService
             // Determine approval level based on tiers
             ApprovalLevel level;
             string? confirmMessage = null;
+            var reason = ConfirmationText.AboveThreshold;
 
             // First payment of session always requires at least form confirmation
             if (_isFirstPayment && config.Session.RequireApprovalForFirstPayment)
@@ -401,7 +402,8 @@ public class BudgetService : IBudgetService
                 level = amountUsd > config.Tiers.FormConfirm
                     ? ApprovalLevel.UrlConfirm
                     : ApprovalLevel.FormConfirm;
-                confirmMessage = $"First payment of session: {amountUsd:C} ({amountSats:N0} sats)";
+                confirmMessage = $"First payment of session: {ConfirmationText.UsdText(amountUsd)} ({amountSats:N0} sats)";
+                reason = ConfirmationText.FirstPayment;
             }
             else if (amountUsd <= config.Tiers.AutoApprove)
             {
@@ -414,7 +416,7 @@ public class BudgetService : IBudgetService
             else if (amountUsd <= config.Tiers.FormConfirm)
             {
                 level = ApprovalLevel.FormConfirm;
-                confirmMessage = $"Approve payment of {amountUsd:C} ({amountSats:N0} sats)?";
+                confirmMessage = $"Approve payment of {ConfirmationText.UsdText(amountUsd)} ({amountSats:N0} sats)?";
             }
             else if (amountUsd <= config.Tiers.UrlConfirm)
             {
@@ -434,6 +436,7 @@ public class BudgetService : IBudgetService
                 AmountSats = amountSats,
                 AmountUsd = amountUsd,
                 ConfirmationMessage = confirmMessage,
+                ConfirmationReason = level is ApprovalLevel.FormConfirm or ApprovalLevel.UrlConfirm ? reason : null,
                 RemainingSessionBudgetUsd = Math.Max(0, remainingSessionUsd)
             };
         }
@@ -620,6 +623,9 @@ public class BudgetService : IBudgetService
                 Level = ApprovalLevel.FormConfirm,
                 AmountSats = amountSats,
                 AmountUsd = 0,
+                ConfirmationReason = firstPaymentNeedsApproval
+                    ? ConfirmationText.FirstPayment
+                    : ConfirmationText.AboveThreshold,
                 ConfirmationMessage =
                     $"Approve {amountSats:N0} sats? The BTC price is unavailable, so this payment " +
                     $"was checked against your satoshi limits only and {why}.",

@@ -5,6 +5,22 @@ Versions apply to both ports (NuGet: `LightningEnable.Mcp`, PyPI: `lightning-ena
 
 ## [Unreleased]
 
+### Fixed
+
+- **A confirmation demanded by the first-payment rule now says so (both ports, #154).** With the
+  default configuration (`session.requireApprovalForFirstPayment: true`) the first payment of a
+  server session needs a confirmation code whatever the amount, but the tool result and the console
+  line said the payment was "above the auto-approve threshold" and printed a payment under one cent
+  as "$0.00". The budget check now reports why a code is needed, and `pay_invoice`,
+  `pay_l402_challenge`, `access_l402_resource`, `create_lightning_enable_account`,
+  `renew_lightning_enable_subscription` (and Python's `settle_agent_service`) word the message and
+  the console line from it: "... is the first payment of this session, which always needs
+  confirmation (session.requireApprovalForFirstPayment)", or "... is above the auto-approve
+  threshold". Their `requiresConfirmation` results carry a new field, `confirmationReason`
+  (`first_payment` or `above_threshold`), which `l402_producer(action="sell_url")` and
+  `test_l402_payment` pass through. In these messages an amount under one cent reads "under $0.01";
+  numeric fields such as `maxUsd` are unchanged. When a confirmation is required has not changed.
+
 ## [2.7.0] - 2026-12-24
 
 ### Changed (breaking for anything that read `apiKey`)

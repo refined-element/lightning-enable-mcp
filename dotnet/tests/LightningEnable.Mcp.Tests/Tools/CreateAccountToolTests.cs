@@ -243,6 +243,35 @@ public partial class CreateAccountToolTests : IDisposable
         PayCount.Should().Be(0);
     }
 
+    [Theory]
+    [InlineData("first_payment", "0.001")]
+    [InlineData("above_threshold", "5.00")]
+    public async Task CreateAccount_Confirmation_NamesWhyItIsNeeded(string reason, string usdText)
+    {
+        // Issue #154: the first payment of a session is not "above the auto-approve threshold".
+        var usd = decimal.Parse(usdText, System.Globalization.CultureInfo.InvariantCulture);
+        _budgetServiceMock.Setup(b => b.CheckApprovalLevelAsync(It.IsAny<long>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Approval(ApprovalLevel.FormConfirm, usd: usd) with { ConfirmationReason = reason });
+        ConfirmationTestSetup.SetupDelivered(
+            _budgetServiceMock, ConfirmationChannelKind.Stderr, "ABC123", 500, usd, "create_lightning_enable_account");
+
+        var result = await CreateAccount(
+            email: TestEmail, maxSats: 500, l402Client: _l402ClientMock.Object,
+            budgetService: _budgetServiceMock.Object, configService: _configServiceMock.Object);
+
+        var json = JsonDocument.Parse(result).RootElement;
+        json.GetProperty("confirmationReason").GetString().Should().Be(reason);
+        var message = json.GetProperty("message").GetString()!;
+        var expected = reason == "first_payment"
+            ? "first payment of this session, which always needs confirmation (session.requireApprovalForFirstPayment)"
+            : "above the auto-approve threshold";
+        message.Should().Contain(expected).And.NotContain("$0.00");
+        _budgetServiceMock.Verify(b => b.RequestConfirmationAsync(
+            It.Is<ConfirmationRequest>(r => r.Summary.Contains(expected) && !r.Summary.Contains("$0.00")),
+            It.IsAny<CancellationToken>()), Times.Once);
+        PayCount.Should().Be(0);
+    }
+
     [Fact]
     public async Task CreateAccount_RefuseChannel_RefusesWithoutActivating()
     {

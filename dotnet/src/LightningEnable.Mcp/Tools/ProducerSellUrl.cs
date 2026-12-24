@@ -698,6 +698,7 @@ internal static class ProducerSellUrl
                 ["stage"] = "payment",
                 ["requiresConfirmation"] = true,
                 ["confirmationChannel"] = pay["confirmationChannel"]?.DeepClone(),
+                ["confirmationReason"] = pay["confirmationReason"]?.DeepClone(),
                 ["error"] = "The claim payment requires human confirmation",
                 ["message"] = pay["message"]?.DeepClone(),
                 ["howToConfirm"] =
